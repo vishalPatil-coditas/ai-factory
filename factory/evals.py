@@ -20,7 +20,9 @@ EVALS_DIR = Path(__file__).resolve().parent.parent / "evals"
 HIDDEN_PREFIX = "tests.hidden."  # junit classname prefix of tests under tests/hidden/
 
 _AIDER_TOKENS = re.compile(r"Tokens:\s*([\d.,]+k?)\s+sent,\s*([\d.,]+k?)\s+received", re.IGNORECASE)
-_RATE_LIMITED = re.compile(r"429|rate[ _-]?limit", re.IGNORECASE)
+_RATE_LIMITED = re.compile(r"\b429\b|rate[ _-]?limit", re.IGNORECASE)
+# provider trouble visible in a coder's output tail (Aider hides the HTTP error behind its own messages)
+_CODER_INFRA = re.compile(r"rate[ _-]?limit|\b429\b|\b504\b|timeout|request too large|upstream", re.IGNORECASE)
 
 TOKENS_NOTE = ("tokens = proxy LLM calls (analyst, planner, test writer, reviewer) plus coder tokens parsed "
                "from Aider's 'Tokens:' lines; coder tokens that are not in the logged output tail are not counted")
@@ -66,7 +68,12 @@ def _wall_s(events: list[dict]) -> float:
 
 
 def _rate_limited(events: list[dict]) -> bool:
-    return any(_RATE_LIMITED.search(str(e.get("error") or "")) for e in events)
+    """Infra trouble: 429s / rate limits in errors, or coder calls that timed out or show provider errors."""
+    return any(
+        _RATE_LIMITED.search(str(e.get("error") or ""))
+        or (e.get("kind") == "coder" and (e.get("timed_out") is True or _CODER_INFRA.search(str(e.get("log_tail") or ""))))
+        for e in events
+    )
 
 
 def _static_hidden_count(hidden_dir: Path) -> int:
@@ -144,19 +151,26 @@ def run_evals(settings: Settings, only: list[str] | None = None) -> list[EvalRow
             raise ValueError(f"unknown eval request(s): {', '.join(unknown)}; available: {', '.join(stems)}")
         stems = [s for s in stems if s in only]
     rows: list[EvalRow] = []
-    for stem in stems:
-        request_path = EVALS_DIR / "requests" / f"{stem}.md"
-        hidden_dir = EVALS_DIR / "hidden_tests" / stem
-        run_id = new_run_id(request_path)
-        try:
-            outcome = run_pipeline(request_path, settings, run_id=run_id)
-            row = score_run(outcome, hidden_dir, settings, request=stem)
-        except Exception as exc:  # one failed request must not stop the others
-            row = _error_row(stem, settings.runs_root / run_id, hidden_dir, exc)
-        rows.append(row)
-        print(f"{stem}: {row.verdict}, hidden {row.hidden_passed}/{row.hidden_total}", flush=True)
     settings.runs_root.mkdir(parents=True, exist_ok=True)
-    report = settings.runs_root / f"evals-{datetime.now():%Y%m%d-%H%M%S}.md"
-    report.write_text("# Eval results\n\n" + format_table(rows), encoding="utf-8", newline="\n")
+    report = settings.runs_root / f"evals-{datetime.now():%Y%m%d-%H%M%S}.md"  # one file for the whole session
+
+    def write_report() -> None:
+        report.write_text("# Eval results\n\n" + format_table(rows), encoding="utf-8", newline="\n")
+
+    try:
+        for stem in stems:
+            request_path = EVALS_DIR / "requests" / f"{stem}.md"
+            hidden_dir = EVALS_DIR / "hidden_tests" / stem
+            run_id = new_run_id(request_path)
+            try:
+                outcome = run_pipeline(request_path, settings, run_id=run_id)
+                row = score_run(outcome, hidden_dir, settings, request=stem)
+            except Exception as exc:  # one failed request must not stop the others
+                row = _error_row(stem, settings.runs_root / run_id, hidden_dir, exc)
+            rows.append(row)
+            write_report()  # keep finished rows even if a later request is interrupted
+            print(f"{stem}: {row.verdict}, hidden {row.hidden_passed}/{row.hidden_total}", flush=True)
+    finally:
+        write_report()  # also on KeyboardInterrupt, which propagates after this
     print(f"eval report: {report}")
     return rows

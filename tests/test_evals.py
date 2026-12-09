@@ -124,3 +124,50 @@ def test_cli_eval_passes_only(monkeypatch, tmp_path):
     monkeypatch.setattr(evals, "run_evals", lambda settings, only=None: seen.setdefault("only", only) and [] or [])
     assert cli.main(["eval", "--only", "01-pluck", "04-read-only"]) == 0
     assert seen["only"] == ["01-pluck", "04-read-only"]
+
+
+@pytest.mark.parametrize("coder_event, expected", [
+    ({"timed_out": True, "log_tail": ""}, True),
+    ({"timed_out": False, "log_tail": "litellm.RateLimitError: slow down"}, True),
+    ({"timed_out": False, "log_tail": "HTTP/1.1 504 Gateway Timeout"}, True),
+    ({"timed_out": False, "log_tail": "Request too large for model x"}, True),
+    ({"timed_out": False, "log_tail": "upstream connect error"}, True),
+    ({"timed_out": False, "log_tail": "status 429 Too Many Requests"}, True),
+    ({"timed_out": False, "log_tail": "Tokens: 14290 sent, 1429 received. line 4290"}, False),
+    ({"timed_out": False, "log_tail": "Applied edit to tinydb/table.py"}, False),
+])
+def test_infra_from_coder_events(mini_repo, tmp_path, coder_event, expected):
+    outcome, settings = finished_run(mini_repo, tmp_path, verdict="no_progress")
+    RunLog(outcome.paths.events).log("coder", "coder", coder="aider", ok=False, **coder_event)
+    assert score_run(outcome, hidden_dir(tmp_path), settings).infra is expected
+
+
+def test_429_in_an_error_field_must_be_a_standalone_code(mini_repo, tmp_path):
+    outcome, settings = finished_run(mini_repo, tmp_path, verdict="error")
+    RunLog(outcome.paths.events).log("planner", "llm_call", ok=False, error="failed after 14290 ms")
+    assert score_run(outcome, hidden_dir(tmp_path), settings).infra is False
+
+
+def test_keyboard_interrupt_keeps_the_rows_done_so_far(mini_repo, tmp_path, monkeypatch):
+    evals_dir = tmp_path / "evals"
+    for stem in ("01-a", "02-b"):
+        (evals_dir / "requests").mkdir(parents=True, exist_ok=True)
+        (evals_dir / "requests" / f"{stem}.md").write_text("do it", encoding="utf-8")
+        d = evals_dir / "hidden_tests" / stem
+        d.mkdir(parents=True)
+        (d / "test_hidden_mul.py").write_text(HIDDEN_TESTS, encoding="utf-8")
+    monkeypatch.setattr(evals, "EVALS_DIR", evals_dir)
+    settings = Settings(runs_root=tmp_path / "runs root", target_repo=mini_repo)
+
+    def fake_pipeline(request_path, settings, run_id=None, **kw):
+        if request_path.stem == "02-b":
+            raise KeyboardInterrupt
+        outcome, _ = finished_run(mini_repo, tmp_path, run_id=run_id)
+        return outcome
+
+    monkeypatch.setattr(evals, "run_pipeline", fake_pipeline)
+    with pytest.raises(KeyboardInterrupt):
+        run_evals(settings)
+    [report] = list(settings.runs_root.glob("evals-*.md"))  # one file for the whole session
+    text = report.read_text(encoding="utf-8")
+    assert "| 01-a | full_green | 1/2 |" in text and "02-b" not in text
