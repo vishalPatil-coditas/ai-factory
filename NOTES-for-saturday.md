@@ -3,6 +3,8 @@
 `factory.toml` has `coder = "aider"` (the trial default). The code for the OpenHands coder is kept and unit-tested
 (`factory/coders/openhands_coder.py`, `openhands_worker.py`); switch with `coder = "openhands"`.
 
+Models: `coder` -> OpenRouter free Nemotron (needs `OPENROUTER_API_KEY` in `.env`); `planner`, `reviewer`, `cheap` -> Groq free; LiteLLM falls back across the two providers (coder -> Groq gpt-oss-120b, others -> OpenRouter Nemotron).
+
 ## OpenHands on Windows
 
 Result: the stack works end to end on Windows, but one live attempt (time-boxed to about 15 minutes) did not finish

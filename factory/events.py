@@ -4,12 +4,13 @@ import json
 import time
 from pathlib import Path
 
-_SECRET_MARKER = "gsk_"
+_SECRET_MARKERS = ("gsk_", "sk-or-")  # Groq and OpenRouter key prefixes
 
 
 def _scrub(value):
-    """Replace any value whose JSON form contains a Groq key marker."""
-    if _SECRET_MARKER in json.dumps(value, default=str):
+    """Replace any value whose JSON form contains an API key marker."""
+    text = json.dumps(value, default=str)
+    if any(marker in text for marker in _SECRET_MARKERS):
         return "[redacted]"
     return value
 

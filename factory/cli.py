@@ -17,9 +17,9 @@ TINYDB_TAG = "v4.9.0"
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
-    """Parse simple KEY=VALUE lines; blank lines and # comments are skipped."""
+    """Parse simple KEY=VALUE lines; blank lines and # comments are skipped; a UTF-8 BOM is tolerated."""
     values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8").splitlines():
+    for line in path.read_text(encoding="utf-8-sig").splitlines():
         line = line.strip()
         if not line or line.startswith("#") or "=" not in line:
             continue
@@ -83,14 +83,27 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         return 1
     env_file = ROOT / ".env"
     if not env_file.exists():
-        print(f"{env_file} not found. Copy .env.example to .env and set GROQ_API_KEY.", file=sys.stderr)
+        print(
+            f"{env_file} not found. Copy .env.example to .env and set GROQ_API_KEY and OPENROUTER_API_KEY.",
+            file=sys.stderr,
+        )
         return 1
-    key = parse_env_file(env_file).get("GROQ_API_KEY")
-    if not key:
+    values = parse_env_file(env_file)
+    groq_key = values.get("GROQ_API_KEY")
+    if not groq_key:
         print("GROQ_API_KEY is missing or empty in .env", file=sys.stderr)
         return 1
     # UTF-8 mode: the litellm startup banner has non-cp1252 characters (crashes on Windows when output is redirected).
-    env = {**os.environ, "GROQ_API_KEY": key, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "GROQ_API_KEY": groq_key, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    openrouter_key = values.get("OPENROUTER_API_KEY")
+    if openrouter_key:
+        env["OPENROUTER_API_KEY"] = openrouter_key
+    else:
+        print(
+            "warning: OPENROUTER_API_KEY is missing or empty in .env; the coder alias will fail "
+            "(and fall back to Groq)",
+            file=sys.stderr,
+        )
     try:
         return subprocess.run(
             [litellm, "--config", str(ROOT / "litellm.yaml"), "--port", "4000"], check=False, env=env

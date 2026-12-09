@@ -2,8 +2,7 @@ import os
 import subprocess
 import sys
 import time
-
-import pytest
+from pathlib import Path
 
 from factory.coders import get_coder
 from factory.coders.aider_coder import AiderCoder
@@ -45,10 +44,7 @@ def test_child_env_strips_keys(monkeypatch):
 def test_get_coder_selects(tmp_path):
     log = RunLog(tmp_path / "events.jsonl")
     assert isinstance(get_coder(Settings(coder="openhands"), log), OpenHandsCoder)
-    aider = get_coder(Settings(coder="aider"), log)
-    assert isinstance(aider, AiderCoder)
-    with pytest.raises(NotImplementedError):
-        aider.run(TASK, PLAN, tmp_path, None)
+    assert isinstance(get_coder(Settings(coder="aider"), log), AiderCoder)
 
 
 def test_coder_prompt_has_rules():
@@ -160,6 +156,83 @@ def test_run_with_timeout_returns_output_and_code():
     )
     assert outcome.returncode == 3 and not outcome.timed_out
     assert "out" in outcome.output and "err" in outcome.output
+
+
+def test_aider_command(monkeypatch, tmp_path):
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_secret")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "sk-or-secret")
+    captured = {}
+
+    def run(cmd, env, timeout, cwd=None):
+        captured.update(cmd=cmd, env=env, timeout=timeout, cwd=cwd)
+        message_file = Path(cmd[cmd.index("--message-file") + 1])
+        captured["message"] = message_file.read_text(encoding="utf-8")
+        return ProcessOutcome(returncode=0, output="Applied edit", timed_out=False)
+
+    monkeypatch.setattr("factory.coders.aider_coder.run_with_timeout", run)
+    s = Settings(coder_timeout_s=42, proxy_url="http://127.0.0.1:4000")
+    log = RunLog(tmp_path / "events.jsonl")
+    repo = tmp_path / "my repo"
+    result = AiderCoder(s, log).run(TASK, PLAN, repo, "tests fail on empty table")
+    assert result == CoderResult(ok=True, timed_out=False, log_tail="Applied edit")
+    cmd = captured["cmd"]
+    assert Path(cmd[0]).stem == "aider"
+    assert cmd[cmd.index("--model") + 1] == "openai/coder"
+    assert cmd[cmd.index("--openai-api-base") + 1] == "http://127.0.0.1:4000/v1"
+    assert cmd[cmd.index("--openai-api-key") + 1] == "sk-factory-local"
+    assert cmd[cmd.index("--edit-format") + 1] == "diff"
+    assert cmd[cmd.index("--map-tokens") + 1] == "1024"
+    assert cmd[cmd.index("--line-endings") + 1] == "lf"
+    for flag in (
+        "--yes-always",
+        "--no-auto-commits",
+        "--no-check-update",
+        "--no-show-model-warnings",
+        "--no-analytics",
+        "--no-gitignore",
+    ):
+        assert flag in cmd
+    assert cmd[-1:] == TASK.files  # task files come last
+    assert captured["cwd"] == repo
+    assert captured["timeout"] == 42
+    assert "GROQ_API_KEY" not in captured["env"] and "OPENROUTER_API_KEY" not in captured["env"]
+    assert TASK.description in captured["message"] and "tests fail on empty table" in captured["message"]
+    assert not Path(cmd[cmd.index("--message-file") + 1]).exists()  # temp prompt cleaned up
+    event = log.read()[-1]
+    assert event["kind"] == "coder" and event["agent"] == "coder" and event["coder"] == "aider"
+    assert event["ok"] is True and event["task"] == "t1"
+
+
+def test_aider_files_excluded_locally_not_via_gitignore(monkeypatch, mini_repo):
+    monkeypatch.setattr(
+        "factory.coders.aider_coder.run_with_timeout",
+        _fake_run({}, ProcessOutcome(returncode=0, output="", timed_out=False)),
+    )
+    log = RunLog(mini_repo.parent / "e.jsonl")
+    for _ in range(2):  # idempotent
+        AiderCoder(Settings(), log).run(TASK, PLAN, mini_repo, None)
+    exclude = (mini_repo / ".git" / "info" / "exclude").read_text(encoding="utf-8").splitlines()
+    assert exclude.count(".aider*") == 1
+    (mini_repo / ".aider.chat.history.md").write_text("x", encoding="utf-8")
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=mini_repo, capture_output=True, text=True).stdout
+    assert status.strip() == ""
+    assert not (mini_repo / ".gitignore").exists()
+
+
+def test_aider_coder_nonzero_exit_and_timeout(monkeypatch, tmp_path):
+    log = RunLog(tmp_path / "e.jsonl")
+    monkeypatch.setattr(
+        "factory.coders.aider_coder.run_with_timeout",
+        _fake_run({}, ProcessOutcome(returncode=1, output="litellm.RateLimitError", timed_out=False)),
+    )
+    result = AiderCoder(Settings(), log).run(TASK, PLAN, tmp_path, None)
+    assert not result.ok and not result.timed_out and "RateLimitError" in result.log_tail
+    monkeypatch.setattr(
+        "factory.coders.aider_coder.run_with_timeout",
+        _fake_run({}, ProcessOutcome(returncode=None, output="partial", timed_out=True)),
+    )
+    result = AiderCoder(Settings(), log).run(TASK, PLAN, tmp_path, None)
+    assert not result.ok and result.timed_out
 
 
 def test_system_prompt_shell_hint_by_platform():

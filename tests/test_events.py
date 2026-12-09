@@ -19,3 +19,11 @@ def test_runlog_roundtrip(tmp_path):
 
 def test_runlog_read_missing_file(tmp_path):
     assert RunLog(tmp_path / "none.jsonl").read() == []
+
+
+def test_runlog_redacts_openrouter_keys(tmp_path):
+    log = RunLog(tmp_path / "events.jsonl")
+    log.log("x", "note", text="key sk-or-v1-abc123", nested={"k": ["sk-or-v1-zzz"]})
+    text = (tmp_path / "events.jsonl").read_text()
+    assert "sk-or-" not in text
+    assert text.count("[redacted]") == 2

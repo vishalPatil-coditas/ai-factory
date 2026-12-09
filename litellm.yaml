@@ -1,9 +1,6 @@
 model_list:
+  # Planner, reviewer and cheap run on Groq's free tier (8,000 tokens/minute per model).
   - model_name: planner
-    litellm_params:
-      model: groq/openai/gpt-oss-120b
-      api_key: os.environ/GROQ_API_KEY
-  - model_name: coder
     litellm_params:
       model: groq/openai/gpt-oss-120b
       api_key: os.environ/GROQ_API_KEY
@@ -15,10 +12,31 @@ model_list:
     litellm_params:
       model: groq/openai/gpt-oss-20b
       api_key: os.environ/GROQ_API_KEY
+  # Coder requests are too big for Groq's 8k TPM cap: OpenRouter free tier.
+  - model_name: coder
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key: os.environ/OPENROUTER_API_KEY
+  # Fallback aliases (used only through router_settings.fallbacks below).
+  - model_name: coder-fallback
+    litellm_params:
+      model: groq/openai/gpt-oss-120b
+      api_key: os.environ/GROQ_API_KEY
+  - model_name: openrouter-fallback
+    litellm_params:
+      model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key: os.environ/OPENROUTER_API_KEY
 
 litellm_settings:
   num_retries: 5
   request_timeout: 120
+
+router_settings:
+  fallbacks:
+    - coder: ["coder-fallback"]
+    - planner: ["openrouter-fallback"]
+    - reviewer: ["openrouter-fallback"]
+    - cheap: ["openrouter-fallback"]
 
 general_settings:
   master_key: sk-factory-local
