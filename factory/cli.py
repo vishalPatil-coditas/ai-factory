@@ -8,6 +8,7 @@ import subprocess
 import sys
 from pathlib import Path
 
+from factory.coders.base import child_env
 from factory.config import load_settings
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -57,7 +58,9 @@ def cmd_setup(args: argparse.Namespace) -> int:
         repo.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", TINYDB_URL, str(repo)], check=True)
         subprocess.run(["git", "-C", str(repo), "checkout", TINYDB_TAG], check=True)
-    result = subprocess.run(settings.test_cmd, check=False, cwd=repo, capture_output=True, text=True)
+    result = subprocess.run(
+        settings.test_cmd, check=False, cwd=repo, capture_output=True, text=True, env=child_env(settings, {})
+    )
     summary = (result.stdout.strip().splitlines() or [""])[-1]
     passed = re.search(r"(\d+) passed", summary)
     failed = re.search(r"(\d+) failed", summary)

@@ -11,7 +11,7 @@ from pydantic import BaseModel, model_validator
 class Settings(BaseModel):
     runs_root: Path = Path("C:/Gen AI/factory-runs")
     target_repo: Path = Path("workspace/tinydb")
-    proxy_url: str = "http://localhost:4000"
+    proxy_url: str = "http://127.0.0.1:4000"
     proxy_key: str = "sk-factory-local"
     coder: Literal["openhands", "aider"] = "openhands"
     fix_loop_cap: int = 5

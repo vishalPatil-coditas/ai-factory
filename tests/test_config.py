@@ -10,7 +10,7 @@ def test_load_settings_defaults(tmp_path):
     (tmp_path / "factory.toml").write_text('runs_root = "runs"\ntarget_repo = "workspace/tinydb"\n')
     s = load_settings(tmp_path / "factory.toml")
     assert s.runs_root == tmp_path / "runs"
-    assert s.proxy_url == "http://localhost:4000"
+    assert s.proxy_url == "http://127.0.0.1:4000"
     assert s.proxy_key == "sk-factory-local"
     assert s.coder == "openhands"
     assert (s.fix_loop_cap, s.test_writer_repairs, s.json_retries) == (5, 2, 3)
