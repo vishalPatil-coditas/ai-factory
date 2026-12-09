@@ -1,4 +1,4 @@
-"""Command line entry point: `factory setup`, `proxy`, `run`, `ui`."""
+"""Command line entry point: `factory setup`, `proxy`, `run`, `eval`, `ui`."""
 
 import argparse
 import os
@@ -134,6 +134,18 @@ def cmd_run(args: argparse.Namespace) -> int:
     return 0 if outcome.verdict in ("full_green", "partial", "no_progress") else 1
 
 
+def cmd_eval(args: argparse.Namespace) -> int:
+    from factory.evals import run_evals
+
+    settings = load_settings(ROOT / "factory.toml")
+    try:
+        rows = run_evals(settings, args.only)
+    except (FactoryError, ValueError) as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    return 0 if all(r.verdict != "error" for r in rows) else 1
+
+
 class UIHandler(BaseHTTPRequestHandler):
     """Serves the status page at `/` and the reporter's latest snapshot at `/status.json`."""
 
@@ -192,6 +204,9 @@ def main(argv: list[str] | None = None) -> int:
     run.add_argument("--request", required=True, help="path to the request markdown file")
     run.add_argument("--coder", choices=["openhands", "aider"], help="override the coder for this run")
     run.set_defaults(func=cmd_run)
+    ev = sub.add_parser("eval", help="run the eval requests and score them with the hidden tests")
+    ev.add_argument("--only", nargs="+", metavar="STEM", help="run only these request stems, e.g. 01-pluck")
+    ev.set_defaults(func=cmd_eval)
     ui = sub.add_parser("ui", help="serve the status page on 127.0.0.1")
     ui.add_argument("--port", type=int, default=8765)
     ui.set_defaults(func=cmd_ui)

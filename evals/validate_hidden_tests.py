@@ -1,6 +1,6 @@
 """Check that every hidden test FAILS on pristine TinyDB.
 
-Usage: python evals/validate_hidden_tests.py [PRISTINE_REPO]
+Usage: uv run python evals/validate_hidden_tests.py [PRISTINE_REPO]
 
 For each request stem under evals/hidden_tests, clone the pristine repo into a
 temp dir, copy that stem's hidden tests into tests/hidden/, run pytest, and

@@ -1,0 +1,162 @@
+"""Eval runner: runs each eval request through the pipeline, then scores the result with hidden tests.
+
+The hidden tests are copied into the run copy only AFTER the run (the run's final state is the last
+checkpoint), and are never committed, so the pipeline never sees them.
+"""
+
+import re
+import shutil
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from factory.config import Settings
+from factory.events import RunLog
+from factory.orchestrator import RunOutcome, run_pipeline
+from factory.verifier import run_tests
+from factory.workspace import new_run_id
+
+EVALS_DIR = Path(__file__).resolve().parent.parent / "evals"
+HIDDEN_PREFIX = "tests.hidden."  # junit classname prefix of tests under tests/hidden/
+
+_AIDER_TOKENS = re.compile(r"Tokens:\s*([\d.,]+k?)\s+sent,\s*([\d.,]+k?)\s+received", re.IGNORECASE)
+_RATE_LIMITED = re.compile(r"429|rate[ _-]?limit", re.IGNORECASE)
+
+TOKENS_NOTE = ("tokens = proxy LLM calls (analyst, planner, test writer, reviewer) plus coder tokens parsed "
+               "from Aider's 'Tokens:' lines; coder tokens that are not in the logged output tail are not counted")
+
+
+@dataclass
+class EvalRow:
+    request: str
+    verdict: str
+    hidden_passed: int
+    hidden_total: int
+    suite_green: bool
+    loops: int
+    tokens: int
+    wall_s: float
+    infra: bool
+    notes: str = ""
+
+
+def _number(text: str) -> float:
+    text = text.replace(",", "")
+    return float(text[:-1]) * 1000 if text.lower().endswith("k") else float(text)
+
+
+def parse_aider_tokens(text: str) -> int:
+    """Sum every 'Tokens: N sent, M received' line in Aider output; N and M may carry a 'k' suffix (2.3k)."""
+    return round(sum(_number(sent) + _number(received) for sent, received in _AIDER_TOKENS.findall(text)))
+
+
+def _tokens(events: list[dict]) -> tuple[int, bool]:
+    """(total tokens, whether coder tokens were found for every coder call)."""
+    total = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)
+                for e in events if e.get("kind") == "llm_call")
+    coder_logs = [str(e.get("log_tail") or "") for e in events if e.get("agent") == "coder" and e.get("kind") == "coder"]
+    coder_tokens = [parse_aider_tokens(t) for t in coder_logs]
+    return total + sum(coder_tokens), all(coder_tokens)
+
+
+def _wall_s(events: list[dict]) -> float:
+    start = next((e["ts"] for e in events if e.get("kind") == "run_start"), None)
+    end = next((e["ts"] for e in reversed(events) if e.get("kind") == "run_end"), None)
+    return round(end - start, 1) if start is not None and end is not None else 0.0
+
+
+def _rate_limited(events: list[dict]) -> bool:
+    return any(_RATE_LIMITED.search(str(e.get("error") or "")) for e in events)
+
+
+def _static_hidden_count(hidden_dir: Path) -> int:
+    return sum(len(re.findall(r"^\s*def test_\w+\(", f.read_text(encoding="utf-8"), re.M))
+               for f in Path(hidden_dir).glob("test_*.py"))
+
+
+def score_run(outcome: RunOutcome, hidden_dir: Path, settings: Settings, request: str | None = None) -> EvalRow:
+    """Score a finished run: hidden-test pass counts, whether the rest of the suite is green, usage."""
+    repo = outcome.paths.repo
+    events = RunLog(outcome.paths.events).read()
+    dest = repo / "tests" / "hidden"
+    dest.mkdir(parents=True, exist_ok=True)
+    for f in Path(hidden_dir).glob("*.py"):
+        shutil.copy2(f, dest / f.name)
+    result = run_tests(repo, settings.test_cmd, outcome.paths.run_dir / "junit-eval.xml", settings.coder_timeout_s)
+
+    def is_hidden(test_id: str) -> bool:
+        return test_id.split("::", 1)[0].startswith(HIDDEN_PREFIX)
+
+    hidden_passed = sum(1 for i in result.passed if is_hidden(i))
+    hidden_failed = sum(1 for i in result.failed if is_hidden(i))
+    hidden_total = hidden_passed + hidden_failed
+    notes = []
+    if result.crashed:
+        hidden_total = _static_hidden_count(hidden_dir)  # pytest crashed: count the tests from the source
+        notes.append("pytest crashed during scoring")
+    suite_green = not result.crashed and not any(not is_hidden(i) for i in result.failed)
+    tokens, complete = _tokens(events)
+    if not complete:
+        notes.append("coder tokens unavailable for some calls")
+    infra = outcome.verdict in ("error", "no_progress") and _rate_limited(events)
+    return EvalRow(
+        request=request or Path(hidden_dir).name, verdict=outcome.verdict, hidden_passed=hidden_passed,
+        hidden_total=hidden_total, suite_green=suite_green, loops=outcome.loops, tokens=tokens,
+        wall_s=_wall_s(events), infra=infra, notes="; ".join(notes),
+    )
+
+
+def _error_row(request: str, run_dir: Path, hidden_dir: Path, exc: Exception) -> EvalRow:
+    events = RunLog(run_dir / "events.jsonl").read()
+    loops = max((e["loop"] for e in events if isinstance(e.get("loop"), int)), default=0)
+    tokens, _ = _tokens(events)
+    return EvalRow(
+        request=request, verdict="error", hidden_passed=0, hidden_total=_static_hidden_count(hidden_dir),
+        suite_green=False, loops=loops, tokens=tokens, wall_s=_wall_s(events), infra=_rate_limited(events),
+        notes=f"{type(exc).__name__}: {exc}".replace("\n", " ").replace("|", "/")[:300],
+    )
+
+
+def format_table(rows: list[EvalRow]) -> str:
+    lines = [
+        "| request | verdict | hidden passed/total | suite green | loops | tokens | wall s | infra | notes |",
+        "|---|---|---|---|---|---|---|---|---|",
+    ]
+    for r in rows:
+        lines.append(
+            f"| {r.request} | {r.verdict} | {r.hidden_passed}/{r.hidden_total} | "
+            f"{'yes' if r.suite_green else 'no'} | {r.loops} | {r.tokens} | {r.wall_s:g} | "
+            f"{'yes' if r.infra else 'no'} | {r.notes} |"
+        )
+    passed, total = sum(r.hidden_passed for r in rows), sum(r.hidden_total for r in rows)
+    rate = f"{100 * passed / total:.0f}%" if total else "n/a"
+    lines += ["", f"Totals: {passed}/{total} hidden tests passed ({rate} hidden pass rate overall).", "",
+              TOKENS_NOTE, ""]
+    return "\n".join(lines)
+
+
+def run_evals(settings: Settings, only: list[str] | None = None) -> list[EvalRow]:
+    """Run the eval requests one at a time and write `runs_root/evals-<timestamp>.md`."""
+    stems = sorted(p.stem for p in (EVALS_DIR / "requests").glob("*.md"))
+    if only:
+        unknown = sorted(set(only) - set(stems))
+        if unknown:
+            raise ValueError(f"unknown eval request(s): {', '.join(unknown)}; available: {', '.join(stems)}")
+        stems = [s for s in stems if s in only]
+    rows: list[EvalRow] = []
+    for stem in stems:
+        request_path = EVALS_DIR / "requests" / f"{stem}.md"
+        hidden_dir = EVALS_DIR / "hidden_tests" / stem
+        run_id = new_run_id(request_path)
+        try:
+            outcome = run_pipeline(request_path, settings, run_id=run_id)
+            row = score_run(outcome, hidden_dir, settings, request=stem)
+        except Exception as exc:  # one failed request must not stop the others
+            row = _error_row(stem, settings.runs_root / run_id, hidden_dir, exc)
+        rows.append(row)
+        print(f"{stem}: {row.verdict}, hidden {row.hidden_passed}/{row.hidden_total}", flush=True)
+    settings.runs_root.mkdir(parents=True, exist_ok=True)
+    report = settings.runs_root / f"evals-{datetime.now():%Y%m%d-%H%M%S}.md"
+    report.write_text("# Eval results\n\n" + format_table(rows), encoding="utf-8", newline="\n")
+    print(f"eval report: {report}")
+    return rows
