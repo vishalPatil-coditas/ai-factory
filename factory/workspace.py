@@ -81,7 +81,7 @@ def _untracked(repo: Path) -> list[str]:
 
 
 def changed_files(repo: Path, base: str) -> list[str]:
-    tracked = _git(repo, "diff", "--name-only", "-z", base).split("\0")
+    tracked = _git(repo, "diff", "--name-only", "--no-renames", "-z", base).split("\0")
     files = {p for p in tracked if p} | set(_untracked(repo))
     return sorted(Path(p).as_posix() for p in files)
 

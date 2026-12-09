@@ -45,6 +45,13 @@ def test_changed_files_includes_untracked(mini_repo):
     assert "calc.py" in diff and "new.py" in diff
 
 
+def test_changed_files_reports_both_paths_of_a_rename(mini_repo):
+    base = workspace.head(mini_repo)
+    (mini_repo / "tests" / "test_calc.py").rename(mini_repo / "calc_extra.py")
+    subprocess.run(["git", "add", "-A"], cwd=mini_repo, check=True)  # staged: git detects the rename
+    assert workspace.changed_files(mini_repo, base) == ["calc_extra.py", "tests/test_calc.py"]
+
+
 def test_snapshot_detects_change(mini_repo):
     before = workspace.snapshot(mini_repo)
     (mini_repo / "calc.py").write_text("def add(a, b): return 0\n", encoding="utf-8")
