@@ -40,6 +40,7 @@ The event's scoring puts "all tests passing on unseen feature requests" far abov
   - `openai/gpt-oss-120b` — Planner, Test Writer, Coder
   - `qwen/qwen3.8-27b` — Standards Reviewer (different family from the Coder, per the team plan)
   - `openai/gpt-oss-20b` — Analyst summary, Reporter, error summaries
+- Update 2026-12-09 (user decision, no paid tiers): Groq's free tier caps every model at 8,000 tokens per minute, too small for Coder requests on TinyDB (`table.py` alone is ~7.5k tokens). The `coder` alias therefore uses OpenRouter's free `nvidia/nemotron-3-ultra-550b-a55b:free` (no tokens-per-minute cap; 20 requests/minute, 50 requests/day), while `planner`, `reviewer` and `cheap` stay on Groq free. LiteLLM falls back across the two providers on rate-limit errors. `OPENROUTER_API_KEY` is handled exactly like `GROQ_API_KEY` (proxy only, never logged).
 - Groq free-tier rate limits are tight; the proxy must retry with backoff on 429s and the run log must record them.
 - The Groq key lives only in `.env` (git-ignored). The user should rotate it after the trial because it was pasted into a chat.
 - Practice target: [TinyDB](https://github.com/msiemens/tinydb) at tag `v4.9.0` (pure Python, MIT, pytest).
