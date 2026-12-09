@@ -27,7 +27,16 @@ class RunLog:
             f.write(json.dumps(event, default=str) + "\n")
 
     def read(self) -> list[dict]:
+        """All events; a trailing line that is still being written (invalid JSON) is skipped."""
         if not self.path.exists():
             return []
         with self.path.open(encoding="utf-8") as f:
-            return [json.loads(line) for line in f if line.strip()]
+            lines = [line for line in f if line.strip()]
+        events = []
+        for i, line in enumerate(lines):
+            try:
+                events.append(json.loads(line))
+            except json.JSONDecodeError:
+                if i != len(lines) - 1:
+                    raise
+        return events

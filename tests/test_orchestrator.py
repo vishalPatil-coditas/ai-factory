@@ -1,5 +1,6 @@
 import json
 import subprocess
+import sys
 from collections.abc import Callable
 from pathlib import Path
 
@@ -62,7 +63,7 @@ def settings_for(mini_repo: Path, tmp_path: Path) -> Settings:
 def run(mini_repo: Path, tmp_path: Path, llm: FakeLLM, coder: FakeCoder) -> RunOutcome:
     request = tmp_path / "add-mul.md"
     request.write_text("Add a mul function to calc.py", encoding="utf-8")
-    return run_pipeline(request, settings_for(mini_repo, tmp_path), llm=llm, coder=coder, run_id="r1")
+    return run_pipeline(request, settings_for(mini_repo, tmp_path), llm=llm, coder=coder, run_id="r1", start_reporter=False)
 
 
 def git_out(repo: Path, *args: str) -> str:
@@ -201,7 +202,7 @@ def test_unexpected_error_logs_run_end_and_reraises(mini_repo, tmp_path):
     request.write_text("Add mul", encoding="utf-8")
     settings = settings_for(mini_repo, tmp_path)
     try:
-        run_pipeline(request, settings, llm=llm, coder=FakeCoder([]), run_id="r1")
+        run_pipeline(request, settings, llm=llm, coder=FakeCoder([]), run_id="r1", start_reporter=False)
     except AssertionError:
         pass
     else:
@@ -221,3 +222,58 @@ def test_pristine_change_is_error(mini_repo, tmp_path):
     assert outcome.verdict == "error"
     assert "pristine_changed" in [e["kind"] for e in events(outcome)]
     assert events(outcome)[-1]["verdict"] == "error"
+
+
+class RaisingCoder(FakeCoder):
+    """Applies the scripted edit, then raises (a coder crashing mid-task)."""
+
+    def run(self, task, plan, repo, feedback):
+        super().run(task, plan, repo, feedback)
+        raise RuntimeError("coder blew up")
+
+
+def test_exception_in_fix_loop_resets_to_checkpoint(mini_repo, tmp_path):
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    settings = settings_for(mini_repo, tmp_path)
+    try:
+        run_pipeline(request, settings, llm=make_llm([APPROVED]), coder=RaisingCoder([add_mul]),
+                     run_id="r1", start_reporter=False)
+    except RuntimeError:
+        pass
+    else:
+        raise AssertionError("expected the pipeline to re-raise")
+    repo = settings.runs_root / "r1" / "repo"
+    assert git_out(repo, "status", "--porcelain") == ""  # half-applied edit was discarded
+    assert "def mul" not in (repo / "calc.py").read_text(encoding="utf-8")
+    assert subjects(repo)[0] == "factory: tests"
+    run_ends = [e for e in RunLog(settings.runs_root / "r1" / "events.jsonl").read() if e["kind"] == "run_end"]
+    assert len(run_ends) == 1 and run_ends[0]["verdict"] == "error"
+    assert (settings.runs_root / "r1" / "report.md").exists()
+
+
+def test_run_writes_report_and_status_and_reporter_exits(mini_repo, tmp_path, monkeypatch):
+    started = []
+    real_popen = subprocess.Popen
+
+    def spy(cmd, *a, **kw):
+        proc = real_popen(cmd, *a, **kw)
+        if "factory.reporter" in cmd:
+            started.append((cmd, kw["env"], proc))
+        return proc
+
+    monkeypatch.setattr(subprocess, "Popen", spy)
+    monkeypatch.setenv("GROQ_API_KEY", "gsk_should_not_leak")
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    settings = settings_for(mini_repo, tmp_path)
+    outcome = run_pipeline(request, settings, llm=make_llm([APPROVED]), coder=FakeCoder([add_mul]), run_id="r1")
+    assert outcome.verdict == "full_green"
+    assert len(started) == 1
+    cmd, env, proc = started[0]
+    assert cmd[:3] == [sys.executable, "-m", "factory.reporter"]
+    assert not any(k.upper().endswith("_API_KEY") for k in env)
+    assert proc.poll() is not None  # no orphan
+    assert "full_green" in outcome.paths.report.read_text(encoding="utf-8")
+    latest = json.loads((settings.runs_root / "latest-status.json").read_text(encoding="utf-8"))
+    assert latest["verdict"] == "full_green"

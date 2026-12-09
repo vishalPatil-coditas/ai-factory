@@ -1,4 +1,4 @@
-"""Command line entry point: `factory setup`, `factory proxy`."""
+"""Command line entry point: `factory setup`, `proxy`, `run`, `ui`."""
 
 import argparse
 import os
@@ -6,10 +6,14 @@ import re
 import shutil
 import subprocess
 import sys
+from functools import partial
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 
 from factory.coders.base import child_env
 from factory.config import load_settings
+from factory.errors import FactoryError
+from factory.orchestrator import run_pipeline
 
 ROOT = Path(__file__).resolve().parent.parent
 TINYDB_URL = "https://github.com/msiemens/tinydb"
@@ -112,11 +116,85 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         return 0
 
 
+def cmd_run(args: argparse.Namespace) -> int:
+    settings = load_settings(ROOT / "factory.toml")
+    if args.coder:
+        settings.coder = args.coder  # this run only; factory.toml is untouched
+    try:
+        outcome = run_pipeline(Path(args.request), settings)
+    except FactoryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except Exception as exc:  # the run log and report already record the failure
+        print(f"error: run failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+    print(f"verdict: {outcome.verdict}")
+    print(f"run dir: {outcome.paths.run_dir}")
+    print(f"report: {outcome.paths.report}")
+    return 0 if outcome.verdict in ("full_green", "partial", "no_progress") else 1
+
+
+class UIHandler(BaseHTTPRequestHandler):
+    """Serves the status page at `/` and the reporter's latest snapshot at `/status.json`."""
+
+    def __init__(self, *args, index: Path, status: Path, **kwargs):
+        self.index, self.status = index, status
+        super().__init__(*args, **kwargs)
+
+    def do_GET(self) -> None:
+        route = self.path.split("?", 1)[0]
+        if route in ("/", "/index.html"):
+            self._send(self.index.read_bytes(), "text/html; charset=utf-8")
+        elif route == "/status.json":
+            try:
+                body = self.status.read_bytes()
+            except OSError:  # no run yet, or the reporter is replacing the file
+                body = b"{}"
+            self._send(body, "application/json")
+        else:
+            self._send(b"{}", "application/json", code=404)
+
+    def _send(self, body: bytes, content_type: str, code: int = 200) -> None:
+        self.send_response(code)
+        self.send_header("Content-Type", content_type)
+        self.send_header("Content-Length", str(len(body)))
+        self.send_header("Cache-Control", "no-store")
+        self.end_headers()
+        self.wfile.write(body)
+
+    def log_message(self, format: str, *args) -> None:  # keep the terminal quiet
+        pass
+
+
+def make_ui_server(settings, port: int) -> ThreadingHTTPServer:
+    handler = partial(UIHandler, index=ROOT / "ui" / "index.html", status=settings.runs_root / "latest-status.json")
+    return ThreadingHTTPServer(("127.0.0.1", port), handler)
+
+
+def cmd_ui(args: argparse.Namespace) -> int:
+    server = make_ui_server(load_settings(ROOT / "factory.toml"), args.port)
+    print(f"status page: http://127.0.0.1:{server.server_address[1]}/")
+    try:
+        server.serve_forever()
+    except KeyboardInterrupt:
+        pass
+    finally:
+        server.server_close()
+    return 0
+
+
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="factory")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("setup", help="clone TinyDB v4.9.0 and run its test suite").set_defaults(func=cmd_setup)
     sub.add_parser("proxy", help="run the LiteLLM proxy in the foreground").set_defaults(func=cmd_proxy)
+    run = sub.add_parser("run", help="run the pipeline on a feature request")
+    run.add_argument("--request", required=True, help="path to the request markdown file")
+    run.add_argument("--coder", choices=["openhands", "aider"], help="override the coder for this run")
+    run.set_defaults(func=cmd_run)
+    ui = sub.add_parser("ui", help="serve the status page on 127.0.0.1")
+    ui.add_argument("--port", type=int, default=8765)
+    ui.set_defaults(func=cmd_ui)
     args = parser.parse_args(argv)
     return args.func(args)
 

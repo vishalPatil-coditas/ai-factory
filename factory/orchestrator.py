@@ -6,6 +6,8 @@ tests and at least as good as the previous checkpoint for the new tests; every
 other state is reverted with `reset_hard`.
 """
 
+import subprocess
+import sys
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -15,10 +17,11 @@ from factory.agents.planner import make_plan
 from factory.agents.reviewer import review
 from factory.agents.test_writer import remove_tests, write_tests
 from factory.coders import get_coder
-from factory.coders.base import CoderAdapter
+from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
 from factory.events import RunLog
 from factory.llm import LLMClient, ProxyLLM, preflight
+from factory.reporter import write_report, write_status
 from factory.verifier import (
     TestResult,
     is_build_artifact,
@@ -40,6 +43,7 @@ from factory.workspace import (
 )
 
 AGENT = "orchestrator"
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 Verdict = Literal["full_green", "partial", "baseline_red", "no_progress", "error"]
 
@@ -85,12 +89,42 @@ def _end_fields(outcome: RunOutcome) -> dict:
     }
 
 
+def _start_reporter(settings: Settings, run_dir: Path) -> subprocess.Popen:
+    cmd = [sys.executable, "-m", "factory.reporter", str(run_dir),
+           "--interval", str(settings.reporter_interval_s), "--runs-root", str(settings.runs_root)]
+    return subprocess.Popen(
+        cmd, cwd=PROJECT_ROOT, env=child_env(settings, {}),
+        stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
+    )
+
+
+def _stop_reporter(proc: subprocess.Popen) -> None:
+    """Kill the reporter's whole process tree (on Windows the venv launcher spawns a child python).
+
+    Nothing is lost: `run_pipeline` writes the final status snapshot itself before stopping it.
+    """
+    if proc.poll() is None:
+        _kill_tree(proc)
+    proc.wait()
+
+
+def _error_outcome(run_id: str, paths: RunPaths, events: list[dict]) -> RunOutcome:
+    loops = max((e["loop"] for e in events if isinstance(e.get("loop"), int)), default=0)
+    total = next((e["new_tests_total"] for e in events if e.get("kind") == "loop_start"), 0)
+    try:
+        sha = head(paths.repo)
+    except Exception:
+        sha = ""
+    return RunOutcome(run_id, "error", sha, loops, 0, total, None, paths)
+
+
 def run_pipeline(
     request_path: Path,
     settings: Settings,
     llm: LLMClient | None = None,
     coder: CoderAdapter | None = None,
     run_id: str | None = None,
+    start_reporter: bool = True,
 ) -> RunOutcome:
     if llm is None or coder is None:
         preflight(settings)  # fail fast, before any run directory exists
@@ -100,20 +134,28 @@ def run_pipeline(
     log = RunLog(paths.events)
     llm = llm or ProxyLLM(settings, log)
     coder = coder or get_coder(settings, log)
+    reporter = _start_reporter(settings, paths.run_dir) if start_reporter else None
 
     try:
-        outcome = _execute(request_path, settings, llm, coder, run_id, paths, log, pristine_before)
-    except Exception as exc:
-        log.log(AGENT, "run_end", run_id=run_id, verdict="error", error=f"{type(exc).__name__}: {exc}")
-        raise
-    finally:
-        pristine_changed = snapshot(settings.target_repo) != pristine_before
+        try:
+            outcome = _execute(request_path, settings, llm, coder, run_id, paths, log, pristine_before)
+        except Exception as exc:
+            log.log(AGENT, "run_end", run_id=run_id, verdict="error", error=f"{type(exc).__name__}: {exc}")
+            write_report(paths, _error_outcome(run_id, paths, log.read()), log.read())
+            raise
+        finally:
+            pristine_changed = snapshot(settings.target_repo) != pristine_before
+            if pristine_changed:
+                log.log(AGENT, "pristine_changed", target_repo=str(settings.target_repo))
         if pristine_changed:
-            log.log(AGENT, "pristine_changed", target_repo=str(settings.target_repo))
-    if pristine_changed:
-        outcome.verdict = "error"
-    log.log(AGENT, "run_end", **_end_fields(outcome))
-    return outcome
+            outcome.verdict = "error"
+        log.log(AGENT, "run_end", **_end_fields(outcome))
+        write_report(paths, outcome, log.read())
+        return outcome
+    finally:
+        write_status(paths.run_dir, settings.runs_root)  # final snapshot, includes run_end
+        if reporter is not None:
+            _stop_reporter(reporter)
 
 
 def _execute(
@@ -187,52 +229,57 @@ def _execute(
     verdict: Verdict | None = None
     approved: bool | None = None
     loops = 0
-    for loop in range(1, settings.fix_loop_cap + 1):
-        loops = loop
-        for task in plan.tasks:
-            res = coder.run(task, plan, repo, feedback)
-            log.log(AGENT, "coder", loop=loop, task=task.id, ok=res.ok, timed_out=res.timed_out,
-                    log_tail=res.log_tail[-500:])
+    try:
+        for loop in range(1, settings.fix_loop_cap + 1):
+            loops = loop
+            for task in plan.tasks:
+                res = coder.run(task, plan, repo, feedback)
+                log.log(AGENT, "coder", loop=loop, task=task.id, ok=res.ok, timed_out=res.timed_out,
+                        log_tail=res.log_tail[-500:])
 
-        violations = protected_violations(repo, tests_sha)
-        if violations:
-            reset_hard(repo, checkpoint_sha)
-            feedback = "Protected files changed: " + "; ".join(violations)
-            log.log(AGENT, "revert", loop=loop, reason="protected_violation", violations=violations,
-                    to_sha=checkpoint_sha)
-            continue
-
-        r = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-loop-{loop}.xml", settings.coder_timeout_s)
-        lint_ok, lint_out = run_lint(repo, settings.lint_cmd)
-        now_new = new_passed(r)
-        log.log(AGENT, "verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,
-                lint_ok=lint_ok, new_passed=now_new, new_total=new_total)
-
-        old_ok = not r.crashed and baseline.passed <= r.passed
-        if old_ok and lint_ok and now_new >= checkpoint_new:
-            if _changed_since(repo, checkpoint_sha):
-                checkpoint_sha = commit_all(repo, f"factory: green after loop {loop}")
-            checkpoint_new = now_new
-            log.log(AGENT, "checkpoint", loop=loop, sha=checkpoint_sha, new_passed=now_new)
-            if r.all_green:
-                result = review(diff_text(repo, base_sha), checklist, plan, llm, settings.json_retries)
-                approved = result.approved
-                log.log(AGENT, "review", loop=loop, approved=result.approved,
-                        required_changes=result.required_changes)
-                if result.approved:
-                    verdict = "full_green"
-                    break
-                feedback = "Reviewer requires: " + "; ".join(result.required_changes)
+            violations = protected_violations(repo, tests_sha)
+            if violations:
+                reset_hard(repo, checkpoint_sha)
+                feedback = "Protected files changed: " + "; ".join(violations)
+                log.log(AGENT, "revert", loop=loop, reason="protected_violation", violations=violations,
+                        to_sha=checkpoint_sha)
                 continue
-            feedback = summarize_failures(r)
-        else:
-            feedback = summarize_failures(r)
-            if not lint_ok:
-                feedback += f"\nLint failed:\n{lint_out}"
-            reset_hard(repo, checkpoint_sha)
-            log.log(AGENT, "revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
-                    new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
 
+            r = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-loop-{loop}.xml", settings.coder_timeout_s)
+            lint_ok, lint_out = run_lint(repo, settings.lint_cmd)
+            now_new = new_passed(r)
+            log.log(AGENT, "verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,
+                    lint_ok=lint_ok, new_passed=now_new, new_total=new_total, failed_ids=sorted(r.failed)[:30])
+
+            old_ok = not r.crashed and baseline.passed <= r.passed
+            if old_ok and lint_ok and now_new >= checkpoint_new:
+                if _changed_since(repo, checkpoint_sha):
+                    checkpoint_sha = commit_all(repo, f"factory: green after loop {loop}")
+                checkpoint_new = now_new
+                log.log(AGENT, "checkpoint", loop=loop, sha=checkpoint_sha, new_passed=now_new)
+                if r.all_green:
+                    result = review(diff_text(repo, base_sha), checklist, plan, llm, settings.json_retries)
+                    approved = result.approved
+                    log.log(AGENT, "review", loop=loop, approved=result.approved,
+                            required_changes=result.required_changes)
+                    if result.approved:
+                        verdict = "full_green"
+                        break
+                    feedback = "Reviewer requires: " + "; ".join(result.required_changes)
+                    continue
+                feedback = summarize_failures(r)
+            else:
+                feedback = summarize_failures(r)
+                if not lint_ok:
+                    feedback += f"\nLint failed:\n{lint_out}"
+                reset_hard(repo, checkpoint_sha)
+                log.log(AGENT, "revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
+                        new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
+
+    except Exception:
+        # never leave a half-applied tree behind: restore the last verified checkpoint, then propagate
+        reset_hard(repo, checkpoint_sha)
+        raise
     reset_hard(repo, checkpoint_sha)
     if verdict is None:
         verdict = "partial" if checkpoint_sha != tests_sha else "no_progress"

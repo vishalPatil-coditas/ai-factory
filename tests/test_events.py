@@ -27,3 +27,21 @@ def test_runlog_redacts_openrouter_keys(tmp_path):
     text = (tmp_path / "events.jsonl").read_text()
     assert "sk-or-" not in text
     assert text.count("[redacted]") == 2
+
+
+def test_runlog_read_skips_partial_last_line(tmp_path):
+    path = tmp_path / "events.jsonl"
+    log = RunLog(path)
+    log.log("a", "one")
+    with path.open("a", encoding="utf-8") as f:
+        f.write('{"ts": 1, "agent": "b", "ki')  # writer is mid-line
+    assert [e["kind"] for e in log.read()] == ["one"]
+
+
+def test_runlog_read_still_raises_on_corrupt_middle_line(tmp_path):
+    import pytest
+
+    path = tmp_path / "events.jsonl"
+    path.write_text('{"kind": "a"}\nnot json\n{"kind": "b"}\n', encoding="utf-8")
+    with pytest.raises(ValueError):
+        RunLog(path).read()

@@ -64,3 +64,63 @@ def test_cmd_proxy_missing_openrouter_key_warns(monkeypatch, tmp_path, capsys):
     err = capsys.readouterr().err
     assert "OPENROUTER_API_KEY" in err and "gsk_one" not in err
     assert "OPENROUTER_API_KEY" not in captured["env"]
+
+
+def test_run_command_prints_verdict_and_exit_codes(monkeypatch, tmp_path, capsys):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    seen = {}
+
+    def fake_pipeline(request, settings, **kw):
+        seen["request"], seen["coder"] = request, settings.coder
+        paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md")
+        return SimpleNamespace(verdict=seen["verdict"], paths=paths)
+
+    monkeypatch.setattr(cli, "run_pipeline", fake_pipeline)
+    for verdict, code in [("full_green", 0), ("partial", 0), ("no_progress", 0), ("error", 1), ("baseline_red", 1)]:
+        seen["verdict"] = verdict
+        assert cli.main(["run", "--request", "req.md", "--coder", "aider"]) == code
+        out = capsys.readouterr().out
+        assert f"verdict: {verdict}" in out and "report.md" in out
+    assert seen["request"] == Path("req.md") and seen["coder"] == "aider"
+
+
+def test_run_command_reports_factory_error(monkeypatch, capsys):
+    from factory.errors import FactoryError
+
+    def boom(*a, **kw):
+        raise FactoryError("LiteLLM proxy not reachable")
+
+    monkeypatch.setattr(cli, "run_pipeline", boom)
+    assert cli.main(["run", "--request", "req.md"]) == 1
+    assert "LiteLLM proxy not reachable" in capsys.readouterr().err
+
+
+def test_ui_server_serves_index_and_status(tmp_path, monkeypatch):
+    import json
+    import threading
+    import urllib.request
+    from urllib.error import HTTPError
+
+    from factory.config import Settings
+
+    server = cli.make_ui_server(Settings(runs_root=tmp_path), 0)
+    thread = threading.Thread(target=server.serve_forever, daemon=True)
+    thread.start()
+    try:
+        base = f"http://127.0.0.1:{server.server_address[1]}"
+        assert server.server_address[0] == "127.0.0.1"
+        assert b"/status.json" in urllib.request.urlopen(base + "/").read()
+        assert json.loads(urllib.request.urlopen(base + "/status.json").read()) == {}  # no run yet
+        (tmp_path / "latest-status.json").write_text('{"run_id": "r1"}', encoding="utf-8")
+        assert json.loads(urllib.request.urlopen(base + "/status.json").read()) == {"run_id": "r1"}
+        try:
+            urllib.request.urlopen(base + "/nope")
+        except HTTPError as exc:
+            assert exc.code == 404
+        else:
+            raise AssertionError("expected 404")
+    finally:
+        server.shutdown()
+        server.server_close()
