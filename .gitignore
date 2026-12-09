@@ -14,3 +14,6 @@ __pycache__/
 # practice target and local outputs
 workspace/
 runs/
+
+# agent workflow scratch
+.superpowers/
