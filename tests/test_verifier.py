@@ -282,6 +282,31 @@ def test_run_tests_marks_fixture_errors(mini_repo, tmp_path):
     assert not failed_for_right_reason(detail)
 
 
+def test_run_tests_marks_teardown_errors(mini_repo, tmp_path):
+    (mini_repo / "tests" / "test_td.py").write_text(
+        "import pytest\n\n\n@pytest.fixture\ndef fx():\n    yield\n    raise AttributeError('x')\n\n\n"
+        "def test_uses(fx):\n    pass\n",
+        encoding="utf-8",
+    )
+    result = _run(mini_repo, tmp_path)
+    (detail,) = result.failures.values()
+    assert detail.startswith("TeardownError")
+    assert not failed_for_right_reason(detail)
+
+
+def test_protected_test_and_testing_directories(mini_repo):
+    base = workspace.head(mini_repo)
+    for d in ("test", "testing", "pkg/test"):
+        (mini_repo / d).mkdir(parents=True)
+        (mini_repo / d / "helper.py").write_text("y = 1\n", encoding="utf-8")
+    (mini_repo / "contest").mkdir()
+    (mini_repo / "contest" / "helper.py").write_text("y = 1\n", encoding="utf-8")
+    joined = "\n".join(protected_violations(mini_repo, base))
+    for name in ("test/helper.py", "testing/helper.py", "pkg/test/helper.py"):
+        assert f"protected file changed: {name}" in joined
+    assert "contest" not in joined
+
+
 @pytest.mark.parametrize(
     "detail, expected",
     [
@@ -301,6 +326,7 @@ def test_run_tests_marks_fixture_errors(mini_repo, tmp_path):
         ("ValueError: invalid literal for int() with base 10: 'x'", False),
         ("Failed: custom message", False),
         ("SetupError: failed on setup with \"AttributeError: 'x'\"", False),
+        ("TeardownError: failed on teardown with \"AttributeError: 'x'\"", False),
         ("", False),
     ],
 )

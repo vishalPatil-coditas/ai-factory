@@ -28,6 +28,7 @@ _PROTECTED_BASENAMES = (
     "tox.ini",
     "setup.cfg",
 )
+_PROTECTED_DIRS = ("tests", "test", "testing")
 _SKIP_PATTERN = re.compile(r"pytest\.mark\.skip|pytest\.mark\.xfail|pytest\.skip\(|@unittest\.skip")
 
 
@@ -68,6 +69,7 @@ def _crash(message: str) -> TestResult:
 
 _LOCATION_TYPE = re.compile(r":\d+: (\S+)\s*$")
 _SETUP_PREFIX = "failed on setup with"
+_TEARDOWN_PREFIX = "failed on teardown with"
 
 
 def _failure_detail(element: ET.Element) -> str:
@@ -76,7 +78,7 @@ def _failure_detail(element: ET.Element) -> str:
     pytest's message omits the type for plain `assert` failures, but the last line of the
     element text is always `path:line: <ExceptionType>`, so the type is taken from there.
     Errors raised while setting up a fixture are tagged `SetupError` so they never look like
-    a missing feature.
+    a missing feature; teardown errors are tagged `TeardownError` for the same reason.
     """
     text = (element.text or "").strip()
     message = element.get("message")
@@ -87,6 +89,8 @@ def _failure_detail(element: ET.Element) -> str:
     exc_type = match.group(1) if match else ""
     if message.startswith(_SETUP_PREFIX):
         return f"SetupError: {message}"
+    if message.startswith(_TEARDOWN_PREFIX):
+        return f"TeardownError: {message}"
     if exc_type and not message.startswith(f"{exc_type}:"):
         return f"{exc_type}: {message}"
     return message
@@ -202,7 +206,7 @@ def is_build_artifact(path: str) -> bool:
 
 def _is_protected_path(path: str) -> bool:
     posix = PurePosixPath(path)
-    if "tests" in posix.parts[:-1]:
+    if any(part in _PROTECTED_DIRS for part in posix.parts[:-1]):
         return True
     return any(fnmatch.fnmatchcase(posix.name, pattern) for pattern in _PROTECTED_BASENAMES)
 
