@@ -5,6 +5,7 @@ from pathlib import Path
 from factory import workspace
 from factory.verifier import (
     TestResult,
+    is_build_artifact,
     protected_violations,
     run_lint,
     run_tests,
@@ -74,10 +75,15 @@ def test_run_tests_skipped_is_neither_passed_nor_failed(mini_repo, tmp_path):
     assert not any("skipped" in t for t in result.passed | result.failed)
 
 
-def test_run_tests_does_not_leak_groq_key(mini_repo, tmp_path, monkeypatch):
+def test_run_tests_does_not_leak_api_keys(mini_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "secret-value")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "secret-value")
+    monkeypatch.setenv("some_other_api_key", "secret-value")
+    monkeypatch.setenv("KEEP_ME", "1")
     (mini_repo / "tests" / "test_calc.py").write_text(
-        "import os\n\n\ndef test_no_key():\n    assert 'GROQ_API_KEY' not in os.environ\n",
+        "import os\n\n\ndef test_no_key():\n"
+        "    assert not [k for k in os.environ if k.upper().endswith('_API_KEY')]\n"
+        "    assert os.environ['KEEP_ME'] == '1'\n",
         encoding="utf-8",
     )
     assert _run(mini_repo, tmp_path).all_green
@@ -209,6 +215,24 @@ def test_protected_clean_change(mini_repo):
     base = workspace.head(mini_repo)
     (mini_repo / "calc.py").write_text("def add(a, b):\n    return b + a\n", encoding="utf-8")
     assert protected_violations(mini_repo, base) == []
+
+
+def test_protected_ignores_pycache_and_pyc(mini_repo, tmp_path):
+    base = workspace.head(mini_repo)
+    result = _run(mini_repo, tmp_path)  # pytest leaves __pycache__ behind (mini_repo has no .gitignore)
+    assert result.all_green
+    assert any("__pycache__" in p for p in workspace.changed_files(mini_repo, base))
+    (mini_repo / "stray.pyc").write_bytes(b"\x00")
+    assert protected_violations(mini_repo, base) == []
+
+
+def test_is_build_artifact():
+    assert is_build_artifact("tests/__pycache__/test_calc.cpython-312.pyc")
+    assert is_build_artifact("pkg\\__pycache__\\x.py")
+    assert is_build_artifact("stray.pyc")
+    assert is_build_artifact("mod.pyo")
+    assert not is_build_artifact("tests/test_calc.py")
+    assert not is_build_artifact("calc.py")
 
 
 def test_summarize_failures_truncates_and_lists_ids():

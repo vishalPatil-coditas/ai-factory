@@ -1,6 +1,11 @@
 """Test doubles. Unit tests never touch the network."""
 
+from collections.abc import Callable
+from pathlib import Path
+
+from factory.coders.base import CoderAdapter, CoderResult
 from factory.llm import LLMClient
+from factory.schemas import Plan, Task
 
 
 class FakeLLM(LLMClient):
@@ -16,3 +21,18 @@ class FakeLLM(LLMClient):
         if not queue:
             raise AssertionError(f"FakeLLM has no reply left for agent {agent!r}")
         return queue.pop(0)
+
+
+class FakeCoder(CoderAdapter):
+    """Applies one scripted edit per `run` call; records the feedback each call received."""
+
+    def __init__(self, edits: list[Callable[[Path], None]]):
+        self.edits = list(edits)
+        self.feedbacks: list[str | None] = []
+
+    def run(self, task: Task, plan: Plan, repo: Path, feedback: str | None) -> CoderResult:
+        self.feedbacks.append(feedback)
+        if not self.edits:
+            raise AssertionError("FakeCoder has no edit left")
+        self.edits.pop(0)(repo)
+        return CoderResult(ok=True, timed_out=False, log_tail="")

@@ -1,4 +1,6 @@
+import os
 import subprocess
+import sys
 from pathlib import Path
 
 from factory import workspace
@@ -22,6 +24,20 @@ def test_create_run_in_path_with_spaces(mini_repo, tmp_path):
     # clone must not rewrite line endings (system autocrlf may be true)
     assert workspace.snapshot(paths.repo)[1] == ""
     assert workspace.changed_files(paths.repo, workspace.head(paths.repo)) == []
+
+
+def test_run_copy_ignores_build_artifacts(mini_repo, tmp_path):
+    repo = workspace.create_run(mini_repo, tmp_path / "factory runs", "r1").repo
+    base = workspace.head(repo)
+    subprocess.run(
+        [sys.executable, "-c", "import calc"], cwd=repo, check=True, env={**os.environ, "PYTHONPATH": str(repo)}
+    )
+    assert list(repo.rglob("__pycache__"))  # the interpreter really created one
+    (repo / ".pytest_cache").mkdir()
+    (repo / ".pytest_cache" / "x").write_text("x", encoding="utf-8")
+    assert workspace.changed_files(repo, base) == []
+    workspace.commit_all(repo, "artifacts")
+    assert _git_out(repo, "ls-files").split() == ["calc.py", "pytest.ini", "tests/test_calc.py"]
 
 
 def test_commit_and_reset(mini_repo):

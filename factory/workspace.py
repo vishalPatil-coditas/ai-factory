@@ -19,6 +19,9 @@ class RunPaths:
     context: Path
 
 
+_RUN_EXCLUDES = ("__pycache__/", "*.pyc", "*.pyo", ".pytest_cache/")
+
+
 def _git(cwd: Path, *args: str) -> str:
     cmd = ["git", *args]
     try:
@@ -49,6 +52,11 @@ def create_run(src_repo: Path, runs_root: Path, run_id: str) -> RunPaths:
     _git(repo, "config", "core.autocrlf", "false")
     _git(repo, "config", "user.name", "factory")
     _git(repo, "config", "user.email", "factory@localhost")
+    # Build artifacts must never be committed or shown in diffs, even without a .gitignore.
+    exclude = repo / ".git" / "info" / "exclude"
+    exclude.parent.mkdir(parents=True, exist_ok=True)
+    with exclude.open("a", encoding="utf-8", newline="\n") as f:
+        f.write("\n" + "\n".join(_RUN_EXCLUDES) + "\n")
     return RunPaths(
         run_dir=run_dir,
         repo=repo,
