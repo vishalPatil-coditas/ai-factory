@@ -1,0 +1,100 @@
+"""LLM client: abstract interface with JSON retries, and the LiteLLM-proxy implementation."""
+
+import time
+import urllib.error
+import urllib.request
+from abc import ABC, abstractmethod
+from typing import TypeVar
+
+import openai
+from pydantic import BaseModel, ValidationError
+
+from factory.config import Settings
+from factory.errors import FactoryError
+from factory.events import RunLog
+
+T = TypeVar("T", bound=BaseModel)
+
+_JSON_INSTRUCTION = "Respond with a single JSON object only. No prose, no markdown fences."
+
+
+def _strip_fences(text: str) -> str:
+    text = text.strip()
+    if text.startswith("```"):
+        text = text.split("\n", 1)[1] if "\n" in text else ""
+        if text.rstrip().endswith("```"):
+            text = text.rstrip()[:-3]
+    return text.strip()
+
+
+class LLMClient(ABC):
+    @abstractmethod
+    def complete(self, alias: str, messages: list[dict], agent: str) -> str:
+        """Return the model's text reply."""
+
+    def complete_json(
+        self, alias: str, messages: list[dict], schema: type[T], agent: str, retries: int = 3
+    ) -> T:
+        convo = [*messages, {"role": "user", "content": _JSON_INSTRUCTION}]
+        last_error = ""
+        for _ in range(retries):
+            reply = self.complete(alias, convo, agent)
+            try:
+                return schema.model_validate_json(_strip_fences(reply))
+            except (ValidationError, ValueError) as e:
+                last_error = str(e)
+                convo = [
+                    *convo,
+                    {"role": "assistant", "content": reply},
+                    {
+                        "role": "user",
+                        "content": f"That was not valid: {last_error}\n{_JSON_INSTRUCTION}",
+                    },
+                ]
+        raise FactoryError(
+            f"{agent}: no valid JSON after {retries} attempts. Last error: {last_error}"
+        )
+
+
+class ProxyLLM(LLMClient):
+    def __init__(self, settings: Settings, log: RunLog):
+        self.log = log
+        self.client = openai.OpenAI(
+            base_url=settings.proxy_url.rstrip("/") + "/v1",
+            api_key=settings.proxy_key,
+            timeout=180,
+        )
+
+    def complete(self, alias: str, messages: list[dict], agent: str) -> str:
+        start = time.monotonic()
+        try:
+            resp = self.client.chat.completions.create(model=alias, messages=messages)
+        except Exception as e:
+            self.log.log(
+                agent, "llm_call", alias=alias, latency_s=round(time.monotonic() - start, 2),
+                ok=False, error=str(e),
+            )
+            raise
+        usage = resp.usage
+        self.log.log(
+            agent,
+            "llm_call",
+            alias=alias,
+            prompt_tokens=usage.prompt_tokens if usage else None,
+            completion_tokens=usage.completion_tokens if usage else None,
+            latency_s=round(time.monotonic() - start, 2),
+            ok=True,
+        )
+        return resp.choices[0].message.content or ""
+
+
+def preflight(settings: Settings) -> None:
+    """Fail fast if the LiteLLM proxy is not up."""
+    url = settings.proxy_url.rstrip("/")
+    try:
+        with urllib.request.urlopen(f"{url}/health/liveliness", timeout=3):
+            return
+    except (urllib.error.URLError, OSError) as e:
+        raise FactoryError(
+            f"LiteLLM proxy not reachable at {settings.proxy_url} \u2014 run `uv run factory proxy`"
+        ) from e

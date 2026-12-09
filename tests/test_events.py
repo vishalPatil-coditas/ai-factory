@@ -1,0 +1,21 @@
+from factory.events import RunLog
+
+
+def test_runlog_redacts_keys(tmp_path):
+    log = RunLog(tmp_path / "events.jsonl")
+    log.log("x", "note", text="key gsk_abc123")
+    assert "gsk_" not in (tmp_path / "events.jsonl").read_text()
+
+
+def test_runlog_roundtrip(tmp_path):
+    log = RunLog(tmp_path / "sub" / "events.jsonl")
+    log.log("planner", "llm_call", alias="planner", ok=True)
+    log.log("coder", "note", text="hi")
+    events = log.read()
+    assert [e["agent"] for e in events] == ["planner", "coder"]
+    assert events[0]["kind"] == "llm_call" and events[0]["ok"] is True
+    assert "ts" in events[0]
+
+
+def test_runlog_read_missing_file(tmp_path):
+    assert RunLog(tmp_path / "none.jsonl").read() == []
