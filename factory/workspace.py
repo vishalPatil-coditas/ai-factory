@@ -44,7 +44,7 @@ def create_run(src_repo: Path, runs_root: Path, run_id: str) -> RunPaths:
     run_dir = runs_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     repo = run_dir / "repo"
-    _git(run_dir, "clone", str(src_repo), str(repo))
+    _git(run_dir, "clone", "-c", "core.autocrlf=false", str(src_repo), str(repo))
     _git(repo, "remote", "remove", "origin")
     _git(repo, "config", "core.autocrlf", "false")
     _git(repo, "config", "user.name", "factory")

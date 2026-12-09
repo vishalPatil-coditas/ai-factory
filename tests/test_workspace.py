@@ -19,6 +19,9 @@ def test_create_run_in_path_with_spaces(mini_repo, tmp_path):
     assert paths.context.name == "CONTEXT.md"
     assert _git_out(paths.repo, "remote").strip() == ""
     assert workspace.head(paths.repo) == workspace.head(mini_repo)
+    # clone must not rewrite line endings (system autocrlf may be true)
+    assert workspace.snapshot(paths.repo)[1] == ""
+    assert workspace.changed_files(paths.repo, workspace.head(paths.repo)) == []
 
 
 def test_commit_and_reset(mini_repo):
