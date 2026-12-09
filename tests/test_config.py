@@ -5,6 +5,7 @@ import pytest
 from pydantic import ValidationError
 
 from factory.config import Settings, load_settings
+from factory.errors import FactoryError
 
 
 def test_load_settings_defaults(tmp_path):
@@ -37,3 +38,42 @@ def test_settings_constructible_directly_with_python_substituted():
     assert s.proxy_url == "http://example:1"
     assert s.test_cmd[0] == sys.executable
     assert "{python}" not in s.test_cmd
+
+
+def test_runs_root_defaults_to_sibling_of_toml_folder(tmp_path, monkeypatch):
+    monkeypatch.delenv("FACTORY_RUNS_ROOT", raising=False)
+    repo = tmp_path / "repo"
+    repo.mkdir()
+    (repo / "factory.toml").write_text('target_repo = "workspace/tinydb"\n')
+    s = load_settings(repo / "factory.toml")
+    assert s.runs_root == repo.resolve() / ".." / "factory-runs"
+    assert s.runs_root.resolve() == (tmp_path / "factory-runs").resolve()
+
+
+def test_factory_toml_runs_root_is_sibling_of_repo(monkeypatch):
+    monkeypatch.delenv("FACTORY_RUNS_ROOT", raising=False)
+    root = Path(__file__).resolve().parent.parent
+    s = load_settings(root / "factory.toml")
+    assert s.runs_root.resolve() == (root.parent / "factory-runs").resolve()
+
+
+def test_env_override_wins_for_runs_root(tmp_path, monkeypatch):
+    (tmp_path / "factory.toml").write_text('runs_root = "runs"\n')
+    other = tmp_path / "elsewhere"
+    monkeypatch.setenv("FACTORY_RUNS_ROOT", str(other))
+    assert load_settings(tmp_path / "factory.toml").runs_root == other
+
+
+def test_drive_letter_path_on_non_windows_raises(tmp_path, monkeypatch):
+    monkeypatch.delenv("FACTORY_RUNS_ROOT", raising=False)
+    monkeypatch.setattr("factory.config._on_windows", lambda: False)
+    (tmp_path / "factory.toml").write_text('runs_root = "C:/Gen AI/factory-runs"\n')
+    with pytest.raises(FactoryError, match="drive-letter"):
+        load_settings(tmp_path / "factory.toml")
+
+
+def test_drive_letter_path_on_windows_is_accepted(tmp_path, monkeypatch):
+    monkeypatch.delenv("FACTORY_RUNS_ROOT", raising=False)
+    monkeypatch.setattr("factory.config._on_windows", lambda: True)
+    (tmp_path / "factory.toml").write_text('runs_root = "C:/Gen AI/factory-runs"\n')
+    assert load_settings(tmp_path / "factory.toml").runs_root.name == "factory-runs"

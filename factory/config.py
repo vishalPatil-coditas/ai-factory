@@ -1,5 +1,7 @@
 """Factory settings, loaded from factory.toml."""
 
+import os
+import re
 import sys
 import tomllib
 from pathlib import Path
@@ -7,9 +9,11 @@ from typing import Literal
 
 from pydantic import BaseModel, model_validator
 
+from factory.errors import FactoryError
+
 
 class Settings(BaseModel):
-    runs_root: Path = Path("C:/Gen AI/factory-runs")
+    runs_root: Path = Path("../factory-runs")
     target_repo: Path = Path("workspace/tinydb")
     proxy_url: str = "http://127.0.0.1:4000"
     proxy_key: str = "sk-factory-local"
@@ -31,6 +35,11 @@ class Settings(BaseModel):
 
 
 _PATH_FIELDS = ("runs_root", "target_repo", "checklist")
+_DRIVE_LETTER = re.compile(r"^[A-Za-z]:[\\/]")
+
+
+def _on_windows() -> bool:
+    return sys.platform == "win32"
 
 
 def load_settings(path: Path = Path("factory.toml")) -> Settings:
@@ -38,9 +47,17 @@ def load_settings(path: Path = Path("factory.toml")) -> Settings:
     path = Path(path)
     data = tomllib.loads(path.read_text(encoding="utf-8"))
     settings = Settings(**data)
+    runs_override = os.environ.get("FACTORY_RUNS_ROOT")
+    if runs_override:
+        settings.runs_root = Path(runs_override)
     base = path.resolve().parent
     for name in _PATH_FIELDS:
         value = getattr(settings, name)
+        if not _on_windows() and _DRIVE_LETTER.match(str(value)):
+            raise FactoryError(
+                f"{name} = {str(value)!r} is a Windows drive-letter path but this host is not Windows; "
+                "use a relative path in factory.toml (relative to its folder) or set FACTORY_RUNS_ROOT"
+            )
         if not value.is_absolute():
             setattr(settings, name, base / value)
     return settings
