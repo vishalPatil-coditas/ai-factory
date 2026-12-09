@@ -496,3 +496,52 @@ def test_no_revision_when_old_suite_is_broken(mini_repo, tmp_path):
                   FakeCoder([breaks_old] * 5))
     assert "tests_revised" not in kinds(outcome)
     assert "tests_revision_rejected" not in kinds(outcome)
+
+
+# --- final-review fixes: transient LLM errors must not void a run -----------------------
+
+
+class FailingAgentLLM(FakeLLM):
+    """FakeLLM whose given agent raises a transient provider error instead of replying."""
+
+    def __init__(self, replies, failing_agent: str):
+        super().__init__(replies)
+        self.failing_agent = failing_agent
+
+    def complete(self, alias, messages, agent):
+        if agent == self.failing_agent:
+            raise ConnectionError("provider down")
+        return super().complete(alias, messages, agent)
+
+
+def test_reviewer_outage_keeps_full_green(mini_repo, tmp_path):
+    llm = FailingAgentLLM(
+        {"analyst": ["Use pytest."], "planner": [json.dumps(PLAN)], "test_writer": writer_reply(MUL_TEST)},
+        failing_agent="reviewer",
+    )
+    outcome = run(mini_repo, tmp_path, llm, FakeCoder([add_mul]))
+    assert outcome.verdict == "full_green"
+    assert outcome.reviewer_approved is None
+    unavailable = [e for e in events(outcome) if e["kind"] == "review_unavailable"]
+    assert len(unavailable) == 1 and "provider down" in unavailable[0]["error"]
+    assert subjects(outcome.paths.repo)[0] == "factory: green after loop 1"
+
+
+def test_revision_llm_outage_is_rejected_not_fatal(mini_repo, tmp_path):
+    llm = FailingAgentLLM(
+        {"analyst": ["Use pytest."], "planner": [json.dumps(PLAN)], "test_writer": writer_reply(WRONG_EXPECTATION)},
+        failing_agent="NONE",
+    )
+    real = llm.complete
+
+    def complete(alias, messages, agent):
+        if agent == "test_writer" and not llm.replies["test_writer"]:
+            raise ConnectionError("provider down")
+        return real(alias, messages, agent)
+
+    llm.complete = complete
+    outcome = run(mini_repo, tmp_path, llm, FakeCoder([add_mul] + [noop] * 4))
+    rejected = [e for e in events(outcome) if e["kind"] == "tests_revision_rejected"]
+    assert len(rejected) == 1 and "provider down" in rejected[0]["reason"]
+    assert outcome.verdict == "partial"
+    assert "tests_revised" not in kinds(outcome)

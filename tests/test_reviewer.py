@@ -43,13 +43,13 @@ def test_review_parses():
 
 def test_review_prompt_contents_and_diff_truncation():
     llm = Spy({"reviewer": [APPROVED]})
-    diff = "A" * 30_000 + "TAILMARKER"
+    diff = "A" * 20_000 + "TAILMARKER"
     review(diff, "CHECKLIST-TEXT", PLAN, llm, retries=3)
     prompt = llm.prompts[0]
     assert "CHECKLIST-TEXT" in prompt
     assert "Add subtract" in prompt
     assert "subtract(3, 1) == 2" in prompt
-    assert "A" * 30_000 in prompt
+    assert "A" * 20_000 in prompt
     assert "TAILMARKER" not in prompt
     assert "approved" in prompt and "required_changes" in prompt
 
@@ -64,3 +64,20 @@ def test_checklist_covers_standards():
     text = CHECKLIST.lower()
     for word in ("type hint", "docstring", "print", "test", "style"):
         assert word in text
+
+
+def test_review_diff_truncation_is_marked():
+    from factory.agents.reviewer import MAX_DIFF_CHARS
+
+    assert MAX_DIFF_CHARS == 20_000
+    llm = Spy({"reviewer": [APPROVED]})
+    review("A" * (MAX_DIFF_CHARS + 123) + "TAILMARKER", "c", PLAN, llm, retries=3)
+    prompt = llm.prompts[0]
+    assert "[diff truncated: 133 more characters not shown]" in prompt
+    assert "TAILMARKER" not in prompt
+
+
+def test_review_short_diff_has_no_marker():
+    llm = Spy({"reviewer": [APPROVED]})
+    review("small diff", "c", PLAN, llm, retries=3)
+    assert "diff truncated" not in llm.prompts[0]

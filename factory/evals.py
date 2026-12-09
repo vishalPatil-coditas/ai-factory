@@ -12,9 +12,9 @@ from pathlib import Path
 
 from factory.config import Settings
 from factory.events import RunLog
-from factory.orchestrator import RunOutcome, run_pipeline
+from factory.orchestrator import RunOutcome, _error_outcome, run_pipeline
 from factory.verifier import run_tests
-from factory.workspace import new_run_id
+from factory.workspace import RunPaths, new_run_id
 
 EVALS_DIR = Path(__file__).resolve().parent.parent / "evals"
 HIDDEN_PREFIX = "tests.hidden."  # junit classname prefix of tests under tests/hidden/
@@ -113,15 +113,36 @@ def score_run(outcome: RunOutcome, hidden_dir: Path, settings: Settings, request
     )
 
 
-def _error_row(request: str, run_dir: Path, hidden_dir: Path, exc: Exception) -> EvalRow:
+def _clean(text: str) -> str:
+    return text.replace("\n", " ").replace("|", "/")[:300]
+
+
+def _error_row(request: str, run_dir: Path, hidden_dir: Path, exc: Exception, verdict: str = "error",
+               loops: int | None = None) -> EvalRow:
+    """A row for a request that could not be scored; the error goes in notes, verdict is kept as given."""
     events = RunLog(run_dir / "events.jsonl").read()
-    loops = max((e["loop"] for e in events if isinstance(e.get("loop"), int)), default=0)
+    if loops is None:
+        loops = max((e["loop"] for e in events if isinstance(e.get("loop"), int)), default=0)
     tokens, _ = _tokens(events)
+    prefix = "scoring failed: " if verdict != "error" else ""
     return EvalRow(
-        request=request, verdict="error", hidden_passed=0, hidden_total=_static_hidden_count(hidden_dir),
+        request=request, verdict=verdict, hidden_passed=0, hidden_total=_static_hidden_count(hidden_dir),
         suite_green=False, loops=loops, tokens=tokens, wall_s=_wall_s(events), infra=_rate_limited(events),
-        notes=f"{type(exc).__name__}: {exc}".replace("\n", " ").replace("|", "/")[:300],
+        notes=_clean(f"{prefix}{type(exc).__name__}: {exc}"),
     )
+
+
+def _salvage_outcome(run_id: str, run_dir: Path) -> RunOutcome | None:
+    """The outcome of a run whose pipeline raised: its run copy at the last checkpoint, if it exists."""
+    repo = run_dir / "repo"
+    if not (repo / ".git").exists():
+        return None
+    paths = RunPaths(run_dir=run_dir, repo=repo, events=run_dir / "events.jsonl", status=run_dir / "status.json",
+                     report=run_dir / "report.md", plan=run_dir / "plan.json", context=run_dir / "CONTEXT.md")
+    try:
+        return _error_outcome(run_id, paths, RunLog(paths.events).read())
+    except Exception:
+        return None
 
 
 def format_table(rows: list[EvalRow]) -> str:
@@ -162,11 +183,23 @@ def run_evals(settings: Settings, only: list[str] | None = None) -> list[EvalRow
             request_path = EVALS_DIR / "requests" / f"{stem}.md"
             hidden_dir = EVALS_DIR / "hidden_tests" / stem
             run_id = new_run_id(request_path)
+            run_dir = settings.runs_root / run_id
+            outcome, pipeline_exc = None, None
             try:
                 outcome = run_pipeline(request_path, settings, run_id=run_id)
-                row = score_run(outcome, hidden_dir, settings, request=stem)
             except Exception as exc:  # one failed request must not stop the others
-                row = _error_row(stem, settings.runs_root / run_id, hidden_dir, exc)
+                pipeline_exc = exc
+                outcome = _salvage_outcome(run_id, run_dir)  # score whatever the run copy holds at its checkpoint
+            if outcome is None:
+                row = _error_row(stem, run_dir, hidden_dir, pipeline_exc)
+            else:
+                try:
+                    row = score_run(outcome, hidden_dir, settings, request=stem)
+                except Exception as exc:
+                    row = _error_row(stem, run_dir, hidden_dir, exc, verdict=outcome.verdict, loops=outcome.loops)
+                if pipeline_exc is not None:
+                    note = _clean(f"pipeline raised {type(pipeline_exc).__name__}: {pipeline_exc}")
+                    row.notes = f"{row.notes}; {note}" if row.notes else note
             rows.append(row)
             write_report()  # keep finished rows even if a later request is interrupted
             print(f"{stem}: {row.verdict}, hidden {row.hidden_passed}/{row.hidden_total}", flush=True)

@@ -273,9 +273,9 @@ def _execute(
         reset_hard(repo, checkpoint_sha)
         try:
             revise_tests(plan, context, repo, llm, files, failures, diff_text(repo, tests_sha), settings.json_retries)
-        except FactoryError as exc:
+        except Exception as exc:  # FactoryError or a transient LLM/provider error: the revision is optional
             reset_hard(repo, checkpoint_sha)
-            log.log(AGENT, "tests_revision_rejected", loop=loop, reason=str(exc)[:500])
+            log.log(AGENT, "tests_revision_rejected", loop=loop, reason=f"{type(exc).__name__}: {exc}"[:500])
             return None
         rr = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-revision-{loop}.xml", settings.coder_timeout_s)
         revised_ids = _new_ids(rr.passed | rr.failed, modules)
@@ -328,7 +328,13 @@ def _execute(
                     revision_done = True
                     r = revise(loop, r) or r
                 if r.all_green:
-                    result = review(diff_text(repo, base_sha), checklist, plan, llm, settings.json_retries)
+                    try:
+                        result = review(diff_text(repo, base_sha), checklist, plan, llm, settings.json_retries)
+                    except Exception as exc:  # a provider outage must not void a verified-green run
+                        log.log(AGENT, "review_unavailable", loop=loop, error=f"{type(exc).__name__}: {exc}"[:500])
+                        approved = None
+                        verdict = "full_green"
+                        break
                     approved = result.approved
                     log.log(AGENT, "review", loop=loop, approved=result.approved,
                             required_changes=result.required_changes)

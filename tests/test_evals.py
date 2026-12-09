@@ -171,3 +171,46 @@ def test_keyboard_interrupt_keeps_the_rows_done_so_far(mini_repo, tmp_path, monk
     [report] = list(settings.runs_root.glob("evals-*.md"))  # one file for the whole session
     text = report.read_text(encoding="utf-8")
     assert "| 01-a | full_green | 1/2 |" in text and "02-b" not in text
+
+
+def _one_request(tmp_path, monkeypatch, stem="01-a"):
+    evals_dir = tmp_path / "evals"
+    (evals_dir / "requests").mkdir(parents=True)
+    (evals_dir / "requests" / f"{stem}.md").write_text("do it", encoding="utf-8")
+    d = evals_dir / "hidden_tests" / stem
+    d.mkdir(parents=True)
+    (d / "test_hidden_mul.py").write_text(HIDDEN_TESTS, encoding="utf-8")
+    monkeypatch.setattr(evals, "EVALS_DIR", evals_dir)
+
+
+def test_pipeline_raise_with_run_copy_is_still_scored(mini_repo, tmp_path, monkeypatch):
+    _one_request(tmp_path, monkeypatch)
+    settings = Settings(runs_root=tmp_path / "runs root", target_repo=mini_repo)
+
+    def fake_pipeline(request_path, settings, run_id=None, **kw):
+        finished_run(mini_repo, tmp_path, run_id=run_id)  # the run copy with mul implemented survives
+        raise RuntimeError("reporter exploded")
+
+    monkeypatch.setattr(evals, "run_pipeline", fake_pipeline)
+    [row] = run_evals(settings)
+    assert row.verdict == "error"
+    assert (row.hidden_passed, row.hidden_total) == (1, 2)  # real counts, not 0/static
+    assert "reporter exploded" in row.notes
+
+
+def test_scoring_failure_keeps_the_real_verdict(mini_repo, tmp_path, monkeypatch):
+    _one_request(tmp_path, monkeypatch)
+    settings = Settings(runs_root=tmp_path / "runs root", target_repo=mini_repo)
+
+    def fake_pipeline(request_path, settings, run_id=None, **kw):
+        return finished_run(mini_repo, tmp_path, run_id=run_id)[0]
+
+    def bad_score(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(evals, "run_pipeline", fake_pipeline)
+    monkeypatch.setattr(evals, "score_run", bad_score)
+    [row] = run_evals(settings)
+    assert row.verdict == "full_green"
+    assert row.loops == 2
+    assert "scoring failed" in row.notes and "disk full" in row.notes
