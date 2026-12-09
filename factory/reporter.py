@@ -53,7 +53,7 @@ def _duration(seconds: float) -> str:
 
 def _write_atomic(path: Path, text: str) -> None:
     """Replace `path` in one step so a concurrent reader never sees a half-written file."""
-    tmp = path.with_name(path.name + ".tmp")
+    tmp = path.with_name(f"{path.name}.{os.getpid()}.tmp")  # per-process: two writers never share a tmp file
     tmp.write_text(text, encoding="utf-8", newline="\n")
     for attempt in range(5):
         try:
@@ -61,8 +61,8 @@ def _write_atomic(path: Path, text: str) -> None:
             return
         except PermissionError:  # Windows: a reader holds the target open
             time.sleep(0.05 * (attempt + 1))
-    path.write_text(text, encoding="utf-8", newline="\n")
     tmp.unlink(missing_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
 
 
 def write_status(run_dir: Path, runs_root: Path) -> dict:
@@ -129,7 +129,10 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     runs_root = args.runs_root or args.run_dir.parent
     while True:
-        status = write_status(args.run_dir, runs_root)
+        try:
+            status = write_status(args.run_dir, runs_root)
+        except Exception:  # e.g. a transient file lock; try again next interval
+            status = {"verdict": None}
         if status["verdict"] is not None:
             return 0
         time.sleep(args.interval)

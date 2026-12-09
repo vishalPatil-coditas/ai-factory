@@ -277,3 +277,69 @@ def test_run_writes_report_and_status_and_reporter_exits(mini_repo, tmp_path, mo
     assert "full_green" in outcome.paths.report.read_text(encoding="utf-8")
     latest = json.loads((settings.runs_root / "latest-status.json").read_text(encoding="utf-8"))
     assert latest["verdict"] == "full_green"
+
+
+def _boom(*a, **kw):
+    raise OSError("reporter disk trouble")
+
+
+def test_reporter_failures_do_not_change_verdict(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    monkeypatch.setattr(orchestrator, "write_status", _boom)
+    monkeypatch.setattr(orchestrator, "write_report", _boom)
+    monkeypatch.setattr(orchestrator, "_start_reporter", _boom)
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    outcome = run_pipeline(request, settings_for(mini_repo, tmp_path), llm=make_llm([APPROVED]),
+                           coder=FakeCoder([add_mul]), run_id="r1")  # start_reporter=True on purpose
+    assert outcome.verdict == "full_green"
+    errors = [e["what"] for e in events(outcome) if e["kind"] == "reporter_error"]
+    assert errors == ["start", "report", "status"]
+
+
+def test_reporter_failures_do_not_mask_pipeline_error(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    monkeypatch.setattr(orchestrator, "write_status", _boom)
+    monkeypatch.setattr(orchestrator, "write_report", _boom)
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    try:
+        run_pipeline(request, settings_for(mini_repo, tmp_path), llm=FakeLLM({"analyst": ["x"]}),
+                     coder=FakeCoder([]), run_id="r1", start_reporter=False)
+    except AssertionError as exc:
+        assert "planner" in str(exc)  # the real error, not the OSError from the reporter
+    else:
+        raise AssertionError("expected the pipeline to re-raise")
+
+
+def test_failing_reset_does_not_mask_original_error(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    real_reset = orchestrator.reset_hard
+    state = {"armed": False}
+
+    class ArmingCoder(RaisingCoder):
+        def run(self, task, plan, repo, feedback):
+            state["armed"] = True  # from here on every reset fails
+            return super().run(task, plan, repo, feedback)
+
+    def failing_reset(repo, sha):
+        if state["armed"]:
+            raise RuntimeError("reset exploded")
+        real_reset(repo, sha)
+
+    monkeypatch.setattr(orchestrator, "reset_hard", failing_reset)
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    settings = settings_for(mini_repo, tmp_path)
+    try:
+        run_pipeline(request, settings, llm=make_llm([APPROVED]), coder=ArmingCoder([add_mul]),
+                     run_id="r1", start_reporter=False)
+    except RuntimeError as exc:
+        assert str(exc) == "coder blew up"
+    else:
+        raise AssertionError("expected the pipeline to re-raise")
+    kinds = [e["kind"] for e in RunLog(settings.runs_root / "r1" / "events.jsonl").read()]
+    assert "reset_failed" in kinds

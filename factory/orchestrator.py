@@ -89,6 +89,18 @@ def _end_fields(outcome: RunOutcome) -> dict:
     }
 
 
+def _best_effort(log: RunLog, what: str, fn, *args):
+    """Reporting must never change a run's outcome or mask its real error: log and carry on."""
+    try:
+        return fn(*args)
+    except Exception as exc:
+        try:
+            log.log(AGENT, "reporter_error", what=what, error=f"{type(exc).__name__}: {exc}")
+        except Exception:
+            pass
+    return None
+
+
 def _start_reporter(settings: Settings, run_dir: Path) -> subprocess.Popen:
     cmd = [sys.executable, "-m", "factory.reporter", str(run_dir),
            "--interval", str(settings.reporter_interval_s), "--runs-root", str(settings.runs_root)]
@@ -105,7 +117,7 @@ def _stop_reporter(proc: subprocess.Popen) -> None:
     """
     if proc.poll() is None:
         _kill_tree(proc)
-    proc.wait()
+    proc.wait(timeout=10)
 
 
 def _error_outcome(run_id: str, paths: RunPaths, events: list[dict]) -> RunOutcome:
@@ -134,14 +146,15 @@ def run_pipeline(
     log = RunLog(paths.events)
     llm = llm or ProxyLLM(settings, log)
     coder = coder or get_coder(settings, log)
-    reporter = _start_reporter(settings, paths.run_dir) if start_reporter else None
+    reporter = _best_effort(log, "start", _start_reporter, settings, paths.run_dir) if start_reporter else None
 
     try:
         try:
             outcome = _execute(request_path, settings, llm, coder, run_id, paths, log, pristine_before)
         except Exception as exc:
             log.log(AGENT, "run_end", run_id=run_id, verdict="error", error=f"{type(exc).__name__}: {exc}")
-            write_report(paths, _error_outcome(run_id, paths, log.read()), log.read())
+            _best_effort(log, "report", lambda: write_report(paths, _error_outcome(run_id, paths, log.read()),
+                                                              log.read()))
             raise
         finally:
             pristine_changed = snapshot(settings.target_repo) != pristine_before
@@ -150,12 +163,13 @@ def run_pipeline(
         if pristine_changed:
             outcome.verdict = "error"
         log.log(AGENT, "run_end", **_end_fields(outcome))
-        write_report(paths, outcome, log.read())
+        _best_effort(log, "report", lambda: write_report(paths, outcome, log.read()))
         return outcome
     finally:
-        write_status(paths.run_dir, settings.runs_root)  # final snapshot, includes run_end
+        # final snapshot, includes run_end
+        _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root)
         if reporter is not None:
-            _stop_reporter(reporter)
+            _best_effort(log, "stop", _stop_reporter, reporter)
 
 
 def _execute(
@@ -276,9 +290,13 @@ def _execute(
                 log.log(AGENT, "revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
                         new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
 
-    except Exception:
+    except BaseException:
         # never leave a half-applied tree behind: restore the last verified checkpoint, then propagate
-        reset_hard(repo, checkpoint_sha)
+        # the ORIGINAL error (a failing reset must not mask it)
+        try:
+            reset_hard(repo, checkpoint_sha)
+        except Exception as reset_exc:
+            log.log(AGENT, "reset_failed", to_sha=checkpoint_sha, error=f"{type(reset_exc).__name__}: {reset_exc}")
         raise
     reset_hard(repo, checkpoint_sha)
     if verdict is None:
