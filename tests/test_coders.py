@@ -15,6 +15,7 @@ from factory.coders.base import (
     run_with_timeout,
 )
 from factory.coders.openhands_coder import OpenHandsCoder
+from factory.coders.openhands_worker import system_prompt
 from factory.config import Settings
 from factory.events import RunLog
 from factory.schemas import Plan, Task
@@ -159,3 +160,12 @@ def test_run_with_timeout_returns_output_and_code():
     )
     assert outcome.returncode == 3 and not outcome.timed_out
     assert "out" in outcome.output and "err" in outcome.output
+
+
+def test_system_prompt_shell_hint_by_platform():
+    win = system_prompt("win32")
+    assert "PowerShell" in win and "Select-String" in win
+    for platform in ("darwin", "linux"):
+        unix = system_prompt(platform)
+        assert "bash" in unix and "grep" in unix
+        assert "PowerShell" not in unix and "Select-String" not in unix

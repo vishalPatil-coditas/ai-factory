@@ -13,15 +13,27 @@ import traceback
 from pathlib import Path
 
 MAX_ITERATIONS = 30
+
+
+def shell_hint(platform: str) -> str:
+    """Name the shell and its text-search command, so the model does not guess the wrong one."""
+    if platform == "win32":
+        return "Windows PowerShell; find lines with Select-String"
+    return "bash; find lines with grep -n"
+
+
+def system_prompt(platform: str) -> str:
+    return (
+        "You are a software engineer working in a git repository (your current workspace). "
+        "Call only the tools you are given, by their exact names: terminal, file_editor, finish. "
+        f"Use file_editor to view and edit files and terminal to run commands ({shell_hint(platform)}). "
+        "Never view a whole large file: locate the lines first, then use file_editor view with view_range. "
+        "Make small edits. When the task is done, call finish with a one-line summary."
+    )
+
+
 # Groq's free tier allows 8000 tokens/minute for gpt-oss-120b, and a single request counts in full.
 # OpenHands' stock system prompt is ~3.3k tokens, so use a compact one and cap the history.
-SYSTEM_PROMPT = (
-    "You are a software engineer working in a git repository (your current workspace). "
-    "Call only the tools you are given, by their exact names: terminal, file_editor, finish. "
-    "Use file_editor to view and edit files and terminal to run commands (Windows PowerShell). "
-    "Never view a whole large file: find lines with grep or Select-String, then use file_editor view with view_range. "
-    "Make small edits. When the task is done, call finish with a one-line summary."
-)
 MAX_OUTPUT_TOKENS = 2048
 MAX_MESSAGE_CHARS = 6000  # truncates each tool observation (~1.5k tokens)
 CONDENSER_MAX_EVENTS = 14
@@ -69,7 +81,7 @@ def run(repo: Path, prompt: str) -> int:
     agent = Agent(
         llm=llm,
         tools=[Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name)],
-        system_prompt=SYSTEM_PROMPT,
+        system_prompt=system_prompt(sys.platform),
         condenser=LLMSummarizingCondenser(
             llm=llm.model_copy(update={"usage_id": "condenser"}), max_size=CONDENSER_MAX_EVENTS, keep_first=2
         ),
