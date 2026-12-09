@@ -2,6 +2,7 @@
 
 import time
 import urllib.error
+import urllib.parse
 import urllib.request
 from abc import ABC, abstractmethod
 from typing import TypeVar
@@ -88,11 +89,20 @@ class ProxyLLM(LLMClient):
         return resp.choices[0].message.content or ""
 
 
+def _probe_url(proxy_url: str) -> str:
+    """Probe 127.0.0.1 when the host is "localhost": on Windows a closed port tries IPv6 then
+    IPv4, which alone can take over 4 s."""
+    parts = urllib.parse.urlsplit(proxy_url.rstrip("/"))
+    if parts.hostname == "localhost":
+        netloc = "127.0.0.1" + (f":{parts.port}" if parts.port else "")
+        parts = parts._replace(netloc=netloc)
+    return urllib.parse.urlunsplit(parts) + "/health/liveliness"
+
+
 def preflight(settings: Settings) -> None:
-    """Fail fast if the LiteLLM proxy is not up."""
-    url = settings.proxy_url.rstrip("/")
+    """Fail fast (well under 5 s) if the LiteLLM proxy is not up."""
     try:
-        with urllib.request.urlopen(f"{url}/health/liveliness", timeout=3):
+        with urllib.request.urlopen(_probe_url(settings.proxy_url), timeout=1.5):
             return
     except (urllib.error.URLError, OSError) as e:
         raise FactoryError(
