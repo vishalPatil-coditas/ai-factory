@@ -1,0 +1,28 @@
+[project]
+name = "ai-factory"
+version = "0.1.0"
+description = "Trial software factory: a 7-agent coding pipeline on Groq open models via a LiteLLM proxy"
+readme = "README.md"
+requires-python = ">=3.12,<3.13"
+dependencies = [
+    "pydantic>=2",
+    "openai>=1.50",
+    "openhands-sdk==1.67.0",
+    "openhands-tools==1.67.0",
+]
+
+[project.scripts]
+factory = "factory.cli:main"
+
+[dependency-groups]
+dev = ["pytest", "pytest-cov", "pyyaml", "ruff"]
+
+[build-system]
+requires = ["hatchling"]
+build-backend = "hatchling.build"
+
+[tool.hatch.build.targets.wheel]
+packages = ["factory"]
+
+[tool.pytest.ini_options]
+testpaths = ["tests"]

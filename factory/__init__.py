@@ -1,0 +1,1 @@
+"""Trial software factory."""
