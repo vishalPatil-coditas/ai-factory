@@ -9,6 +9,7 @@ import sys
 from functools import partial
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
+from urllib.parse import urlparse
 
 from factory.coders.base import child_env
 from factory.config import load_settings
@@ -78,6 +79,11 @@ def cmd_setup(args: argparse.Namespace) -> int:
 
 
 def cmd_proxy(args: argparse.Namespace) -> int:
+    settings = load_settings(ROOT / "factory.toml")
+    port = urlparse(settings.proxy_url).port
+    if port is None:
+        print(f"proxy_url {settings.proxy_url!r} in factory.toml has no port", file=sys.stderr)
+        return 1
     litellm = find_litellm()
     if litellm is None:
         print(
@@ -110,7 +116,9 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         )
     try:
         return subprocess.run(
-            [litellm, "--config", str(ROOT / "litellm.yaml"), "--port", "4000"], check=False, env=env
+            [litellm, "--config", str(ROOT / "litellm.yaml"), "--host", "127.0.0.1", "--port", str(port)],
+            check=False,
+            env=env,
         ).returncode
     except KeyboardInterrupt:
         return 0

@@ -28,6 +28,7 @@ def test_parse_env_file_tolerates_bom(tmp_path):
 
 def _proxy_setup(monkeypatch, tmp_path, env_text):
     (tmp_path / ".env").write_text(env_text, encoding="utf-8")
+    (tmp_path / "factory.toml").write_text('proxy_url = "http://127.0.0.1:4555"\n', encoding="utf-8")
     monkeypatch.setattr(cli, "ROOT", tmp_path)
     monkeypatch.setattr(cli, "find_litellm", lambda: "litellm")
     captured = {}
@@ -47,6 +48,14 @@ def test_cmd_proxy_passes_both_keys(monkeypatch, tmp_path):
     assert captured["env"]["GROQ_API_KEY"] == "gsk_one"
     assert captured["env"]["OPENROUTER_API_KEY"] == "sk-or-two"
     assert captured["cmd"][0] == "litellm"
+
+
+def test_cmd_proxy_binds_loopback_on_configured_port(monkeypatch, tmp_path):
+    captured = _proxy_setup(monkeypatch, tmp_path, "GROQ_API_KEY=gsk_one\n")
+    assert cli.main(["proxy"]) == 0
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--host") + 1] == "127.0.0.1"
+    assert cmd[cmd.index("--port") + 1] == "4555"
 
 
 def test_cmd_proxy_missing_groq_key(monkeypatch, tmp_path, capsys):
