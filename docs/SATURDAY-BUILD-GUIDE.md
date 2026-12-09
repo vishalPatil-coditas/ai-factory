@@ -278,3 +278,112 @@ general_settings: {master_key: <not a committed value>}
 Start: `litellm --config litellm.yaml --host 127.0.0.1 --port 4000`. Check `GET /health/liveliness` before any run (fail fast if down). Use `127.0.0.1`, not `localhost`: on Windows `localhost` tries IPv6 first and adds delay per call.
 
 On site, all four aliases may point at the same open model. That is fine. The point is the alias indirection.
+
+---
+
+## 4. Traps we hit in the trial
+
+| # | Trap | Symptom | Fix |
+|---|---|---|---|
+| 1 | CRLF on clone (`core.autocrlf=true` on Windows) | Whole files show as changed; tests and diffs break | `git clone -c core.autocrlf=false`, then `git config core.autocrlf false` in the clone. Write generated files with LF. Set autocrlf on the Mac too (section 5) |
+| 2 | `__pycache__` shows up after every pytest run | "protected file changed" on every loop, or pyc files in commits | Ignore `__pycache__/`, `*.pyc`, `*.pyo` in the violation check and in `changed_files`; add them to the clone's `.git/info/exclude` |
+| 3 | Generated tests fail for the wrong reason (Test Writer passed a `MemoryStorage()` instance where the library wants the class) | All new tests fail with `'MemoryStorage' object is not callable`; Coder can never pass them; 60+ min wasted | Right-reason check on the first run of the new tests; send wrong-reason list back for repair (2 repairs). Prompt: "check argument types, class vs instance". This caught the same bug live in the 01-pluck eval and the repair worked |
+| 4 | Frozen bad tests | Coder's code is right, new tests stay 0/N for all loops | One mid-run revision: after loop 2, old suite green, 0 new passing, Coder changed source: Test Writer rewrites its own files once; accept only if they collect and baseline stays green |
+| 5 | Test Writer top-level imports of the new symbol | Collection error, whole file crashes, all tests count as one crash | Lazy-import rule: new symbols imported inside each test function |
+| 6 | Aider rewrites line endings and `.gitignore` | CRLF on every line of an edited file; tracked `.gitignore` modified | `--no-gitignore --line-endings lf`; `.aider*` in `.git/info/exclude` |
+| 7 | LiteLLM proxy binds `0.0.0.0` with a committed master key | Anyone on the LAN can spend your quota (confirmed with netstat) | `--host 127.0.0.1 --port <from proxy_url>`. Do not commit a real master key; read it from the environment |
+| 8 | Free-tier token-per-minute caps | Groq free: 8,000 TPM per model, one request counts in full. A 7.5k-token file view returns 429; proxy retries 5 times and the run stalls | Check limits at kickoff. Keep Coder context small (`--map-tokens 1024`, `view_range`). **Event models will differ**, so re-measure with one real request per alias before relying on any number here |
+| 9 | Provider stalls | A one-line request took over 120 s, then 504 from the provider; Coder hit the 900 s timeout twice | `coder_timeout_s = 300`, kill the process tree, count a timeout as a failed loop, mark the run `infra` in evals. Keep a fallback alias. Fallback aliases that share one provider quota (50 requests/day on one free model) do not help |
+| 10 | Fallback cannot serve the Coder | An Aider request is about 23k tokens; the fallback model had an 8k cap | Pick the fallback by context size, not by name |
+| 11 | OpenHands rejects `prompt_cache_key` | `property 'prompt_cache_key' is unsupported` (400) | `LLM(..., capability_overrides={"supports_prompt_cache_key": False})` |
+| 12 | Model calls a tool that is not in the request | `tool 'exec' ... not in request.tools` (400), 1 run in 5 | System prompt: "call only the tools terminal, file_editor, finish, by exact name". Retry via the next loop |
+| 13 | OpenHands views a whole large file | Request over the token cap; run stalls | System prompt: locate lines first, `view_range`; cap `max_message_chars`; summarising condenser |
+| 14 | Wrong shell hint in the agent prompt | Model uses `grep` on PowerShell or the reverse | Name the shell by platform in the system prompt |
+| 15 | OpenHands `conversation.close()` hangs; orphan processes | Run never exits | Bounded close (20 s), kill children, `os._exit`; whole-tree kill on timeout (`taskkill /T /F` on Windows, `killpg` elsewhere) |
+| 16 | Reporter fails and takes the run with it | Verdict `error` because a status file was locked | Every reporter and status call is best-effort and logged; never changes a verdict |
+| 17 | Reset hides the real error | After a crash, `reset_hard` raises and the first error is lost | Catch reset errors, log `reset_failed`, re-raise the original exception |
+| 18 | Mid-loop exception leaves a half-applied tree | Dirty working copy after a crash | `except BaseException`: reset to the last checkpoint, then raise |
+| 19 | API key leaks to children and logs | Aider or the agent can read the key from env; keys appear in event tails | Only the proxy process has real keys. Children get `child_env`: drop every `*_API_KEY`, pass only the proxy key. Redact key patterns in logged output |
+| 20 | `test_cmd` uses the factory's Python, not the target's | `ModuleNotFoundError` for the target's dependencies, baseline "crashes" | Set `test_cmd` to the **target repo's** venv Python (`["<target>/.venv/bin/python", "-m", "pytest", ...]`). Never use the factory venv. Verify by running the baseline by hand first |
+| 21 | Target repo has `test/`, `testing/` or `spec/`, not `tests/` | Coder edits tests unnoticed; new test files in the wrong place | Add those directory names to the protected-path rule; let the Test Writer prompt name the right directory from the analyst's context |
+| 22 | Windows `localhost` is slow | 4 s delay on a closed port, delay per call | Use `127.0.0.1` everywhere (also for the preflight probe) |
+| 23 | Mac path in `factory.toml` is a `C:/...` path | On POSIX it is a relative path; run dirs land inside the repo | Relative paths only, or an environment override. Reject drive-letter paths off Windows |
+| 24 | Reviewer or revision call hits a transient LLM error | Whole run becomes `error`; eval row scores 0 hidden | Catch LLM errors in review and revision; treat as "no verdict this loop" and go on |
+| 25 | Coder tokens missing from cost | Report undercounts: Aider and OpenHands calls bypass your LLM client | Parse Aider's `Tokens: N sent, M received` lines, or read usage from the proxy |
+| 26 | Reviewer silently approves what it did not see | Diff was cut off | Cap the diff and append a visible truncation marker; tell the reviewer in the prompt |
+| 27 | Aider returns exit 0 on API or edit failure | `ok=True` but nothing changed | Ignore `ok`. Only the Verifier decides. A no-change loop is detected by `changed_files` |
+| 28 | Pristine repo modified by a run | Later runs start from a polluted base | Snapshot HEAD and `status --porcelain` before and after; mismatch means `error` |
+| 29 | Eval run killed with a run in progress | Partial run directory looks like a real result | Write the results table after every row and on Ctrl-C; ignore directories with no `run_end` |
+| 30 | Hidden tests visible to the Coder | Coder could read them | Keep hidden tests and `.env` outside the run clone. Without Docker this is only a guard against accidents |
+
+---
+
+## 5. Saturday morning checklist (Mac)
+
+**Before 9:00 (the person with the Mac; everyone else clones and reads).**
+
+1. Install uv: `curl -LsSf https://astral.sh/uv/install.sh | sh`, then open a new shell.
+2. `uv python install 3.12`
+3. Install the tools as isolated uv tools:
+   - `uv tool install "litellm[proxy]"`
+   - `uv tool install aider-chat` (check the current package name in the Aider docs if this fails)
+4. Optional: `brew install tmux` (OpenHands terminal tool). Docker Desktop only if you want a sandbox; skip it if short on time.
+5. Git: `git config --global core.autocrlf input`, and set `user.name` and `user.email`.
+6. Smoke-test OpenHands on one trivial task in a throwaway git repo:
+   - make a folder with a one-function Python file and `git init` it;
+   - start the proxy against any model you can reach (your own key for the practice, event endpoint on the day);
+   - run the worker with `LLM_MODEL=litellm_proxy/coder LLM_BASE_URL=http://127.0.0.1:4000 LLM_API_KEY=<proxy key>`: "Add a function `double(x)` to `a.py`";
+   - pass if it exits 0 and `git diff --stat` shows `a.py`. If it fails, switch the config to Aider and move on; do not debug OpenHands for more than 15 minutes.
+7. Confirm `claude` (Claude Code) runs on all three laptops.
+8. Create the empty project, `git init`, push to a shared remote everyone can reach. Agree the branch rule: Dev 1 owns `main`; Dev 2 and 3 work on branches and merge at 12:00, 1:30 and 3:00.
+
+**At kickoff (9:00-9:45), write down in one shared file:**
+
+| Item | Where it goes |
+|---|---|
+| Endpoint base URL | `litellm.yaml` `api_base` for every alias; or one `OPENAI_API_BASE` |
+| Model names (and which is biggest, fastest) | `litellm.yaml` `model:` per alias (`planner`, `reviewer`, `cheap`, `coder`, plus fallbacks) |
+| API key | A local `.env` that is git-ignored. Read only by the proxy |
+| Rate limits, context sizes | Section 3.7 limits (`max_output_tokens`, `--map-tokens`); loop and timeout settings |
+| Codebase language and test command | `test_cmd` in the settings; Analyst prompt |
+| Skills pack | Copy into the project for Claude Code and read the standards |
+| Status trigger format | Reporter wrapper (3.9) |
+| How feature requests are given | Request runner input |
+
+Then:
+1. Edit `litellm.yaml`. Start the proxy: `litellm --config litellm.yaml --host 127.0.0.1 --port 4000`. Never leave it on `0.0.0.0`.
+2. Send one real request to each alias with `curl` and time it. Note the first-token delay and any rate-limit headers.
+3. Run the baseline test command by hand on the target repo and keep the exact command.
+4. Start the Claude Code sessions: one prompt per dev with its part of section 3 and the interfaces agreed at 9:45.
+
+---
+
+## 6. Trial results (fill in tomorrow)
+
+Target: TinyDB v4.9.0. Coder: Aider. Models: free-tier Groq (planner, reviewer, cheap) and free OpenRouter Nemotron (coder). Event models will differ.
+
+| Request | Verdict | Hidden tests | Suite green | Loops | Tokens | Wall time | Infra | Notes |
+|---|---|---|---|---|---|---|---|---|
+| 01-pluck | full_green | 7/7 | yes | 2 | about 210k | about 23 min (1381 s) | no | Reviewer rejected once. Test Writer wrong-reason bug (`MemoryStorage` instance vs class) caught and repaired live |
+| 02-between-query | pending | | | | | | | first attempt killed, partial run ignored |
+| 03-search-limit | pending | | | | | | | |
+| 04-read-only | pending | | | | | | | |
+
+Earlier smoke run (`Table.pluck`, Groq planner plus Nemotron coder): full_green, 1 loop, 4/4 new tests, 223 tests green, 2 min 1 s, 4 logged LLM calls, 11,890 tokens (coder tokens not included).
+
+Things to record per run on Saturday too: verdict, hidden pass count, loops, tokens, wall time, whether a mid-run revision happened.
+
+---
+
+## 7. Open questions for organisers
+
+Ask at kickoff, in this order. Record each answer in the shared file.
+
+1. **Can we bring prompts, schemas and notes?** (This guide counts as notes.) If not, the team writes everything fresh and uses this only as memory.
+2. **Status-trigger delivery:** what format and channel (file, HTTP, a message), how often, and what must the status contain?
+3. **Models, endpoint, rate limits:** base URL, model names, context sizes, requests or tokens per minute, per team or shared, how a 429 looks.
+4. **Codebase:** language, size, test command, layout (`tests/`, `test/`, `spec/`), how to install its dependencies, whether tests run offline.
+5. **How is a feature request given?** A file, a prompt, an HTTP call? In what format? Where do unseen requests arrive?
+6. **Usage meter:** is there one, how is cost scored, do coder tokens through Aider or OpenHands count?
+7. **Internet at run time:** are `pip`/`npm` installs, model downloads and package docs allowed while the factory runs?
+8. **Hidden-test run:** do the judges use the working tree or a commit? On which machine? Is a final commit enough?
