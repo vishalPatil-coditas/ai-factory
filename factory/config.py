@@ -16,6 +16,7 @@ class Settings(BaseModel):
     coder: Literal["openhands", "aider"] = "openhands"
     fix_loop_cap: int = 5
     test_writer_repairs: int = 2
+    test_revision_after_loops: int = 2
     json_retries: int = 3
     reporter_interval_s: int = 60
     coder_timeout_s: int = 900

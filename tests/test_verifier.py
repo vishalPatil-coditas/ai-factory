@@ -3,8 +3,11 @@ import sys
 from pathlib import Path
 
 from factory import workspace
+import pytest
+
 from factory.verifier import (
     TestResult,
+    failed_for_right_reason,
     is_build_artifact,
     protected_violations,
     run_lint,
@@ -251,3 +254,55 @@ def test_summarize_failures_reports_crash():
     text = summarize_failures(result)
     assert "crash" in text.lower()
     assert "SyntaxError: bad" in text
+
+
+def test_run_tests_records_failure_details(mini_repo, tmp_path):
+    (mini_repo / "tests" / "test_details.py").write_text(
+        "import calc\n\n\n"
+        "def test_assert():\n    assert calc.add(1, 1) == 3\n\n\n"
+        "def test_attr():\n    calc.nope\n\n\n"
+        "def test_value():\n    int('x')\n",
+        encoding="utf-8",
+    )
+    result = _run(mini_repo, tmp_path)
+    assert result.failures["tests.test_details::test_assert"].startswith("AssertionError")
+    assert result.failures["tests.test_details::test_attr"].startswith("AttributeError")
+    assert result.failures["tests.test_details::test_value"].startswith("ValueError")
+    assert set(result.failures) == result.failed
+
+
+def test_run_tests_marks_fixture_errors(mini_repo, tmp_path):
+    (mini_repo / "tests" / "test_fix.py").write_text(
+        "import pytest\n\n\n@pytest.fixture\ndef fx():\n    raise AttributeError('x')\n\n\n"
+        "def test_uses(fx):\n    pass\n",
+        encoding="utf-8",
+    )
+    result = _run(mini_repo, tmp_path)
+    (detail,) = result.failures.values()
+    assert not failed_for_right_reason(detail)
+
+
+@pytest.mark.parametrize(
+    "detail, expected",
+    [
+        ("AttributeError: module 'calc' has no attribute 'mul'", True),
+        ("ImportError: cannot import name 'mul' from 'calc'", True),
+        ("ModuleNotFoundError: No module named 'newmod'", True),
+        ("NameError: name 'mul' is not defined", True),
+        ("NotImplementedError: ", True),
+        ("AssertionError: assert 1 == 2", True),
+        ("Failed: DID NOT RAISE <class 'ValueError'>", True),
+        ("TypeError: search() got an unexpected keyword argument 'limit'", True),
+        ("TypeError: mul() takes 2 positional arguments but 3 were given", True),
+        ("TypeError: mul() missing 1 required positional argument: 'b'", True),
+        ("TypeError: 'MemoryStorage' object is not callable", False),
+        ("TypeError: unsupported operand type(s) for +: 'int' and 'str'", False),
+        ("KeyError: 'x'", False),
+        ("ValueError: invalid literal for int() with base 10: 'x'", False),
+        ("Failed: custom message", False),
+        ("SetupError: failed on setup with \"AttributeError: 'x'\"", False),
+        ("", False),
+    ],
+)
+def test_failed_for_right_reason(detail, expected):
+    assert failed_for_right_reason(detail) is expected

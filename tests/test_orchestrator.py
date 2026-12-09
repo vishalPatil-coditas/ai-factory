@@ -343,3 +343,156 @@ def test_failing_reset_does_not_mask_original_error(mini_repo, tmp_path, monkeyp
         raise AssertionError("expected the pipeline to re-raise")
     kinds = [e["kind"] for e in RunLog(settings.runs_root / "r1" / "events.jsonl").read()]
     assert "reset_failed" in kinds
+
+
+# --- Task 11c: test-quality safeguards -------------------------------------------------
+
+BROKEN_SETUP_TEST = "import calc\n\n\ndef test_mul():\n    factor = int('x')\n    assert calc.mul(2, factor) == 6\n"
+WRONG_EXPECTATION = "import calc\n\n\ndef test_mul():\n    assert calc.mul(2, 3) == 7\n"
+
+
+def revision_reply(*pairs: tuple[str, str]) -> str:
+    return json.dumps({"files": [{"path": p, "content": c} for p, c in pairs]})
+
+
+def kinds(outcome: RunOutcome) -> list[str]:
+    return [e["kind"] for e in events(outcome)]
+
+
+def test_wrong_reason_tests_are_repaired(mini_repo, tmp_path):
+    first = json.dumps({"files": [{"path": "tests/test_factory_broken.py", "content": BROKEN_SETUP_TEST}]})
+    second = writer_reply(MUL_TEST)[0]
+    llm = make_llm([APPROVED], writer=[first, second])
+    seen: list[str] = []
+    real = llm.complete
+
+    def spy(alias, messages, agent):
+        seen.append(messages[0]["content"])
+        return real(alias, messages, agent)
+
+    llm.complete = spy
+    outcome = run(mini_repo, tmp_path, llm, FakeCoder([add_mul]))
+    assert outcome.verdict == "full_green"
+    wrong = [e for e in events(outcome) if e["kind"] == "tests_wrong_reason"]
+    assert len(wrong) == 1
+    assert wrong[0]["attempt"] == 1
+    (test_id, detail), = wrong[0]["tests"].items()
+    assert test_id.endswith("test_factory_broken::test_mul")
+    assert detail.startswith("ValueError")
+    repo = outcome.paths.repo
+    tests_commit = git_out(repo, "log", "--format=%H", "--grep=^factory: tests$").split()[0]
+    assert "test_factory_broken" not in git_out(repo, "ls-tree", "-r", "--name-only", tests_commit)
+    assert not (repo / "tests" / "test_factory_broken.py").exists()
+    planner_prompts = [p for p in seen if "ValueError" in p]  # attempt 2 prompt carries the feedback
+    assert planner_prompts and "test_mul" in planner_prompts[0] and "fix the test code" in planner_prompts[0].lower()
+    assert [e["attempt"] for e in events(outcome) if e["kind"] == "tests_written"] == [1, 2]
+
+
+def test_wrong_reason_on_every_attempt_means_no_valid_tests(mini_repo, tmp_path):
+    bad = json.dumps({"files": [{"path": "tests/test_factory_broken.py", "content": BROKEN_SETUP_TEST}]})
+    # a repeated path is fine: the previous attempt's file was removed
+    outcome = run(mini_repo, tmp_path, make_llm([APPROVED], writer=[bad, bad, bad]), FakeCoder([add_mul]))
+    assert kinds(outcome).count("tests_wrong_reason") == 3
+    assert "no_valid_tests" in kinds(outcome)
+    assert outcome.new_tests_total == 0
+
+
+def test_mid_run_revision_unblocks(mini_repo, tmp_path):
+    protected_before = (mini_repo / "tests" / "test_calc.py").read_bytes()
+    revised = revision_reply(("tests/test_factory_mul.py", MUL_TEST))
+    llm = make_llm([APPROVED], writer=writer_reply(WRONG_EXPECTATION) + [revised])
+    coder = FakeCoder([add_mul, noop, noop])
+    outcome = run(mini_repo, tmp_path, llm, coder)
+    assert outcome.verdict == "full_green"
+    assert outcome.loops <= 3
+    assert (outcome.new_tests_passed, outcome.new_tests_total) == (1, 1)
+    repo = outcome.paths.repo
+    assert (repo / "tests" / "test_calc.py").read_bytes() == protected_before
+    assert "== 6" in (repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+    assert kinds(outcome).count("tests_revised") == 1
+    assert "tests_revision_rejected" not in kinds(outcome)
+    assert "factory: tests revised" in subjects(repo)
+    ev_revised = next(e for e in events(outcome) if e["kind"] == "tests_revised")
+    assert ev_revised["new_passed"] == 1 and ev_revised["loop"] == 2
+    # the revision is not a fix loop and the diff and failures were shown to the Test Writer
+    assert [e["loop"] for e in events(outcome) if e["kind"] == "verify"] == [1, 2]
+
+
+def test_revised_tests_become_protected_base(mini_repo, tmp_path):
+    revised = revision_reply(("tests/test_factory_mul.py", WRONG_EXPECTATION.replace("7", "6") + "\n\ndef test_other():\n    assert calc.mul(0, 5) == 1\n"))
+    llm = make_llm([], writer=writer_reply(WRONG_EXPECTATION) + [revised])
+    tamper = write("tests/test_factory_mul.py", "def test_mul():\n    assert True\n")
+    coder = FakeCoder([add_mul, noop, tamper, noop, noop])
+    outcome = run(mini_repo, tmp_path, llm, coder)
+    assert "tests_revised" in kinds(outcome)
+    violations = [e for e in events(outcome) if e["kind"] == "revert" and e["reason"] == "protected_violation"]
+    assert len(violations) == 1  # edits to the revised file are now protected
+    assert "def test_other" in (outcome.paths.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+
+
+def test_revision_prompt_contains_failures_and_coder_diff(mini_repo, tmp_path):
+    seen: list[str] = []
+    revised = revision_reply(("tests/test_factory_mul.py", MUL_TEST))
+    llm = make_llm([APPROVED], writer=writer_reply(WRONG_EXPECTATION) + [revised])
+    real = llm.complete
+
+    def spy(alias, messages, agent):
+        seen.append(messages[0]["content"])
+        return real(alias, messages, agent)
+
+    llm.complete = spy
+    run(mini_repo, tmp_path, llm, FakeCoder([add_mul, noop, noop]))
+    prompt = next(p for p in seen if "Failures of your new tests" in p)
+    assert "AssertionError" in prompt  # the failure detail
+    assert "def mul(a, b)" in prompt  # the Coder's diff against the tests commit
+    assert "calc.mul(2, 3) == 7" in prompt  # the current tests
+
+
+def test_revision_happens_once_and_respects_protection(mini_repo, tmp_path):
+    # the only revision attempts also edit tests/test_calc.py: never valid, so the schema rejects them
+    bad = revision_reply(("tests/test_factory_mul.py", MUL_TEST), ("tests/test_calc.py", "def test_add():\n    pass\n"))
+    protected_before = (mini_repo / "tests" / "test_calc.py").read_bytes()
+    llm = make_llm([], writer=writer_reply(WRONG_EXPECTATION) + [bad, bad, bad])
+    outcome = run(mini_repo, tmp_path, llm, FakeCoder([add_mul] + [noop] * 4))
+    repo = outcome.paths.repo
+    assert outcome.loops == 5  # ran to the cap
+    assert outcome.verdict == "partial"
+    assert kinds(outcome).count("tests_revision_rejected") == 1  # at most one revision attempt per run
+    assert "tests_revised" not in kinds(outcome)
+    assert (repo / "tests" / "test_calc.py").read_bytes() == protected_before
+    assert "== 7" in (repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+    assert "factory: tests revised" not in subjects(repo)
+
+
+def test_revision_rejected_if_it_breaks_collection(mini_repo, tmp_path):
+    revised = revision_reply(("tests/test_factory_mul.py", "def test_mul(:\n"))
+    llm = make_llm([], writer=writer_reply(WRONG_EXPECTATION) + [revised])
+    outcome = run(mini_repo, tmp_path, llm, FakeCoder([add_mul] + [noop] * 4))
+    rejected = [e for e in events(outcome) if e["kind"] == "tests_revision_rejected"]
+    assert len(rejected) == 1
+    assert "tests_revised" not in kinds(outcome)
+    assert "== 7" in (outcome.paths.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+
+
+def test_no_revision_when_some_new_test_passes(mini_repo, tmp_path):
+    mixed = "import calc\n\n\ndef test_mul():\n    assert calc.mul(2, 3) == 6\n\n\ndef test_wrong():\n    assert calc.mul(2, 3) == 7\n"
+    outcome = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(mixed)), FakeCoder([add_mul] + [noop] * 4))
+    assert "tests_revised" not in kinds(outcome)
+    assert "tests_revision_rejected" not in kinds(outcome)
+    assert outcome.verdict == "partial"
+
+
+def test_no_revision_when_coder_changed_nothing(mini_repo, tmp_path):
+    # no source change means no evidence against the tests: nothing to show the Test Writer
+    outcome = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(WRONG_EXPECTATION)), FakeCoder([noop] * 5))
+    assert "tests_revised" not in kinds(outcome)
+    assert "tests_revision_rejected" not in kinds(outcome)
+    assert outcome.verdict == "no_progress"
+
+
+def test_no_revision_when_old_suite_is_broken(mini_repo, tmp_path):
+    breaks_old = write("calc.py", "def add(a, b): return 0\n" + "def mul(a, b): return a * b\n")
+    outcome = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(WRONG_EXPECTATION)),
+                  FakeCoder([breaks_old] * 5))
+    assert "tests_revised" not in kinds(outcome)
+    assert "tests_revision_rejected" not in kinds(outcome)

@@ -1,4 +1,5 @@
 import sys
+from pathlib import Path
 
 import pytest
 from pydantic import ValidationError
@@ -15,6 +16,14 @@ def test_load_settings_defaults(tmp_path):
     assert s.coder == "openhands"
     assert (s.fix_loop_cap, s.test_writer_repairs, s.json_retries) == (5, 2, 3)
     assert s.test_cmd[0] == sys.executable
+    assert s.test_revision_after_loops == 2
+    assert s.coder_timeout_s == 900  # code default; factory.toml overrides it
+
+
+def test_factory_toml_sets_short_coder_timeout():
+    s = load_settings(Path(__file__).resolve().parent.parent / "factory.toml")
+    assert s.coder_timeout_s == 300
+    assert s.test_revision_after_loops == 2
 
 
 def test_load_settings_rejects_unknown_coder(tmp_path):

@@ -92,3 +92,72 @@ def remove_tests(paths: list[Path]) -> None:
     """Delete previously written test files (missing files are ignored)."""
     for path in paths:
         path.unlink(missing_ok=True)
+
+
+MAX_DIFF_CHARS = 12000
+
+
+def _revising_models(owned: set[str]) -> type[TestFiles]:
+    """TestFiles subclass that accepts exactly the owned paths, each once."""
+
+    class _File(TestFile):
+        @field_validator("path")
+        @classmethod
+        def _check(cls, value: str) -> str:
+            path = value.replace("\\", "/")
+            if path not in owned:
+                raise ValueError(f"{value!r} is not one of your test files; allowed: {sorted(owned)}")
+            return path
+
+    class _Files(TestFiles):
+        files: list[_File] = Field(min_length=1)
+
+        @model_validator(mode="after")
+        def _same_set(self) -> "_Files":
+            paths = [f.path for f in self.files]
+            if len(paths) != len(set(paths)) or set(paths) != owned:
+                raise ValueError(f"return each of these files exactly once, with full contents: {sorted(owned)}")
+            return self
+
+    return _Files
+
+
+def revise_tests(
+    plan: Plan,
+    context: str,
+    repo: Path,
+    llm: LLMClient,
+    files: list[Path],
+    failures: str,
+    diff: str,
+    retries: int,
+) -> list[Path]:
+    """Ask the model to rewrite its own test files once; only those files may be returned."""
+    owned = {Path(f).relative_to(repo).as_posix() for f in files}
+    current = "\n\n".join(
+        f"File: {rel}\n```python\n{(repo / rel).read_text(encoding='utf-8')}\n```" for rel in sorted(owned)
+    )
+    if len(diff) > MAX_DIFF_CHARS:
+        diff = diff[:MAX_DIFF_CHARS] + "\n[diff truncated]"
+    prompt = prompts.load(
+        "test_writer_revise",
+        plan=plan.model_dump_json(indent=2),
+        context=context,
+        tests=current,
+        failures=failures,
+        diff=diff or "(no source changes)",
+        schema=json.dumps(TestFiles.model_json_schema()),
+    )
+    result = llm.complete_json(
+        "planner",
+        [{"role": "user", "content": prompt}],
+        _revising_models(owned),
+        agent="test_writer",
+        retries=retries,
+    )
+    written: list[Path] = []
+    for file in result.files:
+        target = repo / file.path
+        target.write_text(file.content, encoding="utf-8", newline="\n")
+        written.append(target)
+    return written

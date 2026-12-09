@@ -77,6 +77,24 @@ def write_status(run_dir: Path, runs_root: Path) -> dict:
     return status
 
 
+def _test_quality_lines(events: list[dict]) -> list[str]:
+    lines = ["## Test quality", ""]
+    for e in events:
+        if e.get("kind") == "tests_wrong_reason":
+            for test_id, detail in (e.get("tests") or {}).items():
+                lines.append(f"- Test Writer attempt {e.get('attempt')}: {test_id}: {detail} (wrong reason, rewritten)")
+    revised = next((e for e in events if e.get("kind") == "tests_revised"), None)
+    rejected = next((e for e in events if e.get("kind") == "tests_revision_rejected"), None)
+    if revised:
+        lines.append(f"Mid-run test revision: yes (after loop {revised.get('loop')}; "
+                     f"{revised.get('new_passed')} new test(s) passing)")
+    elif rejected:
+        lines.append(f"Mid-run test revision: rejected after loop {rejected.get('loop')} ({rejected.get('reason')})")
+    else:
+        lines.append("Mid-run test revision: no")
+    return [*lines, ""]
+
+
 def write_report(paths: "RunPaths", outcome: "RunOutcome", events: list[dict]) -> None:
     status = build_status(events, datetime.now(timezone.utc))
     approved = {True: "yes", False: "no", None: "no (never reached review)"}[outcome.reviewer_approved]
@@ -114,6 +132,7 @@ def write_report(paths: "RunPaths", outcome: "RunOutcome", events: list[dict]) -
         lines += ["## Plan", "", plan.get("summary", ""), "", "Assumptions:"]
         lines += [f"- {a}" for a in plan.get("assumptions", [])] or ["- (none)"]
         lines.append("")
+    lines += _test_quality_lines(events)
     last_verify = next((e for e in reversed(events) if e.get("kind") == "verify"), None)
     failing = (last_verify or {}).get("failed_ids") or []
     if failing:

@@ -115,6 +115,31 @@ def test_write_report_lists_failing_tests_from_last_verify(tmp_path):
     assert "a::old" not in text
 
 
+def test_write_report_lists_wrong_reason_attempts_and_revision(tmp_path):
+    paths = make_paths(tmp_path)
+    events = [
+        ev("tests_wrong_reason", attempt=1, tests={"tests.test_factory_x::test_a": "TypeError: 'X' object is not callable"}),
+        ev("tests_revised", loop=2, tests=["tests.test_factory_x::test_a"], new_passed=1),
+    ]
+    write_report(paths, make_outcome(paths), events)
+    text = paths.report.read_text(encoding="utf-8")
+    assert "## Test quality" in text
+    assert "Test Writer attempt 1: tests.test_factory_x::test_a: TypeError: 'X' object is not callable" in text
+    assert "Mid-run test revision: yes (after loop 2; 1 new test(s) passing)" in text
+
+
+def test_write_report_revision_rejected_and_none(tmp_path):
+    paths = make_paths(tmp_path)
+    write_report(paths, make_outcome(paths), [ev("tests_revision_rejected", loop=2, reason="bad json")])
+    text = paths.report.read_text(encoding="utf-8")
+    assert "Mid-run test revision: rejected after loop 2 (bad json)" in text
+    assert "wrong reason" not in text.lower()
+    write_report(paths, make_outcome(paths), [])
+    text = paths.report.read_text(encoding="utf-8")
+    assert "Mid-run test revision: no" in text
+    assert "Test Writer attempt" not in text
+
+
 def test_write_status_writes_run_and_latest_files(tmp_path):
     run_dir = tmp_path / "runs" / "r1"
     run_dir.mkdir(parents=True)

@@ -11,7 +11,7 @@ import re
 import subprocess
 import tomllib
 import xml.etree.ElementTree as ET
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from factory.errors import FactoryError
@@ -47,6 +47,7 @@ class TestResult:
     failed: set[str]
     crashed: bool
     output: str
+    failures: dict[str, str] = field(default_factory=dict)  # failed test id -> "<ExceptionType>: <message>"
 
     @property
     def all_green(self) -> bool:
@@ -65,19 +66,70 @@ def _crash(message: str) -> TestResult:
     return TestResult(passed=set(), failed=set(), crashed=True, output=_tail(message))
 
 
-def _parse_junit(junit_path: Path) -> tuple[set[str], set[str]]:
+_LOCATION_TYPE = re.compile(r":\d+: (\S+)\s*$")
+_SETUP_PREFIX = "failed on setup with"
+
+
+def _failure_detail(element: ET.Element) -> str:
+    """`"<ExceptionType>: <message>"` for a junit `<failure>`/`<error>` element.
+
+    pytest's message omits the type for plain `assert` failures, but the last line of the
+    element text is always `path:line: <ExceptionType>`, so the type is taken from there.
+    Errors raised while setting up a fixture are tagged `SetupError` so they never look like
+    a missing feature.
+    """
+    text = (element.text or "").strip()
+    message = element.get("message")
+    if message is None:
+        message = text.splitlines()[0] if text else ""
+    message = message.strip()
+    match = _LOCATION_TYPE.search(text.splitlines()[-1]) if text else None
+    exc_type = match.group(1) if match else ""
+    if message.startswith(_SETUP_PREFIX):
+        return f"SetupError: {message}"
+    if exc_type and not message.startswith(f"{exc_type}:"):
+        return f"{exc_type}: {message}"
+    return message
+
+
+def _parse_junit(junit_path: Path) -> tuple[set[str], set[str], dict[str, str]]:
     root = ET.parse(junit_path).getroot()
     passed: set[str] = set()
     failed: set[str] = set()
+    failures: dict[str, str] = {}
     for case in root.iter("testcase"):
         test_id = f"{case.get('classname', '')}::{case.get('name', '')}"
-        if case.find("failure") is not None or case.find("error") is not None:
+        problem = case.find("failure")
+        if problem is None:
+            problem = case.find("error")
+        if problem is not None:
             failed.add(test_id)
+            failures[test_id] = _failure_detail(problem)
         elif case.find("skipped") is not None:
             continue
         else:
             passed.add(test_id)
-    return passed, failed
+    return passed, failed, failures
+
+
+_RIGHT_REASON_TYPES = {
+    "AttributeError", "ImportError", "ModuleNotFoundError", "NameError", "NotImplementedError", "AssertionError",
+}
+_SIGNATURE_HINTS = ("unexpected keyword argument", "positional argument", "required positional", "takes ", "missing ")
+
+
+def failed_for_right_reason(detail: str) -> bool:
+    """True if a new test's failure looks like "the feature is missing", not "the test is broken".
+
+    `detail` is `"<ExceptionType>: <message>"` as recorded in `TestResult.failures`.
+    """
+    if "DID NOT RAISE" in detail:
+        return True
+    exc_type, _, message = detail.partition(":")
+    exc_type = exc_type.strip().rsplit(".", 1)[-1]
+    if exc_type in _RIGHT_REASON_TYPES:
+        return True
+    return exc_type == "TypeError" and any(hint in message for hint in _SIGNATURE_HINTS)
 
 
 def run_tests(repo: Path, test_cmd: list[str], junit_path: Path, timeout_s: int = 900) -> TestResult:
@@ -111,13 +163,13 @@ def run_tests(repo: Path, test_cmd: list[str], junit_path: Path, timeout_s: int 
     if not junit_path.exists() or junit_path.stat().st_size == 0:
         return TestResult(set(), set(), True, output)
     try:
-        passed, failed = _parse_junit(junit_path)
+        passed, failed, failures = _parse_junit(junit_path)
     except ET.ParseError:
         return TestResult(set(), set(), True, output)
     # exit 1 means pytest saw failures; if junit shows none, the report is not to be trusted
     if proc.returncode == 1 and not failed:
-        return TestResult(passed, failed, True, output)
-    return TestResult(passed, failed, False, output)
+        return TestResult(passed, failed, True, output, failures)
+    return TestResult(passed, failed, False, output, failures)
 
 
 def run_lint(repo: Path, lint_cmd: list[str]) -> tuple[bool, str]:

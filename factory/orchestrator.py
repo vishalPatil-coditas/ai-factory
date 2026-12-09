@@ -15,15 +15,17 @@ from typing import Literal
 from factory.agents.analyst import build_context
 from factory.agents.planner import make_plan
 from factory.agents.reviewer import review
-from factory.agents.test_writer import remove_tests, write_tests
+from factory.agents.test_writer import remove_tests, revise_tests, write_tests
 from factory.coders import get_coder
 from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
+from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.reporter import write_report, write_status
 from factory.verifier import (
     TestResult,
+    failed_for_right_reason,
     is_build_artifact,
     protected_violations,
     run_lint,
@@ -71,6 +73,16 @@ def _new_ids(ids: set[str], modules: set[str]) -> set[str]:
         return any(classname == m or classname.startswith(m + ".") for m in modules)
 
     return {i for i in ids if belongs(i)}
+
+
+def _wrong_reason_feedback(wrong: dict[str, str]) -> str:
+    lines = "\n".join(f"- {test_id}: {detail}" for test_id, detail in wrong.items())
+    return (
+        "These new tests failed for the WRONG reason: the test code itself is broken (bad setup, wrong "
+        "argument types, or a mistake unrelated to the missing feature). Fix the test code, not the feature. "
+        "Before the feature exists every test must fail only with AttributeError, ImportError, a "
+        "wrong-signature TypeError or a failed assert.\n" + lines
+    )
 
 
 def _changed_since(repo: Path, sha: str) -> list[str]:
@@ -220,10 +232,17 @@ def _execute(
         collected = bool(new_ids) and not r.crashed
         log.log(AGENT, "tests_written", attempt=attempt, files=[p.relative_to(repo).as_posix() for p in files],
                 collected=collected, crashed=r.crashed, new_tests=len(new_ids))
-        if collected:
+        wrong = {
+            test_id: r.failures.get(test_id, "")
+            for test_id in sorted(new_ids & r.failed)
+            if not failed_for_right_reason(r.failures.get(test_id, ""))
+        } if collected else {}
+        if wrong:
+            log.log(AGENT, "tests_wrong_reason", attempt=attempt, tests=wrong)
+        if collected and not wrong:
             break
         remove_tests(files)
-        feedback = summarize_failures(r)
+        feedback = _wrong_reason_feedback(wrong) if wrong else summarize_failures(r)
     else:
         log.log(AGENT, "no_valid_tests", attempts=1 + settings.test_writer_repairs)
         files, new_ids = [], set()
@@ -243,6 +262,38 @@ def _execute(
     verdict: Verdict | None = None
     approved: bool | None = None
     loops = 0
+    checkpoint_moved = False  # a loop produced a green checkpoint commit
+    revision_done = False  # the single mid-run test revision has been used (accepted or rejected)
+
+    def revise(loop: int, r: TestResult) -> TestResult | None:
+        """One mid-run test revision. Returns the new verify result if accepted, else None (tree reset)."""
+        nonlocal tests_sha, checkpoint_sha, checkpoint_new, new_ids, new_total
+        details = "\n".join(f"- {i}: {r.failures.get(i, '')}" for i in sorted(new_ids & r.failed))
+        failures = summarize_failures(r) + "\n\nFailure details of your new tests:\n" + details
+        reset_hard(repo, checkpoint_sha)
+        try:
+            revise_tests(plan, context, repo, llm, files, failures, diff_text(repo, tests_sha), settings.json_retries)
+        except FactoryError as exc:
+            reset_hard(repo, checkpoint_sha)
+            log.log(AGENT, "tests_revision_rejected", loop=loop, reason=str(exc)[:500])
+            return None
+        rr = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-revision-{loop}.xml", settings.coder_timeout_s)
+        revised_ids = _new_ids(rr.passed | rr.failed, modules)
+        if rr.crashed or not revised_ids:
+            reason = "revised tests do not collect"
+        elif not baseline.passed <= rr.passed:
+            reason = "pre-existing tests no longer pass"
+        else:
+            new_ids, new_total = revised_ids, len(revised_ids)
+            tests_sha = checkpoint_sha = commit_all(repo, "factory: tests revised")
+            checkpoint_new = new_passed(rr)
+            log.log(AGENT, "tests_revised", loop=loop, tests=sorted(new_ids), new_passed=checkpoint_new,
+                    sha=tests_sha)
+            return rr
+        reset_hard(repo, checkpoint_sha)
+        log.log(AGENT, "tests_revision_rejected", loop=loop, reason=reason)
+        return None
+
     try:
         for loop in range(1, settings.fix_loop_cap + 1):
             loops = loop
@@ -269,8 +320,13 @@ def _execute(
             if old_ok and lint_ok and now_new >= checkpoint_new:
                 if _changed_since(repo, checkpoint_sha):
                     checkpoint_sha = commit_all(repo, f"factory: green after loop {loop}")
+                    checkpoint_moved = True
                 checkpoint_new = now_new
                 log.log(AGENT, "checkpoint", loop=loop, sha=checkpoint_sha, new_passed=now_new)
+                if (not r.all_green and not revision_done and loop >= settings.test_revision_after_loops
+                        and now_new == 0 and new_total > 0 and _changed_since(repo, tests_sha)):
+                    revision_done = True
+                    r = revise(loop, r) or r
                 if r.all_green:
                     result = review(diff_text(repo, base_sha), checklist, plan, llm, settings.json_retries)
                     approved = result.approved
@@ -300,5 +356,5 @@ def _execute(
         raise
     reset_hard(repo, checkpoint_sha)
     if verdict is None:
-        verdict = "partial" if checkpoint_sha != tests_sha else "no_progress"
+        verdict = "partial" if checkpoint_moved else "no_progress"
     return outcome(verdict, loops, checkpoint_new, new_total, approved)
