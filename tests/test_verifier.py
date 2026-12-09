@@ -5,6 +5,7 @@ from pathlib import Path
 from factory import workspace
 from factory.verifier import (
     TestResult,
+    is_build_artifact,
     protected_violations,
     run_lint,
     run_tests,
@@ -209,6 +210,24 @@ def test_protected_clean_change(mini_repo):
     base = workspace.head(mini_repo)
     (mini_repo / "calc.py").write_text("def add(a, b):\n    return b + a\n", encoding="utf-8")
     assert protected_violations(mini_repo, base) == []
+
+
+def test_protected_ignores_pycache_and_pyc(mini_repo, tmp_path):
+    base = workspace.head(mini_repo)
+    result = _run(mini_repo, tmp_path)  # pytest leaves __pycache__ behind (mini_repo has no .gitignore)
+    assert result.all_green
+    assert any("__pycache__" in p for p in workspace.changed_files(mini_repo, base))
+    (mini_repo / "stray.pyc").write_bytes(b"\x00")
+    assert protected_violations(mini_repo, base) == []
+
+
+def test_is_build_artifact():
+    assert is_build_artifact("tests/__pycache__/test_calc.cpython-312.pyc")
+    assert is_build_artifact("pkg\\__pycache__\\x.py")
+    assert is_build_artifact("stray.pyc")
+    assert is_build_artifact("mod.pyo")
+    assert not is_build_artifact("tests/test_calc.py")
+    assert not is_build_artifact("calc.py")
 
 
 def test_summarize_failures_truncates_and_lists_ids():

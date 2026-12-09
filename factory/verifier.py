@@ -142,6 +142,12 @@ def run_lint(repo: Path, lint_cmd: list[str]) -> tuple[bool, str]:
     return proc.returncode == 0, _tail((proc.stdout or "") + (proc.stderr or ""))
 
 
+def is_build_artifact(path: str) -> bool:
+    """Interpreter byproducts (`__pycache__/`, `*.pyc`, `*.pyo`) that pytest leaves in the repo."""
+    posix = PurePosixPath(path.replace("\\", "/"))
+    return "__pycache__" in posix.parts or posix.suffix in (".pyc", ".pyo")
+
+
 def _is_protected_path(path: str) -> bool:
     posix = PurePosixPath(path)
     if "tests" in posix.parts[:-1]:
@@ -188,7 +194,7 @@ def _pytest_config_changed(repo: Path, base: str, path: str) -> bool:
 
 def protected_violations(repo: Path, base: str) -> list[str]:
     violations: list[str] = []
-    changed = changed_files(repo, base)
+    changed = [p for p in changed_files(repo, base) if not is_build_artifact(p)]
     for path in changed:
         if _is_protected_path(path):
             violations.append(f"protected file changed: {path}")

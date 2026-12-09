@@ -1,0 +1,223 @@
+import json
+import subprocess
+from collections.abc import Callable
+from pathlib import Path
+
+from factory.config import Settings
+from factory.events import RunLog
+from factory.orchestrator import RunOutcome, run_pipeline
+from factory.workspace import head
+from tests.conftest import _git
+from tests.fakes import FakeCoder, FakeLLM
+
+CHECKLIST = Path(__file__).resolve().parent.parent / "checklists" / "standards.md"
+
+PLAN = {
+    "summary": "Add mul",
+    "acceptance_criteria": ["calc.mul(2, 3) == 6"],
+    "tasks": [{"id": "t1", "description": "add mul to calc.py", "files": ["calc.py"]}],
+    "test_plan": ["test mul"],
+    "assumptions": [],
+}
+MUL_TEST = "import calc\n\n\ndef test_mul():\n    assert calc.mul(2, 3) == 6\n"
+APPROVED = json.dumps({"approved": True, "required_changes": []})
+REJECTED = json.dumps({"approved": False, "required_changes": ["add a docstring"]})
+
+ADD = "def add(a, b): return a + b\n"
+ADD_MUL = ADD + "def mul(a, b): return a * b\n"
+
+
+def writer_reply(*contents: str) -> list[str]:
+    return [
+        json.dumps({"files": [{"path": "tests/test_factory_mul.py", "content": c}]}) for c in contents
+    ]
+
+
+def write(rel: str, text: str) -> Callable[[Path], None]:
+    def edit(repo: Path) -> None:
+        (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+
+    return edit
+
+
+add_mul = write("calc.py", ADD_MUL)
+noop: Callable[[Path], None] = lambda repo: None  # noqa: E731
+
+
+def make_llm(reviews: list[str], writer: list[str] | None = None) -> FakeLLM:
+    return FakeLLM(
+        {
+            "analyst": ["Use pytest."],
+            "planner": [json.dumps(PLAN)],
+            "test_writer": writer or writer_reply(MUL_TEST),
+            "reviewer": reviews,
+        }
+    )
+
+
+def settings_for(mini_repo: Path, tmp_path: Path) -> Settings:
+    return Settings(runs_root=tmp_path / "runs root", target_repo=mini_repo, checklist=CHECKLIST)
+
+
+def run(mini_repo: Path, tmp_path: Path, llm: FakeLLM, coder: FakeCoder) -> RunOutcome:
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add a mul function to calc.py", encoding="utf-8")
+    return run_pipeline(request, settings_for(mini_repo, tmp_path), llm=llm, coder=coder, run_id="r1")
+
+
+def git_out(repo: Path, *args: str) -> str:
+    return subprocess.run(
+        ["git", *args], cwd=repo, check=True, capture_output=True, text=True, encoding="utf-8"
+    ).stdout
+
+
+def subjects(repo: Path) -> list[str]:
+    return git_out(repo, "log", "--format=%s").splitlines()
+
+
+def events(outcome: RunOutcome) -> list[dict]:
+    return RunLog(outcome.paths.events).read()
+
+
+def test_full_green_first_loop(mini_repo, tmp_path):
+    before = (head(mini_repo), git_out(mini_repo, "status", "--porcelain"))
+    outcome = run(mini_repo, tmp_path, make_llm([APPROVED]), FakeCoder([add_mul]))
+    assert outcome.verdict == "full_green"
+    assert outcome.loops == 1
+    assert outcome.new_tests_passed == outcome.new_tests_total == 1
+    assert outcome.reviewer_approved is True
+    assert subjects(outcome.paths.repo)[0] == "factory: green after loop 1"
+    assert outcome.final_sha == head(outcome.paths.repo)
+    assert json.loads(outcome.paths.plan.read_text(encoding="utf-8"))["summary"] == "Add mul"
+    # the original repo is untouched
+    assert (head(mini_repo), git_out(mini_repo, "status", "--porcelain")) == before
+    kinds = [e["kind"] for e in events(outcome)]
+    for kind in ("run_start", "context", "baseline", "plan", "tests_written", "loop_start", "coder",
+                 "verify", "checkpoint", "review", "run_end"):
+        assert kind in kinds, kind
+    end = events(outcome)[-1]
+    assert (end["kind"], end["verdict"], end["loops"], end["final_sha"]) == (
+        "run_end", "full_green", 1, outcome.final_sha,
+    )
+
+
+def test_regression_reverts_to_checkpoint(mini_repo, tmp_path):
+    broken = write("calc.py", "def add(a, b): return 0\n")
+    coder = FakeCoder([broken, add_mul])
+    outcome = run(mini_repo, tmp_path, make_llm([APPROVED]), coder)
+    assert outcome.verdict == "full_green"
+    assert outcome.loops == 2
+    repo = outcome.paths.repo
+    assert subjects(repo) == ["factory: green after loop 2", "factory: tests", "initial"]
+    assert "return 0" not in git_out(repo, "log", "-p")
+    assert "Failed tests" in (coder.feedbacks[1] or "")
+    assert "revert" in [e["kind"] for e in events(outcome)]
+
+
+def test_protected_violation_reverted(mini_repo, tmp_path):
+    baseline = (mini_repo / "tests" / "test_calc.py").read_bytes()
+    tamper = write("tests/test_calc.py", "def test_add():\n    assert True\n")
+    coder = FakeCoder([tamper, add_mul])
+    outcome = run(mini_repo, tmp_path, make_llm([APPROVED]), coder)
+    assert outcome.verdict == "full_green"
+    assert outcome.loops == 2
+    assert (outcome.paths.repo / "tests" / "test_calc.py").read_bytes() == baseline
+    assert "Protected files changed" in (coder.feedbacks[1] or "")
+
+
+def test_cap_reached_keeps_last_checkpoint(mini_repo, tmp_path):
+    coder = FakeCoder([noop] * 5)
+    outcome = run(mini_repo, tmp_path, make_llm([]), coder)
+    assert outcome.verdict == "no_progress"
+    assert outcome.loops == 5
+    assert outcome.new_tests_passed == 0
+    assert outcome.new_tests_total == 1
+    repo = outcome.paths.repo
+    assert subjects(repo)[0] == "factory: tests"
+    assert head(repo) == outcome.final_sha
+    assert "calc.mul" in (repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+
+
+def test_partial_when_checkpoint_advanced(mini_repo, tmp_path):
+    # new tests: one passes after the edit, one never does
+    two = "import calc\n\n\ndef test_mul():\n    assert calc.mul(2, 3) == 6\n\n\ndef test_div():\n    assert calc.div(6, 3) == 2\n"
+    coder = FakeCoder([add_mul] + [noop] * 4)
+    outcome = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(two)), coder)
+    assert outcome.verdict == "partial"
+    assert (outcome.new_tests_passed, outcome.new_tests_total) == (1, 2)
+    assert subjects(outcome.paths.repo)[0] == "factory: green after loop 1"
+
+
+def test_reviewer_rejection_loops(mini_repo, tmp_path):
+    coder = FakeCoder([add_mul, noop])
+    outcome = run(mini_repo, tmp_path, make_llm([REJECTED, APPROVED]), coder)
+    assert outcome.verdict == "full_green"
+    assert outcome.loops == 2
+    assert "Reviewer requires" in (coder.feedbacks[1] or "")
+    assert "add a docstring" in (coder.feedbacks[1] or "")
+
+
+def test_baseline_red_stops(mini_repo, tmp_path):
+    (mini_repo / "tests" / "test_red.py").write_text("def test_red():\n    assert False\n", encoding="utf-8")
+    _git(mini_repo, "add", "-A")
+    _git(mini_repo, "commit", "--no-verify", "-m", "red")
+    coder = FakeCoder([])
+    outcome = run(mini_repo, tmp_path, make_llm([]), coder)
+    assert outcome.verdict == "baseline_red"
+    assert coder.feedbacks == []
+    assert outcome.loops == 0
+    assert events(outcome)[-1]["verdict"] == "baseline_red"
+
+
+def test_test_writer_repair(mini_repo, tmp_path):
+    writer = writer_reply("def test_mul(:\n", MUL_TEST)
+    outcome = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer), FakeCoder([add_mul]))
+    assert outcome.verdict == "full_green"
+    repo = outcome.paths.repo
+    tests_commit = git_out(repo, "log", "--format=%H", "--grep=^factory: tests$").split()[0]
+    content = git_out(repo, "show", f"{tests_commit}:tests/test_factory_mul.py")
+    assert "calc.mul(2, 3)" in content
+    assert "def test_mul(:" not in git_out(repo, "log", "-p")
+    assert [e["attempt"] for e in events(outcome) if e["kind"] == "tests_written"] == [1, 2]
+
+
+def test_no_valid_tests_is_logged(mini_repo, tmp_path):
+    bad = "def test_mul(:\n"
+    writer = writer_reply(bad, bad, bad)
+    outcome = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer), FakeCoder([add_mul]))
+    assert "no_valid_tests" in [e["kind"] for e in events(outcome)]
+    assert outcome.new_tests_total == 0
+
+
+def test_new_tests_already_pass_warns(mini_repo, tmp_path):
+    passing = "def test_trivial():\n    assert True\n"
+    outcome = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(passing)), FakeCoder([noop]))
+    assert "new_tests_already_pass" in [e["kind"] for e in events(outcome)]
+
+
+def test_unexpected_error_logs_run_end_and_reraises(mini_repo, tmp_path):
+    llm = FakeLLM({"analyst": ["x"]})  # planner has no reply: AssertionError
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    settings = settings_for(mini_repo, tmp_path)
+    try:
+        run_pipeline(request, settings, llm=llm, coder=FakeCoder([]), run_id="r1")
+    except AssertionError:
+        pass
+    else:
+        raise AssertionError("expected the pipeline to re-raise")
+    end = RunLog(settings.runs_root / "r1" / "events.jsonl").read()[-1]
+    assert end["kind"] == "run_end"
+    assert end["verdict"] == "error"
+    assert "planner" in end["error"]
+
+
+def test_pristine_change_is_error(mini_repo, tmp_path):
+    def touch_target(repo: Path) -> None:
+        (mini_repo / "stray.txt").write_text("oops", encoding="utf-8")
+        add_mul(repo)
+
+    outcome = run(mini_repo, tmp_path, make_llm([APPROVED]), FakeCoder([touch_target]))
+    assert outcome.verdict == "error"
+    assert "pristine_changed" in [e["kind"] for e in events(outcome)]
+    assert events(outcome)[-1]["verdict"] == "error"
