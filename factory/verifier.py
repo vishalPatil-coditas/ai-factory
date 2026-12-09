@@ -54,7 +54,7 @@ class TestResult:
 
 
 def _child_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if k != "GROQ_API_KEY"}
+    return {k: v for k, v in os.environ.items() if not k.upper().endswith("_API_KEY")}
 
 
 def _tail(text: str, limit: int = OUTPUT_TAIL_CHARS) -> str:

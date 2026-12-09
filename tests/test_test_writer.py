@@ -111,6 +111,20 @@ def test_write_tests_puts_feedback_in_prompt(mini_repo: Path):
     assert "subtract(3, 1) == 2" in seen[0]
 
 
+def test_write_tests_prompt_requires_lazy_import_of_new_symbols(mini_repo: Path):
+    seen: list[str] = []
+
+    class Spy(FakeLLM):
+        def complete(self, alias, messages, agent):
+            seen.append(messages[0]["content"])
+            return super().complete(alias, messages, agent)
+
+    llm = Spy({"test_writer": [reply("tests/test_factory_feature.py")]})
+    write_tests(PLAN, "CTX", mini_repo, llm, feedback=None, retries=3)
+    assert "Any NEW symbol the feature introduces" in seen[0]
+    assert "INSIDE each test function, never at module top level" in seen[0]
+
+
 def test_remove_tests(mini_repo: Path):
     llm = FakeLLM({"test_writer": [reply("tests/test_factory_feature.py")]})
     paths = write_tests(PLAN, "CTX", mini_repo, llm, feedback=None, retries=3)

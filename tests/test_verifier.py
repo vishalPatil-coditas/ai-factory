@@ -75,10 +75,15 @@ def test_run_tests_skipped_is_neither_passed_nor_failed(mini_repo, tmp_path):
     assert not any("skipped" in t for t in result.passed | result.failed)
 
 
-def test_run_tests_does_not_leak_groq_key(mini_repo, tmp_path, monkeypatch):
+def test_run_tests_does_not_leak_api_keys(mini_repo, tmp_path, monkeypatch):
     monkeypatch.setenv("GROQ_API_KEY", "secret-value")
+    monkeypatch.setenv("OPENROUTER_API_KEY", "secret-value")
+    monkeypatch.setenv("some_other_api_key", "secret-value")
+    monkeypatch.setenv("KEEP_ME", "1")
     (mini_repo / "tests" / "test_calc.py").write_text(
-        "import os\n\n\ndef test_no_key():\n    assert 'GROQ_API_KEY' not in os.environ\n",
+        "import os\n\n\ndef test_no_key():\n"
+        "    assert not [k for k in os.environ if k.upper().endswith('_API_KEY')]\n"
+        "    assert os.environ['KEEP_ME'] == '1'\n",
         encoding="utf-8",
     )
     assert _run(mini_repo, tmp_path).all_green
