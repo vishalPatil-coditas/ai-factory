@@ -1,0 +1,101 @@
+"""Git plumbing for run workspaces: clone, commit, reset, diff, snapshot."""
+
+import subprocess
+from dataclasses import dataclass
+from datetime import datetime
+from pathlib import Path
+
+from factory.errors import FactoryError
+
+
+@dataclass
+class RunPaths:
+    run_dir: Path
+    repo: Path
+    events: Path
+    status: Path
+    report: Path
+    plan: Path
+    context: Path
+
+
+def _git(cwd: Path, *args: str) -> str:
+    cmd = ["git", *args]
+    try:
+        result = subprocess.run(
+            cmd,
+            cwd=cwd,
+            check=True,
+            capture_output=True,
+            text=True,
+            encoding="utf-8",
+            errors="replace",
+        )
+    except subprocess.CalledProcessError as exc:
+        raise FactoryError(
+            f"git command failed: {' '.join(cmd)} (cwd={cwd}): {(exc.stderr or '').strip()}"
+        ) from exc
+    except OSError as exc:
+        raise FactoryError(f"cannot run git ({' '.join(cmd)}, cwd={cwd}): {exc}") from exc
+    return result.stdout
+
+
+def create_run(src_repo: Path, runs_root: Path, run_id: str) -> RunPaths:
+    run_dir = runs_root / run_id
+    run_dir.mkdir(parents=True, exist_ok=True)
+    repo = run_dir / "repo"
+    _git(run_dir, "clone", str(src_repo), str(repo))
+    _git(repo, "remote", "remove", "origin")
+    _git(repo, "config", "core.autocrlf", "false")
+    _git(repo, "config", "user.name", "factory")
+    _git(repo, "config", "user.email", "factory@localhost")
+    return RunPaths(
+        run_dir=run_dir,
+        repo=repo,
+        events=run_dir / "events.jsonl",
+        status=run_dir / "status.json",
+        report=run_dir / "report.md",
+        plan=run_dir / "plan.json",
+        context=run_dir / "CONTEXT.md",
+    )
+
+
+def head(repo: Path) -> str:
+    return _git(repo, "rev-parse", "HEAD").strip()
+
+
+def commit_all(repo: Path, message: str) -> str:
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "--no-verify", "--allow-empty", "-m", message)
+    return head(repo)
+
+
+def reset_hard(repo: Path, sha: str) -> None:
+    _git(repo, "reset", "--hard", sha)
+    _git(repo, "clean", "-fd")
+
+
+def _untracked(repo: Path) -> list[str]:
+    out = _git(repo, "ls-files", "--others", "--exclude-standard", "-z")
+    return [p for p in out.split("\0") if p]
+
+
+def changed_files(repo: Path, base: str) -> list[str]:
+    tracked = _git(repo, "diff", "--name-only", "-z", base).split("\0")
+    files = {p for p in tracked if p} | set(_untracked(repo))
+    return sorted(Path(p).as_posix() for p in files)
+
+
+def diff_text(repo: Path, base: str) -> str:
+    untracked = _untracked(repo)
+    if untracked:
+        _git(repo, "add", "-N", "--", *untracked)
+    return _git(repo, "diff", base)
+
+
+def snapshot(repo: Path) -> tuple[str, str]:
+    return head(repo), _git(repo, "status", "--porcelain")
+
+
+def new_run_id(request_path: Path) -> str:
+    return f"{datetime.now():%Y%m%d-%H%M%S}-{request_path.stem}"
