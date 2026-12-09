@@ -7,12 +7,14 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, model_validator
+from pydantic import BaseModel, ConfigDict, model_validator
 
 from factory.errors import FactoryError
 
 
 class Settings(BaseModel):
+    model_config = ConfigDict(extra="forbid")  # a typo in factory.toml must fail loudly
+
     runs_root: Path = Path("../factory-runs")
     target_repo: Path = Path("workspace/tinydb")
     proxy_url: str = "http://127.0.0.1:4000"
@@ -23,7 +25,8 @@ class Settings(BaseModel):
     test_revision_after_loops: int = 2
     json_retries: int = 3
     reporter_interval_s: int = 60
-    coder_timeout_s: int = 900
+    coder_timeout_s: int = 300
+    test_timeout_s: int = 600  # one pytest run (baseline, verify, scoring)
     run_budget_s: int = 2400  # wall-clock budget for a whole run; checked between coder tasks and loops
     test_cmd: list[str] = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     lint_cmd: list[str] = []

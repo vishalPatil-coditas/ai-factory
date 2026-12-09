@@ -89,7 +89,7 @@ def score_run(outcome: RunOutcome, hidden_dir: Path, settings: Settings, request
     dest.mkdir(parents=True, exist_ok=True)
     for f in Path(hidden_dir).glob("*.py"):
         shutil.copy2(f, dest / f.name)
-    result = run_tests(repo, settings.test_cmd, outcome.paths.run_dir / "junit-eval.xml", settings.coder_timeout_s)
+    result = run_tests(repo, settings.test_cmd, outcome.paths.run_dir / "junit-eval.xml", settings.test_timeout_s)
 
     def is_hidden(test_id: str) -> bool:
         return test_id.split("::", 1)[0].startswith(HIDDEN_PREFIX)

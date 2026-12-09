@@ -604,3 +604,24 @@ def test_budget_stops_between_tasks_and_discards_partial_work(mini_repo, tmp_pat
 
 def test_default_budget_is_forty_minutes():
     assert Settings().run_budget_s == 2400
+
+
+def test_every_pytest_run_uses_test_timeout_not_coder_timeout(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    seen: list[int] = []
+    real = orchestrator.run_tests
+
+    def spy(repo, cmd, junit, timeout_s=900):
+        seen.append(timeout_s)
+        return real(repo, cmd, junit, timeout_s)
+
+    monkeypatch.setattr(orchestrator, "run_tests", spy)
+    settings = settings_for(mini_repo, tmp_path)
+    settings.test_timeout_s, settings.coder_timeout_s = 123, 7
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    outcome = run_pipeline(request, settings, llm=make_llm([APPROVED]), coder=FakeCoder([add_mul]),
+                           run_id="r1", start_reporter=False)
+    assert outcome.verdict == "full_green"
+    assert seen and set(seen) == {123}

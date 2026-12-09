@@ -214,3 +214,13 @@ def test_scoring_failure_keeps_the_real_verdict(mini_repo, tmp_path, monkeypatch
     assert row.verdict == "full_green"
     assert row.loops == 2
     assert "scoring failed" in row.notes and "disk full" in row.notes
+
+
+def test_score_run_uses_test_timeout(mini_repo, tmp_path, monkeypatch):
+    seen = []
+    real = evals.run_tests
+    monkeypatch.setattr(evals, "run_tests", lambda *a: seen.append(a[3]) or real(*a))
+    outcome, settings = finished_run(mini_repo, tmp_path)
+    settings.test_timeout_s, settings.coder_timeout_s = 321, 5
+    score_run(outcome, hidden_dir(tmp_path), settings)
+    assert seen == [321]

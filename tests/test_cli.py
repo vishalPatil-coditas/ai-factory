@@ -133,3 +133,20 @@ def test_ui_server_serves_index_and_status(tmp_path, monkeypatch):
     finally:
         server.shutdown()
         server.server_close()
+
+
+def test_setup_runs_tests_with_test_timeout(monkeypatch, tmp_path):
+    (tmp_path / "factory.toml").write_text(
+        'target_repo = "repo"\ntest_timeout_s = 77\ncoder_timeout_s = 5\n', encoding="utf-8"
+    )
+    (tmp_path / "repo").mkdir()
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, stdout="4 passed in 0.1s\n", stderr="")
+
+    monkeypatch.setattr(cli.subprocess, "run", fake_run)
+    assert cli.main(["setup"]) == 0
+    assert seen["timeout"] == 77

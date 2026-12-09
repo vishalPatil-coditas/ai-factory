@@ -210,7 +210,7 @@ def _execute(
     paths.context.write_text(context, encoding="utf-8", newline="\n")
     log.log(AGENT, "context", chars=len(context))
 
-    baseline = run_tests(repo, settings.test_cmd, paths.run_dir / "junit-baseline.xml", settings.coder_timeout_s)
+    baseline = run_tests(repo, settings.test_cmd, paths.run_dir / "junit-baseline.xml", settings.test_timeout_s)
     log.log(AGENT, "baseline", passed=len(baseline.passed), failed=len(baseline.failed),
             crashed=baseline.crashed, all_green=baseline.all_green)
     if not baseline.all_green:
@@ -229,7 +229,7 @@ def _execute(
     for attempt in range(1, 2 + settings.test_writer_repairs):
         files = write_tests(plan, context, repo, llm, feedback, settings.json_retries)
         r = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-tests-{attempt}.xml",
-                      settings.coder_timeout_s)
+                      settings.test_timeout_s)
         modules = _modules(repo, files)
         new_ids = _new_ids(r.passed | r.failed, modules)
         collected = bool(new_ids) and not r.crashed
@@ -280,7 +280,7 @@ def _execute(
             reset_hard(repo, checkpoint_sha)
             log.log(AGENT, "tests_revision_rejected", loop=loop, reason=f"{type(exc).__name__}: {exc}"[:500])
             return None
-        rr = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-revision-{loop}.xml", settings.coder_timeout_s)
+        rr = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-revision-{loop}.xml", settings.test_timeout_s)
         revised_ids = _new_ids(rr.passed | rr.failed, modules)
         if rr.crashed or not revised_ids:
             reason = "revised tests do not collect"
@@ -329,7 +329,7 @@ def _execute(
                         to_sha=checkpoint_sha)
                 continue
 
-            r = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-loop-{loop}.xml", settings.coder_timeout_s)
+            r = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-loop-{loop}.xml", settings.test_timeout_s)
             lint_ok, lint_out = run_lint(repo, settings.lint_cmd)
             now_new = new_passed(r)
             log.log(AGENT, "verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,

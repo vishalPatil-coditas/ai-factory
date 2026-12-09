@@ -63,9 +63,14 @@ def cmd_setup(args: argparse.Namespace) -> int:
         repo.parent.mkdir(parents=True, exist_ok=True)
         subprocess.run(["git", "clone", TINYDB_URL, str(repo)], check=True)
         subprocess.run(["git", "-C", str(repo), "checkout", TINYDB_TAG], check=True)
-    result = subprocess.run(
-        settings.test_cmd, check=False, cwd=repo, capture_output=True, text=True, env=child_env(settings, {})
-    )
+    try:
+        result = subprocess.run(
+            settings.test_cmd, check=False, cwd=repo, capture_output=True, text=True, env=child_env(settings, {}),
+            timeout=settings.test_timeout_s,
+        )
+    except subprocess.TimeoutExpired:
+        print(f"TinyDB tests timed out after {settings.test_timeout_s}s", file=sys.stderr)
+        return 1
     summary = (result.stdout.strip().splitlines() or [""])[-1]
     passed = re.search(r"(\d+) passed", summary)
     failed = re.search(r"(\d+) failed", summary)

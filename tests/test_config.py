@@ -18,7 +18,8 @@ def test_load_settings_defaults(tmp_path):
     assert (s.fix_loop_cap, s.test_writer_repairs, s.json_retries) == (5, 2, 3)
     assert s.test_cmd[0] == sys.executable
     assert s.test_revision_after_loops == 2
-    assert s.coder_timeout_s == 900  # code default; factory.toml overrides it
+    assert s.coder_timeout_s == 300
+    assert s.test_timeout_s == 600
 
 
 def test_factory_toml_sets_short_coder_timeout():
@@ -77,3 +78,9 @@ def test_drive_letter_path_on_windows_is_accepted(tmp_path, monkeypatch):
     monkeypatch.setattr("factory.config._on_windows", lambda: True)
     (tmp_path / "factory.toml").write_text('runs_root = "C:/Gen AI/factory-runs"\n')
     assert load_settings(tmp_path / "factory.toml").runs_root.name == "factory-runs"
+
+
+def test_unknown_key_in_factory_toml_fails_loudly(tmp_path):
+    (tmp_path / "factory.toml").write_text("fix_loop_capp = 3\n")  # typo
+    with pytest.raises(ValidationError, match="fix_loop_capp"):
+        load_settings(tmp_path / "factory.toml")
