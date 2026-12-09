@@ -11,4 +11,4 @@ reporter_interval_s = 60
 coder_timeout_s = 900
 test_cmd = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 lint_cmd = []
-checklist = "checklist.md"
+checklist = "checklists/standards.md"

@@ -21,7 +21,7 @@ class Settings(BaseModel):
     coder_timeout_s: int = 900
     test_cmd: list[str] = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     lint_cmd: list[str] = []
-    checklist: Path = Path("checklist.md")
+    checklist: Path = Path("checklists/standards.md")
 
     @model_validator(mode="after")
     def _substitute_python(self) -> "Settings":
