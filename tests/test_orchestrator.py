@@ -545,3 +545,62 @@ def test_revision_llm_outage_is_rejected_not_fatal(mini_repo, tmp_path):
     assert len(rejected) == 1 and "provider down" in rejected[0]["reason"]
     assert outcome.verdict == "partial"
     assert "tests_revised" not in kinds(outcome)
+
+
+# --- final-review fixes: run time budget ----------------------------------------------
+
+
+def _clock(monkeypatch):
+    from factory import orchestrator
+
+    now = [0.0]
+    monkeypatch.setattr(orchestrator, "_now", lambda: now[0])
+    return now
+
+
+def test_budget_stops_between_loops(mini_repo, tmp_path, monkeypatch):
+    now = _clock(monkeypatch)
+    settings = settings_for(mini_repo, tmp_path)
+    settings.run_budget_s = 100
+
+    def slow_noop(repo):
+        now[0] += 150  # one coder call eats the whole budget
+
+    coder = FakeCoder([slow_noop, noop, noop])
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    outcome = run_pipeline(request, settings, llm=make_llm([]), coder=coder, run_id="r1", start_reporter=False)
+    assert len(coder.feedbacks) == 1  # no second loop
+    assert outcome.loops == 1
+    assert outcome.verdict == "no_progress"
+    [ev] = [e for e in events(outcome) if e["kind"] == "budget_exceeded"]
+    assert ev["where"] == "before_loop" and ev["budget_s"] == 100
+
+
+def test_budget_stops_between_tasks_and_discards_partial_work(mini_repo, tmp_path, monkeypatch):
+    now = _clock(monkeypatch)
+    settings = settings_for(mini_repo, tmp_path)
+    settings.run_budget_s = 100
+    two_tasks = {**PLAN, "tasks": [
+        {"id": "t1", "description": "add mul", "files": ["calc.py"]},
+        {"id": "t2", "description": "polish", "files": ["calc.py"]},
+    ]}
+    llm = make_llm([])
+    llm.replies["planner"] = [json.dumps(two_tasks)]
+
+    def slow_add_mul(repo):
+        add_mul(repo)
+        now[0] += 150
+
+    coder = FakeCoder([slow_add_mul, noop])
+    request = tmp_path / "add-mul.md"
+    request.write_text("Add mul", encoding="utf-8")
+    outcome = run_pipeline(request, settings, llm=llm, coder=coder, run_id="r1", start_reporter=False)
+    assert len(coder.feedbacks) == 1  # second task never ran
+    assert [e["where"] for e in events(outcome) if e["kind"] == "budget_exceeded"] == ["between_tasks"]
+    assert outcome.verdict == "no_progress"
+    assert "def mul" not in (outcome.paths.repo / "calc.py").read_text(encoding="utf-8")  # reset to checkpoint
+
+
+def test_default_budget_is_forty_minutes():
+    assert Settings().run_budget_s == 2400

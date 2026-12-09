@@ -24,6 +24,7 @@ class Settings(BaseModel):
     json_retries: int = 3
     reporter_interval_s: int = 60
     coder_timeout_s: int = 900
+    run_budget_s: int = 2400  # wall-clock budget for a whole run; checked between coder tasks and loops
     test_cmd: list[str] = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
     lint_cmd: list[str] = []
     checklist: Path = Path("checklists/standards.md")

@@ -8,6 +8,7 @@ other state is reverted with `reset_hard`.
 
 import subprocess
 import sys
+import time
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
@@ -45,6 +46,7 @@ from factory.workspace import (
 )
 
 AGENT = "orchestrator"
+_now = time.monotonic  # patched in tests
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 Verdict = Literal["full_green", "partial", "baseline_red", "no_progress", "error"]
@@ -195,6 +197,7 @@ def _execute(
     pristine_before: tuple[str, str],
 ) -> RunOutcome:
     repo = paths.repo
+    started = _now()
     log.log(AGENT, "run_start", run_id=run_id, request=str(request_path), target_repo=str(settings.target_repo),
             pristine_sha=pristine_before[0])
     request = Path(request_path).read_text(encoding="utf-8")
@@ -294,13 +297,29 @@ def _execute(
         log.log(AGENT, "tests_revision_rejected", loop=loop, reason=reason)
         return None
 
+    def over_budget(loop: int, where: str) -> bool:
+        elapsed = _now() - started
+        if elapsed <= settings.run_budget_s:
+            return False
+        log.log(AGENT, "budget_exceeded", loop=loop, where=where, elapsed_s=round(elapsed),
+                budget_s=settings.run_budget_s)
+        return True
+
     try:
         for loop in range(1, settings.fix_loop_cap + 1):
+            if over_budget(loop, "before_loop"):
+                break
             loops = loop
-            for task in plan.tasks:
+            budget_hit = False
+            for index, task in enumerate(plan.tasks):
+                if index and over_budget(loop, "between_tasks"):
+                    budget_hit = True
+                    break
                 res = coder.run(task, plan, repo, feedback)
                 log.log(AGENT, "coder", loop=loop, task=task.id, ok=res.ok, timed_out=res.timed_out,
                         log_tail=res.log_tail[-500:])
+            if budget_hit:  # half-applied work is discarded by the reset to the last checkpoint below
+                break
 
             violations = protected_violations(repo, tests_sha)
             if violations:

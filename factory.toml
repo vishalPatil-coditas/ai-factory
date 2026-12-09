@@ -10,6 +10,7 @@ test_revision_after_loops = 2
 json_retries = 3
 reporter_interval_s = 60
 coder_timeout_s = 300
+run_budget_s = 2400          # whole-run wall-clock budget (40 min)
 test_cmd = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
 lint_cmd = []
 checklist = "checklists/standards.md"
