@@ -1,0 +1,46 @@
+import json
+
+import pytest
+
+from factory.agents.planner import make_plan
+from factory.errors import FactoryError
+from factory.prompts import load
+from factory.schemas import Plan
+from tests.fakes import FakeLLM
+
+VALID = {
+    "summary": "Add subtract",
+    "acceptance_criteria": ["subtract(3, 1) == 2"],
+    "tasks": [{"id": "t1", "description": "add subtract", "files": ["calc.py"]}],
+    "test_plan": ["test subtract"],
+    "assumptions": [],
+}
+
+
+def test_make_plan_uses_planner_alias():
+    llm = FakeLLM({"planner": [json.dumps(VALID)]})
+    plan = make_plan("add subtract", "CONTEXT", llm, retries=3)
+    assert isinstance(plan, Plan)
+    assert llm.calls[0] == ("planner", "planner")
+
+
+def test_make_plan_retries_on_escaping_path():
+    bad = {**VALID, "tasks": [{"id": "t1", "description": "d", "files": ["../x.py"]}]}
+    llm = FakeLLM({"planner": [json.dumps(bad), json.dumps(VALID)]})
+    plan = make_plan("r", "c", llm, retries=3)
+    assert plan.tasks[0].files == ["calc.py"]
+    assert len(llm.calls) == 2
+
+
+def test_make_plan_fails_after_retries():
+    bad = {**VALID, "tasks": []}
+    llm = FakeLLM({"planner": [json.dumps(bad)] * 2})
+    with pytest.raises(FactoryError):
+        make_plan("r", "c", llm, retries=2)
+
+
+def test_prompts_load_is_cwd_independent(tmp_path, monkeypatch):
+    monkeypatch.chdir(tmp_path)
+    text = load("planner", request="REQ", context="CTX", schema="{SCHEMA}")
+    assert "REQ" in text and "CTX" in text and "{SCHEMA}" in text
+    assert "1-2 source files" in text
