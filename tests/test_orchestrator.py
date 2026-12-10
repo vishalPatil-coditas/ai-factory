@@ -625,3 +625,39 @@ def test_every_pytest_run_uses_test_timeout_not_coder_timeout(mini_repo, tmp_pat
                            run_id="r1", start_reporter=False)
     assert outcome.verdict == "full_green"
     assert seen and set(seen) == {123}
+
+
+# --- final-review fixes: stricter acceptance of the mid-run revision ---------------------
+
+TWO_WRONG = (
+    "import calc\n\n\n"
+    "def test_mul():\n    assert calc.mul(2, 3) == 7\n\n\n"
+    "def test_mul_zero():\n    assert calc.mul(0, 3) == 1\n"
+)
+
+
+def test_revision_with_fewer_tests_is_rejected(mini_repo, tmp_path):
+    revised = revision_reply(("tests/test_factory_mul.py", MUL_TEST))  # one test instead of two
+    llm = make_llm([], writer=writer_reply(TWO_WRONG) + [revised])
+    outcome = run(mini_repo, tmp_path, llm, FakeCoder([add_mul] + [noop] * 4))
+    [rejected] = [e for e in events(outcome) if e["kind"] == "tests_revision_rejected"]
+    assert "fewer new tests" in rejected["reason"]
+    assert "tests_revised" not in kinds(outcome)
+    assert outcome.new_tests_total == 2
+    assert "== 7" in (outcome.paths.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+
+
+def test_revision_adding_skip_marker_is_rejected(mini_repo, tmp_path):
+    skipping = (
+        "import calc\nimport pytest\n\n\n"
+        "def test_mul():\n    assert calc.mul(2, 3) == 6\n\n\n"
+        "def test_mul_zero():\n    assert calc.mul(0, 3) == 0\n\n\n"
+        "@pytest.mark.skip(reason='later')\ndef test_mul_neg():\n    assert calc.mul(-1, 3) == 1\n"
+    )
+    revised = revision_reply(("tests/test_factory_mul.py", skipping))  # 2 collected tests + 1 skipped
+    llm = make_llm([], writer=writer_reply(TWO_WRONG) + [revised])
+    outcome = run(mini_repo, tmp_path, llm, FakeCoder([add_mul] + [noop] * 4))
+    [rejected] = [e for e in events(outcome) if e["kind"] == "tests_revision_rejected"]
+    assert "skip/xfail" in rejected["reason"]
+    assert "tests_revised" not in kinds(outcome)
+    assert "pytest.mark.skip" not in (outcome.paths.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")

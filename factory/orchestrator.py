@@ -26,6 +26,7 @@ from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.reporter import write_report, write_status
 from factory.verifier import (
     TestResult,
+    added_skip_markers,
     failed_for_right_reason,
     is_build_artifact,
     protected_violations,
@@ -286,6 +287,10 @@ def _execute(
             reason = "revised tests do not collect"
         elif not baseline.passed <= rr.passed:
             reason = "pre-existing tests no longer pass"
+        elif len(revised_ids) < new_total:
+            reason = f"revision has fewer new tests ({len(revised_ids)}) than the original ({new_total})"
+        elif skips := added_skip_markers(repo, checkpoint_sha):
+            reason = "revision adds skip/xfail markers: " + "; ".join(skips)[:300]
         else:
             new_ids, new_total = revised_ids, len(revised_ids)
             tests_sha = checkpoint_sha = commit_all(repo, "factory: tests revised")

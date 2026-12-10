@@ -259,12 +259,18 @@ def protected_violations(repo: Path, base: str) -> list[str]:
         if PurePosixPath(path).name == "pyproject.toml" and _pytest_config_changed(repo, base, path):
             violations.append(f"pytest configuration changed in {path}")
 
-    per_file = _file_diffs(diff_text(repo, base))
-    for path, lines in per_file.items():
+    violations.extend(added_skip_markers(repo, base))
+    return violations
+
+
+def added_skip_markers(repo: Path, base: str) -> list[str]:
+    """One message per added line (vs `base`) that adds a skip/xfail marker."""
+    found: list[str] = []
+    for path, lines in _file_diffs(diff_text(repo, base)).items():
         for line in lines:
             if line.startswith("+") and not line.startswith("+++") and _SKIP_PATTERN.search(line):
-                violations.append(f"skip/xfail marker added in {path}: {line[1:].strip()}")
-    return violations
+                found.append(f"skip/xfail marker added in {path}: {line[1:].strip()}")
+    return found
 
 
 def summarize_failures(result: TestResult, max_chars: int = 4000) -> str:
