@@ -1,6 +1,7 @@
 """Static checks on the control screen files in ui/ (no browser needed)."""
 
 import re
+from urllib.parse import urlparse
 from pathlib import Path
 
 import pytest
@@ -57,10 +58,21 @@ def test_no_innerhtml_with_data():
     assert "insertAdjacentHTML" not in js and "document.write" not in js
 
 
-def test_no_external_urls():
+# The brand fonts (Urbanist, Inter) are the only thing the control screen loads from outside; offline it falls back
+# to the system fonts. Nothing else may be fetched from, or sent to, another host.
+FONT_HOSTS = {"fonts.googleapis.com", "fonts.gstatic.com"}
+
+
+def test_no_external_urls_except_the_brand_fonts():
     for name in FILES:
         text = strip_comments(read(name))
-        assert not re.search(r"https?://", text), name
+        for url in re.findall(r"https?://[^\s\"'<>)]+", text):
+            assert url.startswith("https://") and urlparse(url).hostname in FONT_HOSTS, (name, url)
+
+
+def test_brand_fonts_are_linked():
+    html = read("index.html")
+    assert "fonts.googleapis.com/css2?family=Inter" in html and "Urbanist" in html
 
 
 def test_no_window_confirm():

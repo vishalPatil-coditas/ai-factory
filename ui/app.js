@@ -179,18 +179,23 @@ function viewNew() {
       field("Test command", testCmd, "Leave empty to use the stack's default."),
       field("Coder", coder),
       field("Team", team, "Shown in the status report."),
-      h("label", { class: "check" }, push,
-        h("span", {}, "Push the delivery branch to the repo",
-          h("small", { text: "Off by default. Nothing leaves this machine unless you tick it." }))),
-      h("label", { class: "check" }, merge,
-        h("span", {}, "Merge when checks pass",
-          h("small", { text: "Needs push. Squash-merges the pull request only if every gate and the repo's checks pass." }))),
-      h("label", { class: "check" }, deploy,
-        h("span", {}, "Deploy after merge",
-          h("small", { text: "Needs merge. Runs the repo's deploy workflow on the merged code." }))),
       h("label", { class: "check" }, noQuestions,
         h("span", {}, "Skip questions",
-          h("small", { text: "The Manager uses its default assumptions instead of asking." })))),
+          h("small", { text: "The Manager uses its default assumptions instead of asking." }))),
+      // the delivery chain in one group, in order: each step needs the one before it
+      h("fieldset", { class: "options field wide" },
+        h("legend", { text: "Delivery" }),
+        h("span", { class: "hint", text: "Off by default. Nothing leaves this machine unless you tick Push." }),
+        h("div", { class: "check-row" },
+          h("label", { class: "check" }, push,
+            h("span", {}, "Push the delivery branch",
+              h("small", { text: "Pushes factory/<run id> and opens a pull request with the report." }))),
+          h("label", { class: "check" }, merge,
+            h("span", {}, "Merge when checks pass",
+              h("small", { text: "Needs push. Squash-merges only if every gate and the repo's checks pass." }))),
+          h("label", { class: "check" }, deploy,
+            h("span", {}, "Deploy after merge",
+              h("small", { text: "Needs merge. Runs the repo's deploy workflow on the merged code." })))))),
     h("div", { class: "form-actions" }, submit,
       h("span", { class: "hint", text: "One run at a time. The run keeps going if you close this page." })));
 
@@ -588,8 +593,9 @@ function viewRun(id) {
 
     humanEl.textContent = humanInputText(run.human_input);
     deliveryEl.replaceChildren(...deliveryNodes(run.delivery));
-    stuckSlot.replaceChildren(run.stuck_on && run.stuck_on !== "nothing"
-      ? alertBox("warning", h("strong", { text: "Stuck on: " }), run.stuck_on) : null);
+    // replaceChildren(null) would print the text "null": pass nothing instead
+    stuckSlot.replaceChildren(...(run.stuck_on && run.stuck_on !== "nothing"
+      ? [alertBox("warning", h("strong", { text: "Stuck on: " }), run.stuck_on)] : []));
     if (st.statusMd !== null) statusPre.textContent = st.statusMd;
 
     const features = Array.isArray(run.features) ? run.features : [];
