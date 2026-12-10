@@ -2,6 +2,17 @@
 
 # Notes for Saturday
 
+## Before Saturday
+
+Tick each line and write the result next to it.
+
+- [ ] Read [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md). Everyone who may present it to the judges should be able to explain the two diagrams and the known limits (section 11).
+- [ ] Read "Saturday with v2" in [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUILD-GUIDE.md): the kickoff checklist, "At reveal" and "When stuck".
+- [ ] Mac: do the install steps and the **Mac check** in the section "Running on a Mac" of the same guide (about 30 minutes plus the dry runs). Write what you saw under "v2 end-to-end results" below, including any process left running after Stop or Ctrl+C.
+- [ ] Dry runs pass on the Mac: `01-pluck` (Python) and `11-ts-shipping` (TypeScript).
+- [ ] Open questions below sent to the organisers (list is also in section 7 of the guide).
+- [ ] Everyone who may operate the factory has started, stopped and resumed one run on the control screen.
+
 ## Open questions for the organisers (v2)
 
 The factory delivers in three places and exports the status as a file, because we do not know how the organisers collect either. Ask these and write the answers here. The full list for kickoff is section 7 of the guide.

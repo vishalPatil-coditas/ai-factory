@@ -56,6 +56,136 @@ Do these in order. Each has a check.
 
 Resume re-applies the overrides the run was started with; it does not take new ones. To change the stack, test command or coder, start a new run. A new run starts again from the original repo, so use Stop and Resume first and a new run only when the stack is wrong.
 
+### Running on a Mac
+
+The factory was built and tested on Windows 11. Saturday's host may be a Mac (Apple Silicon). Everything below was written by reading the code and the docs; **no step has been run on a Mac yet**, so every step is "unverified on macOS" until someone ticks it off in the Mac check. For how the pieces fit, see [ARCHITECTURE.md](ARCHITECTURE.md).
+
+#### Install (once; about 30 minutes, mostly downloads)
+
+1. **Command line tools and Homebrew.** Check `git --version`. If macOS offers to install developer tools, accept. Then install Homebrew from https://brew.sh and put it on the PATH (Apple Silicon: `eval "$(/opt/homebrew/bin/brew shellenv)"`, and add the same line to `~/.zprofile`).
+2. **Tools from Homebrew:**
+   ```
+   brew install git uv node gitleaks tmux
+   ```
+   - `uv` installs and manages Python for us. You do **not** need `brew install python@3.12`: the project pins Python 3.12 (`requires-python = "==3.12.*"` in `pyproject.toml`) and uv downloads it. (A Homebrew `python@3.12` also works but is not needed.)
+   - `node` is for TypeScript or JavaScript targets, and for the TypeScript practice repo.
+   - `gitleaks` is optional. Without it the secrets scan still runs its built-in patterns.
+   - `tmux` is optional and only used by the OpenHands coder.
+3. **The two tools that are not in `pyproject.toml`.** `uv sync` installs only `pydantic`, `openai`, `openhands-sdk` and `openhands-tools` (the OpenHands coder). **Aider** (the default coder) and the **LiteLLM proxy** are separate uv tools:
+   ```
+   uv tool install "litellm[proxy]"
+   uv tool install --python 3.12 aider-chat
+   uv tool update-shell
+   ```
+   Open a new terminal afterwards. `uv tool update-shell` puts `~/.local/bin` on the PATH. The factory finds `litellm` in uv's tool folder first (`factory/cli.py`, `find_litellm`) and `aider` on the PATH, then in uv's tool folder (`factory/coders/aider_coder.py`, `find_aider`). `uv sync` also puts a plain `litellm` without the proxy parts in the project's venv; that one is not enough, which is why the tool install is needed. Check: `litellm --version` and `aider --version` both print a version.
+4. **The toolchain for the problem's language.** The factory installs a project's dependencies but not the language. Install these only when the stack is known or likely (formulas from the Mac prep list in 3.12, not run on a Mac):
+
+   | Stack | Install |
+   |---|---|
+   | Java (Maven or Gradle) | `brew install --cask temurin@21` and `brew install maven`. Gradle projects use their own `gradlew` wrapper, which needs the JDK |
+   | Go | `brew install go gotestsum` |
+   | .NET | `brew install --cask dotnet-sdk` |
+   | Rust | `brew install rustup`, `rustup default stable`, `brew install cargo-nextest` |
+   | Ruby | `brew install ruby`, then put it first on the PATH (the system Ruby is old) |
+
+   Check each with its `--version` (`java -version`, `mvn -v`, `go version`, `dotnet --version`, `cargo --version`, `ruby -v`).
+5. **Git identity:** `git config --global user.name "<name>"` and `git config --global user.email "<email>"`. To clone a private repo or push, the Mac must already be logged in to GitHub.
+6. **Clone the factory.** The runs folder is `../factory-runs`, a sibling of the repo, so clone into a folder whose parent you can write to (for example `~/work/ai-factory`; runs then go to `~/work/factory-runs`):
+   ```
+   git clone <factory repo url> ai-factory
+   cd ai-factory
+   git checkout feature/v2      # until v2 is merged to main
+   uv sync
+   ```
+   Check: `uv run python --version` prints Python 3.12.x.
+7. **Keys.** `cp .env.example .env`, then open `.env` in an editor and fill in `GROQ_API_KEY` and `OPENROUTER_API_KEY` (or the organisers' keys, see Kickoff step 4). `.env` is git-ignored. Check that `git status` does not list it. Never commit it, never paste it into a chat, a doc or a screen share.
+
+#### Start the factory
+
+```
+# terminal 1: keep it running
+uv run factory proxy
+
+# terminal 2
+uv run factory setup      # clones TinyDB v4.9.0 and prepares the TypeScript practice repo; needs GitHub access
+uv run factory ui         # then open http://127.0.0.1:8765/
+```
+
+Check the proxy: `curl http://127.0.0.1:4000/health/liveliness`.
+
+Start `factory proxy`, `factory ui` and `factory run` from a terminal where `which node`, `which mvn` and so on work. The factory passes its own PATH on to the test runners. A program started from the Dock or Finder does not see the Homebrew folder.
+
+#### Dry run: prove the machine works
+
+With the proxy running and `factory setup` done:
+
+```
+uv run factory eval --only 01-pluck 11-ts-shipping
+```
+
+`01-pluck` is the Python/pytest repo (TinyDB), `11-ts-shipping` the TypeScript/Jest one. **Pass:** both rows `full_green` and all hidden tests passing in the table `evals-<timestamp>.md` in the runs folder. Expect 10 to 25 minutes each on slow free models.
+
+If `eval` stops with `NotImplementedError` ("the v2 run arrives in Task 15"), your checkout predates the eval wiring (see [docs/V2-STATUS.md](V2-STATUS.md), task 15b). Use the factory itself instead. These do not score hidden tests, but `verdict: full_green` and exit code 0 prove the machine works:
+
+```
+uv run factory run --problem evals/requests/01-pluck.md --repo workspace/tinydb --no-questions
+uv run factory run --problem evals/requests/11-ts-shipping.md --repo workspace/ts-shop --no-questions
+```
+
+The second command needs `workspace/ts-shop`, which `factory setup` prepares once task 15b is merged.
+
+#### Mac check: about 30 minutes of hands-on time, on Friday
+
+Run this on the Saturday Mac. Tick each line, and write the result next to it in `NOTES-for-saturday.md`. Add the waiting time for the two dry runs (10 to 25 minutes each; only one run can be active at a time, so run them one after the other).
+
+1. **Tools (2 min).** `git --version`, `uv --version`, `node -v`, `npm -v`, `litellm --version`, `aider --version`, `gitleaks version`. All print a version.
+2. **Install (3 min).** `uv sync` ends without an error. `uv run python --version` shows 3.12.x.
+3. **Unit tests (start now, runs on).** In a spare terminal: `uv run pytest -q`. On Windows the full suite takes 12 to 20 minutes. Start with `uv run pytest -q tests/test_stacks.py tests/test_verifier.py tests/test_ui_server.py tests/test_intake.py tests/test_workspace.py tests/test_cli.py` for a quick result. Any failure that mentions a path, a signal or a process is a Mac finding: copy the output.
+4. **Proxy (3 min).** `uv run factory proxy`, then `curl http://127.0.0.1:4000/health/liveliness` answers. Send one real request to each alias (section 5, "At kickoff") and time it.
+5. **Setup (3 min).** `uv run factory setup` ends with `passed=<n> failed=0`.
+6. **Screen and host check (2 min).** `uv run factory ui`. Open `http://127.0.0.1:8765/` and `http://localhost:8765/`: both load. In another terminal, `curl -i -H "Host: evil.example" http://127.0.0.1:8765/api/runs` answers `403`.
+7. **Python dry run (10 to 25 min).** The `01-pluck` command from the dry run above. Verdict `full_green`. After it, `git -C workspace/tinydb branch --list "factory/*"` lists a branch, and `git -C workspace/tinydb status` is still clean.
+8. **TypeScript dry run (10 to 25 min; the unit tests in step 3 can run alongside).** The `11-ts-shipping` command. This proves Node, npm and `jest-junit` on the Mac.
+9. **Stop leaves nothing behind (5 min).** Start any run from the screen. When the station shows `build`, press **Stop** and confirm. Then run `pgrep -fl "aider|jest|pytest|node"` (ignore `node` processes that belong to other apps). If a factory process is listed, that is the suspected Mac bug (see below): write it down, and stop it with `pkill -f aider` (or the name shown). Then press **Resume** and check that the run continues.
+10. **Ctrl+C (3 min).** Start `uv run factory run ...` in a terminal, press Ctrl+C while the coder runs. It should print `interrupted: continue with factory resume <run id>`. Run `pgrep -fl aider` again. Then `uv run factory resume <run id>` continues.
+11. **Secrets tool (1 min).** In the factory repo: `gitleaks detect --no-git --source . --report-format json --report-path /tmp/gl.json --exit-code 0`. It must finish without an error (these are the flags the factory uses, `factory/secrets.py`). If your gitleaks version rejects `detect`, nothing breaks: the factory falls back to its built-in patterns. Tell the team.
+12. **Only if Java with Gradle is possible:** in any Gradle repo, `ls -l gradlew` shows an `x` in the permissions. The factory runs `./gradlew`; without the execute bit the test run fails with "Permission denied".
+
+#### Platform notes: what has only run on Windows
+
+The whole factory has only ever run on Windows 11. These are the places where the code branches on the operating system. Each Mac branch was read, not run.
+
+| Where | Windows | macOS and Linux | Read as |
+|---|---|---|---|
+| `factory/proc.py` `kill_tree`, `run_with_timeout` | `taskkill /T /F` | child started with `start_new_session=True`, then `os.killpg(pid, SIGKILL)` | Correct for the timeout case. See "Suspected bug" below |
+| `factory/ui_server.py` `is_pid_alive` (lines 120-136) | `tasklist` | `os.kill(pid, 0)` | Fine. A zombie is avoided because the server polls its own child |
+| `factory/ui_server.py` `kill_pid_tree` (lines 164-176) | `taskkill /T /F` | `os.killpg(pid, SIGKILL)`, then `os.kill` | Kills the run's own process group only. See "Suspected bug" |
+| `factory/ui_server.py` `_launch` (line 229) | `CREATE_NEW_PROCESS_GROUP` | `start_new_session=True` | Fine: the run leads its own group |
+| `factory/stack_setup.py` `_venv_python` (lines 113-114) | `Scripts/python.exe` | `bin/python` | Fine |
+| `factory/config.py` (lines 54-75) | accepts drive-letter paths | rejects a `C:\...` path in `factory.toml` with a clear error | Fine. `factory.toml` uses relative paths |
+| `factory/stacks.py` `_platform_cmd` (line 362) | `./gradlew` becomes `gradlew.bat` | stays `./gradlew` | Needs the execute bit on `gradlew` |
+| `factory/verifier.py` `_resolve_argv0` (line 231) | finds `.cmd` shims such as `npx.cmd` and `gradlew.bat` | plain `shutil.which` | Fine |
+| `factory/cli.py` `split_command` (line 139) | non-POSIX split, quotes stripped | `shlex.split` | Fine. The Windows quote caveat in `V2-STATUS.md` does not apply |
+| `factory/coders/openhands_worker.py` | PowerShell hint, `os._exit` | bash hint | OpenHands ran live on Windows only. Aider is the default; keep it |
+
+Other differences, all checked by reading:
+
+- **No `shell=True` anywhere.** Every subprocess gets an argument list, so quoting rules differ little between systems.
+- **No hard-coded `.exe` or backslash paths** except the Windows branches in the table. Repo paths the factory compares (changed files, test paths) are turned into `/` form first.
+- **Line endings.** A Mac clone gets LF. `.gitattributes` pins LF only for the eval assets. The factory's own clones set `core.autocrlf=false` and Aider runs with `--line-endings lf`, so a Mac gives no CRLF diffs. All tracked files in the repo are LF in the index.
+- **Case-insensitive disk.** macOS volumes are case-insensitive by default. Two test files that differ only in case would collide. The Test writer refuses to overwrite a file that exists, so this is unlikely.
+- **Placeholder text.** The control screen's repo box shows `C:\work\project` as an example. Cosmetic.
+
+**Suspected bug: Stop and Ctrl+C can leave a child process running (macOS and Linux).** Not run, found by reading the code. `run_with_timeout` starts every coder, test run and install in its **own session** (`start_new_session=True`, `factory/proc.py`). That is right for the timeout kill. But Stop in the screen (`kill_pid_tree`) signals only the run process's group, and Ctrl+C in a terminal signals only the foreground group. Neither reaches those separate sessions. So after Stop or Ctrl+C an Aider process (up to 300 s) or a test run (up to 600 s) can keep running and may still write into the run copy. Windows is not affected, because `taskkill /T` follows the parent chain. What to do until it is fixed: after every Stop or Ctrl+C, run `pgrep -fl "aider|jest|pytest|node|mvn|gradle"`, kill anything left with `pkill -f <name>`, and wait for it to be gone before pressing Resume.
+
+**Watch on a Mac:**
+
+- `factory proxy` says "litellm not found": run `uv tool update-shell` and open a new terminal, or `uv tool install "litellm[proxy]"` again.
+- Go: `go install` puts `gotestsum` in `~/go/bin`, which is not on the PATH. `brew install gotestsum` (above) avoids this, or add `export PATH="$PATH:$(go env GOPATH)/bin"` to `~/.zprofile`.
+- Showing the screen to other laptops with `--host 0.0.0.0`: macOS may ask to allow incoming connections; allow it. Other laptops must use the Mac's IP address. A name like `my-mac.local` gets `403 forbidden host` by design.
+- Apple Silicon: `uv sync` pulls the OpenHands packages even if you use Aider. If it fails on one package, that is the first thing to report. The lock file has macOS wheels but it has not been run on a Mac.
+- First run of a tool may show a macOS "are you sure you want to open" prompt (for example for a freshly downloaded binary). Run each tool once during the Mac check so there is no prompt on Saturday.
+
 ---
 
 AIFwd Buildathon, Saturday 12 Dec 2026. Team of 3. Build window 10:30-3:30, code freeze 3:30 pm. The factory runs on a teammate's Mac (Aider by default, OpenHands optional) on the event's open models.
