@@ -5,6 +5,7 @@ server can be restarted without losing track of a run and a run survives a close
 nothing here uses a shell.
 """
 
+import ipaddress
 import json
 import os
 import re
@@ -31,6 +32,7 @@ ROOT = Path(__file__).resolve().parent.parent
 UI_DIR = ROOT / "ui"
 
 MAX_BODY = 256 * 1024
+REQUEST_TIMEOUT_S = 30  # a client that stalls mid-request cannot hold a handler thread forever
 MAX_PROBLEM = 200_000
 MAX_REPO = 500
 MAX_REF = 200
@@ -135,6 +137,28 @@ def is_pid_alive(pid: int) -> bool:
     except OSError:
         return False
     return True
+
+
+def _host_allowed(hostname: str | None, bind_host: str) -> bool:
+    """Loopback names, the configured bind host, and (when bound to every interface) IP literals.
+
+    Names other than localhost / the bind host are refused: that is what stops DNS rebinding.
+    """
+    if not hostname:
+        return False
+    hostname = hostname.lower()
+    if hostname == "localhost" or hostname == bind_host.lower():
+        return True
+    try:
+        ip = ipaddress.ip_address(hostname)
+    except ValueError:
+        return False
+    if ip.is_loopback:
+        return True
+    try:
+        return ipaddress.ip_address(bind_host).is_unspecified  # LAN mode: reach it by IP
+    except ValueError:
+        return False
 
 
 def kill_pid_tree(pid: int) -> None:
@@ -307,8 +331,11 @@ def list_runs(runs_root: Path) -> list[dict]:
 def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
                 jobs: JobManager | None = None) -> ThreadingHTTPServer:
     manager = jobs or JobManager(settings)
+    bind_host = host
 
     class Handler(BaseHTTPRequestHandler):
+        timeout = REQUEST_TIMEOUT_S
+
         def log_message(self, format: str, *args) -> None:  # keep the terminal quiet
             pass
 
@@ -332,10 +359,15 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
             self._send(body, "text/plain; charset=utf-8")
 
         def _body(self) -> dict:
+            ctype = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ctype != "application/json":  # a cross-site form or text/plain POST is refused; JSON forces a preflight
+                raise _HttpError(415, "Content-Type must be application/json")
             try:
                 length = int(self.headers.get("Content-Length") or 0)
             except ValueError:
                 raise _HttpError(400, "bad Content-Length") from None
+            if length < 0:
+                raise _HttpError(400, "bad Content-Length")
             if length > MAX_BODY:
                 self.close_connection = True
                 remaining = min(length, 4 * MAX_BODY)  # drain what we can so the client sees the 413, not a reset
@@ -362,15 +394,27 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
             except KeyError:
                 raise _HttpError(404, "no such run") from None
 
+        def _check_origin(self) -> None:
+            """403 unless Host (and Origin, when sent) name this machine: blocks DNS rebinding and cross-site calls."""
+            host = urlsplit("//" + (self.headers.get("Host") or "")).hostname
+            if not _host_allowed(host, bind_host):
+                raise _HttpError(403, "forbidden host")
+            origin = self.headers.get("Origin")
+            if origin is not None and not _host_allowed(urlsplit(origin).hostname, bind_host):
+                raise _HttpError(403, "forbidden origin")
+
         def _dispatch(self, method: str) -> None:
             try:
+                self._check_origin()
                 split = urlsplit(self.path)
                 parts = [unquote(p) for p in split.path.split("/")]  # split first: %2f stays inside one segment
                 query = parse_qs(split.query)
                 self._route(method, split.path, parts, query)
             except _HttpError as exc:
                 self._json({"error": exc.message}, exc.code)
-            except (ConnectionError, TimeoutError):
+            except TimeoutError:  # the client stalled; drop the connection without a traceback
+                self.close_connection = True
+            except ConnectionError:
                 raise
             except Exception as exc:  # never leave the browser hanging on a handler bug
                 self._json({"error": f"{type(exc).__name__}: {exc}"}, 500)

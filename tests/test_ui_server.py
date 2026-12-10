@@ -392,6 +392,89 @@ def test_ui_command_passes_host_and_port(monkeypatch, capsys):
     monkeypatch.setattr(ui_server, "make_server", fake_make_server)
     assert cli.main(["ui", "--host", "0.0.0.0", "--port", "4321"]) == 0
     assert seen == {"host": "0.0.0.0", "port": 4321, "closed": True}
-    assert "http://0.0.0.0:4321/" in capsys.readouterr().out
+    out = capsys.readouterr()
+    assert "http://0.0.0.0:4321/" in out.out and "no login" in out.err
     assert cli.main(["ui"]) == 0
     assert seen["host"] == "127.0.0.1" and seen["port"] == 8765
+    assert "warning" not in capsys.readouterr().err
+
+
+def raw_request(env, method, path, headers, body=b""):
+    import http.client
+
+    conn = http.client.HTTPConnection("127.0.0.1", env.server.server_address[1], timeout=10)
+    conn.putrequest(method, path, skip_host=True, skip_accept_encoding=True)
+    for k, v in headers.items():
+        conn.putheader(k, v)
+    conn.endheaders(body)
+    resp = conn.getresponse()
+    code, data = resp.status, resp.read()
+    conn.close()
+    return code, data
+
+
+GOOD = {"Host": "127.0.0.1:8765", "Content-Type": "application/json"}
+
+
+def test_negative_content_length_rejected(env):
+    code, _ = raw_request(env, "POST", "/api/runs", {**GOOD, "Content-Length": "-1"})
+    assert code == 400
+    assert env.spawn.calls == []
+
+
+@pytest.mark.parametrize("ctype", ["text/plain", "application/x-www-form-urlencoded", None])
+def test_non_json_post_rejected(env, ctype):
+    body = json.dumps({"problem": "p", "repo": "r"}).encode()
+    headers = {"Host": "127.0.0.1:8765", "Content-Length": str(len(body))}
+    if ctype:
+        headers["Content-Type"] = ctype
+    code, _ = raw_request(env, "POST", "/api/runs", headers, body)
+    assert code == 415
+    assert env.spawn.calls == []
+
+
+def test_json_content_type_with_charset_accepted(env):
+    body = json.dumps({"problem": "p", "repo": "r"}).encode()
+    code, _ = raw_request(env, "POST", "/api/runs", {"Host": "localhost:8765", "Content-Length": str(len(body)),
+                                                     "Content-Type": "application/json; charset=utf-8"}, body)
+    assert code == 201
+
+
+@pytest.mark.parametrize("origin", ["http://evil.example", "null", "http://127.0.0.1.evil.example"])
+def test_foreign_origin_403(env, origin):
+    body = json.dumps({"problem": "p", "repo": "r"}).encode()
+    code, _ = raw_request(env, "POST", "/api/runs", {**GOOD, "Origin": origin, "Content-Length": str(len(body))}, body)
+    assert code == 403
+    assert env.spawn.calls == []
+
+
+@pytest.mark.parametrize("host", ["evil.example", "evil.example:8765", "192.168.1.5:8765", ""])
+def test_foreign_host_403(env, host):
+    for method in ("GET", "POST"):
+        headers = {"Host": host, "Content-Type": "application/json", "Content-Length": "2"}
+        code, _ = raw_request(env, method, "/api/runs", headers, b"{}" if method == "POST" else b"")
+        assert code == 403
+    assert env.spawn.calls == []
+
+
+@pytest.mark.parametrize("origin", ["http://127.0.0.1:8765", "http://localhost:8765", "http://[::1]:8765"])
+def test_loopback_origin_and_host_accepted(env, origin):
+    body = json.dumps({"problem": "p", "repo": "r"}).encode()
+    code, _ = raw_request(env, "POST", "/api/runs", {"Host": "localhost:8765", "Origin": origin,
+                                                     "Content-Type": "application/json",
+                                                     "Content-Length": str(len(body))}, body)
+    assert code == 201
+    assert raw_request(env, "GET", "/api/runs", {"Host": "[::1]:8765"})[0] == 200
+
+
+def test_host_allowed_rules():
+    assert ui_server._host_allowed("192.168.1.5", "0.0.0.0")  # LAN mode: IP literals are fine
+    assert not ui_server._host_allowed("evil.example", "0.0.0.0")  # but names are not (rebinding)
+    assert ui_server._host_allowed("laptop.local", "laptop.local")  # the configured name
+    assert not ui_server._host_allowed("192.168.1.5", "127.0.0.1")
+    assert not ui_server._host_allowed(None, "127.0.0.1")
+
+
+def test_handler_has_socket_timeout(env):
+    assert ui_server.REQUEST_TIMEOUT_S > 0
+    assert env.server.RequestHandlerClass.timeout == ui_server.REQUEST_TIMEOUT_S

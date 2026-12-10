@@ -172,6 +172,9 @@ def cmd_eval(args: argparse.Namespace) -> int:
 def cmd_ui(args: argparse.Namespace) -> int:
     from factory.ui_server import make_server
 
+    if args.host not in ("127.0.0.1", "localhost", "::1"):
+        print(f"warning: {args.host} exposes the control screen, which has no login and can start runs, "
+              "to everyone who can reach this machine; use it only on a trusted network", file=sys.stderr)
     server = make_server(load_settings(ROOT / "factory.toml"), host=args.host, port=args.port)
     print(f"control screen: http://{args.host}:{server.server_address[1]}/")
     try:
