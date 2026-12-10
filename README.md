@@ -9,7 +9,7 @@ Operating it on Saturday: read [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUIL
 1. **Intake.** A git URL is cloned once into `workspace/<name>` (the pristine copy, never edited); `<name>` is the last two parts of the URL path joined with `-`, for example `acme-shop`. A local path is used as is; with `--ref`, the factory checks that ref out in the given repo (detached HEAD) and refuses if the working tree has uncommitted changes. The factory then works on a separate copy in the runs folder.
 2. **Stack.** It detects the language and test runner from the repo (Python/pytest, Node/Jest or Vitest, Java Maven or Gradle, Go, .NET, Rust, Ruby/RSpec). Each stack is a profile in `factory/stacks.py`. If detection fails it asks for the test command on the screen; with questions off (`--no-questions`) it ends `stack_unknown` instead. Dependencies are installed and the existing tests run once as a baseline.
 3. **Analyst.** Reads the file tree, a symbol index and the rules files, and writes `CONTEXT.md`.
-4. **Manager.** Splits the problem into 1 to 8 ordered features. It may ask up to 5 questions; you answer them on the screen. Only `blocking` questions pause the run, for at most `question_timeout_s` (default 300 s); the others use the Manager's stated assumption straight away. A blocking question left unanswered also falls back to its assumption.
+4. **Manager.** Splits the problem into 1 to 8 ordered features. It may ask up to 5 questions; you answer them on the screen. Only `blocking` questions pause the run, for at most `question_timeout_s` (default 120 s); the others use the Manager's stated assumption straight away. A blocking question left unanswered also falls back to its assumption.
 5. **Per feature**, in order, each on top of the last green commit:
    - **Planner**: a plan of up to 6 tasks.
    - **Test writer**: tests the coder can see, plus a **hold-out** file of edge-case tests the coder never sees. Both are checked to fail for the right reason before any code is written.
@@ -143,7 +143,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `feature_budget_s` | 2400 | One feature |
 | `status_interval_s` | 180 | How often `status.md` is rewritten |
 | `status_export_path` | unset | Also copy the status here |
-| `question_timeout_s` | 300 | How long to wait for answers |
+| `question_timeout_s` | 120 | How long to wait for answers |
 | `ask_questions` | true | false = never wait |
 | `push` | false | Push `factory/<run id>` to the repo URL |
 | `rules_dir` | `rules` | Folder of organiser rules, see [rules/README.md](rules/README.md) |

@@ -613,6 +613,7 @@ def test_report_has_feature_table_and_branch(mini_repo, settings, problem):
     assert "# Run report: r1" in report
     assert "Verdict: partial" in report
     assert "factory/r1" in report and f"git -C {mini_repo} checkout factory/r1" in report
+    assert "Human input: " in report
     assert "| f1 | Feature 1 | done | 1 | 2/2 | 1/1 |" in report
     assert "| f2 | Feature 2 | failed | 2 | 0/2 | 0/0 |" in report
     assert "python-pytest" in report and "detected" in report

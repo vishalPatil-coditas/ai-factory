@@ -427,3 +427,19 @@ def test_reporter_main_passes_team_and_export(tmp_path):
     assert main([str(run_dir), "--interval", "5", "--runs-root", str(tmp_path / "runs"),
                  "--team", "tt", "--export", str(export)]) == 0
     assert export.read_text(encoding="utf-8").startswith("# status · team tt · ")
+
+
+def test_build_status_counts_human_input():
+    from factory.reporter import human_input_line
+    events = [
+        ev("run_start", "orchestrator", 0.0, run_id="r"),
+        ev("questions_done", "manager", 1.0, answered=["q1"], defaulted=["q2", "q3"]),
+        ev("run_end", "orchestrator", 2.0, verdict="stopped"),
+        ev("run_resume", "orchestrator", 3.0),
+        ev("questions_skipped", "manager", 4.0, ids=["q4"]),
+    ]
+    status = build_status(events, NOW)
+    assert status["human_input"] == {"answered": ["q1"], "defaulted": 3, "resumes": 1}
+    assert human_input_line(status["human_input"]) == \
+        "Human input: 1 question answered (q1), 1 resume; 3 questions used their default assumption"
+    assert human_input_line({"answered": [], "defaulted": 0, "resumes": 0}) == "Human input: none"

@@ -44,7 +44,7 @@ def test_v2_defaults():
     assert s.stack == "auto"
     assert s.test_cmd == []
     assert (s.run_budget_s, s.feature_budget_s) == (10800, 2400)
-    assert (s.question_timeout_s, s.status_interval_s, s.install_timeout_s) == (300, 180, 900)
+    assert (s.question_timeout_s, s.status_interval_s, s.install_timeout_s) == (120, 180, 900)
     assert s.ask_questions is True
     assert s.status_export_path is None
     assert s.team_name == "ai-factory"

@@ -26,7 +26,7 @@ from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, resolve_repo
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.orchestrator import _best_effort, _start_reporter, _stop_reporter
-from factory.reporter import _duration, _test_quality_lines, build_status, write_status
+from factory.reporter import _duration, _test_quality_lines, build_status, human_input_line, write_status
 from factory.schemas import ManagerPlan, Question
 from factory.state import FeatureState, RunState, load_state, save_state
 from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
@@ -489,7 +489,8 @@ def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: 
     if pushes and not pushes[-1].get("ok"):
         lines.append(f"Push: FAILED ({pushes[-1].get('error', 'unknown error')}); the code is on the local branch "
                      f"and in the run copy: {paths.repo}")
-    lines += [f"Final commit: {outcome.final_sha or 'n/a'}", f"Run copy: {paths.repo}", ""]
+    lines += [f"Final commit: {outcome.final_sha or 'n/a'}", f"Run copy: {paths.repo}",
+              human_input_line(status["human_input"]), ""]
     end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
     if end and end.get("error"):
         lines += [f"ERROR: {end['error']}", ""]

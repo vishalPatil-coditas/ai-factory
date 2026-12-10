@@ -111,6 +111,37 @@ def _stuck_on(events: list[dict], now_ts: float, questions: list[dict], run_end:
     return "nothing"
 
 
+def human_input(events: list[dict]) -> dict:
+    """What people did during the run: answered questions, resumes, and questions left to their default."""
+    answered: list[str] = []
+    defaulted = 0
+    for e in events:
+        if e.get("kind") == "questions_done":
+            answered += [str(i) for i in e.get("answered") or []]
+            defaulted += len(e.get("defaulted") or [])
+        elif e.get("kind") == "questions_skipped":
+            defaulted += len(e.get("ids") or [])
+    resumes = sum(1 for e in events if e.get("kind") == "run_resume")
+    return {"answered": answered, "defaulted": defaulted, "resumes": resumes}
+
+
+def _plural(n: int, word: str) -> str:
+    return f"{n} {word}{'' if n == 1 else 's'}"
+
+
+def human_input_line(info: dict) -> str:
+    answered, resumes, defaulted = info.get("answered") or [], info.get("resumes", 0), info.get("defaulted", 0)
+    done = []
+    if answered:
+        done.append(f"{_plural(len(answered), 'question')} answered ({', '.join(answered)})")
+    if resumes:
+        done.append(_plural(resumes, "resume"))
+    text = ", ".join(done) if done else ("none" if not defaulted else "no answers or resumes")
+    if defaulted:
+        text += f"; {_plural(defaulted, 'question')} used {'its' if defaulted == 1 else 'their'} default assumption"
+    return f"Human input: {text}"
+
+
 def build_status(events: list[dict], now: datetime, commits: int | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     prices = prices_per_mtok or {}
@@ -163,6 +194,7 @@ def build_status(events: list[dict], now: datetime, commits: int | None = None,
         "features": features,
         "questions": questions,
         "delivery_branch": run_end.get("delivery_branch") if run_end else None,
+        "human_input": human_input(events),
     }
 
 

@@ -326,6 +326,7 @@ function viewRun(id) {
   const tokensSub = h("div", { class: "stat-sub", text: "" });
 
   const statusPre = h("pre", { class: "status-block", text: "Waiting for the first status report..." });
+  const humanEl = h("p", { class: "hint", text: "" });
   const featureList = h("ul", { class: "feature-list" });
   const featureCount = h("span", { class: "hint" });
   const branchCard = h("section", { class: "card", hidden: true });
@@ -352,7 +353,7 @@ function viewRun(id) {
       tile("Commits", commitsEl, null), tile("Tokens", tokensEl, tokensSub)),
     h("div", { class: "cols" },
       h("div", { class: "stack" },
-        h("section", { class: "card" }, h("h2", { text: "Status report" }), statusPre),
+        h("section", { class: "card" }, h("h2", { text: "Status report" }), statusPre, humanEl),
         h("section", { class: "card" }, h("h2", {}, "Features", featureCount), featureList)),
       h("div", { class: "stack" },
         h("section", { class: "card" }, h("h2", { text: "Questions" }), questionsBody,
@@ -565,6 +566,7 @@ function viewRun(id) {
     tokensSub.textContent = typeof run.cost_usd === "number"
       ? "$" + run.cost_usd.toFixed(2) + " - " + (run.llm_calls || 0) + " model calls" : "";
 
+    humanEl.textContent = humanInputText(run.human_input);
     stuckSlot.replaceChildren(run.stuck_on && run.stuck_on !== "nothing"
       ? alertBox("warning", h("strong", { text: "Stuck on: " }), run.stuck_on) : null);
     if (st.statusMd !== null) statusPre.textContent = st.statusMd;
@@ -677,3 +679,15 @@ window.addEventListener("hashchange", route);
 route();
 refreshActive();
 setInterval(refreshActive, 5000);
+
+function humanInputText(info) {
+  if (!info) return "";
+  const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
+  const answered = info.answered || [], resumes = info.resumes || 0, defaulted = info.defaulted || 0;
+  const done = [];
+  if (answered.length) done.push(plural(answered.length, "question") + " answered (" + answered.join(", ") + ")");
+  if (resumes) done.push(plural(resumes, "resume"));
+  let text = done.length ? done.join(", ") : (defaulted ? "no answers or resumes" : "none");
+  if (defaulted) text += "; " + plural(defaulted, "question") + " used " + (defaulted === 1 ? "its" : "their") + " default assumption";
+  return "Human input: " + text;
+}

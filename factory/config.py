@@ -34,7 +34,7 @@ class Settings(BaseModel):
     test_cmd: list[str] = []  # empty = use the stack profile's command
     lint_cmd: list[str] = []
     checklist: Path = Path("checklists/standards.md")
-    question_timeout_s: int = 300
+    question_timeout_s: int = 120
     ask_questions: bool = True
     status_export_path: Path | None = None
     team_name: str = "ai-factory"
