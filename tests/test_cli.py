@@ -106,35 +106,6 @@ def test_run_command_reports_factory_error(monkeypatch, capsys):
     assert "LiteLLM proxy not reachable" in capsys.readouterr().err
 
 
-def test_ui_server_serves_index_and_status(tmp_path, monkeypatch):
-    import json
-    import threading
-    import urllib.request
-    from urllib.error import HTTPError
-
-    from factory.config import Settings
-
-    server = cli.make_ui_server(Settings(runs_root=tmp_path), 0)
-    thread = threading.Thread(target=server.serve_forever, daemon=True)
-    thread.start()
-    try:
-        base = f"http://127.0.0.1:{server.server_address[1]}"
-        assert server.server_address[0] == "127.0.0.1"
-        assert b"/status.json" in urllib.request.urlopen(base + "/").read()
-        assert json.loads(urllib.request.urlopen(base + "/status.json").read()) == {}  # no run yet
-        (tmp_path / "latest-status.json").write_text('{"run_id": "r1"}', encoding="utf-8")
-        assert json.loads(urllib.request.urlopen(base + "/status.json").read()) == {"run_id": "r1"}
-        try:
-            urllib.request.urlopen(base + "/nope")
-        except HTTPError as exc:
-            assert exc.code == 404
-        else:
-            raise AssertionError("expected 404")
-    finally:
-        server.shutdown()
-        server.server_close()
-
-
 def test_setup_runs_tests_with_test_timeout(monkeypatch, tmp_path):
     (tmp_path / "factory.toml").write_text(
         'target_repo = "repo"\ntest_timeout_s = 77\ncoder_timeout_s = 5\n', encoding="utf-8"

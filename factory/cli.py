@@ -6,8 +6,6 @@ import re
 import shutil
 import subprocess
 import sys
-from functools import partial
-from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -171,46 +169,11 @@ def cmd_eval(args: argparse.Namespace) -> int:
     return 0 if all(r.verdict != "error" for r in rows) else 1
 
 
-class UIHandler(BaseHTTPRequestHandler):
-    """Serves the status page at `/` and the reporter's latest snapshot at `/status.json`."""
-
-    def __init__(self, *args, index: Path, status: Path, **kwargs):
-        self.index, self.status = index, status
-        super().__init__(*args, **kwargs)
-
-    def do_GET(self) -> None:
-        route = self.path.split("?", 1)[0]
-        if route in ("/", "/index.html"):
-            self._send(self.index.read_bytes(), "text/html; charset=utf-8")
-        elif route == "/status.json":
-            try:
-                body = self.status.read_bytes()
-            except OSError:  # no run yet, or the reporter is replacing the file
-                body = b"{}"
-            self._send(body, "application/json")
-        else:
-            self._send(b"{}", "application/json", code=404)
-
-    def _send(self, body: bytes, content_type: str, code: int = 200) -> None:
-        self.send_response(code)
-        self.send_header("Content-Type", content_type)
-        self.send_header("Content-Length", str(len(body)))
-        self.send_header("Cache-Control", "no-store")
-        self.end_headers()
-        self.wfile.write(body)
-
-    def log_message(self, format: str, *args) -> None:  # keep the terminal quiet
-        pass
-
-
-def make_ui_server(settings, port: int) -> ThreadingHTTPServer:
-    handler = partial(UIHandler, index=ROOT / "ui" / "index.html", status=settings.runs_root / "latest-status.json")
-    return ThreadingHTTPServer(("127.0.0.1", port), handler)
-
-
 def cmd_ui(args: argparse.Namespace) -> int:
-    server = make_ui_server(load_settings(ROOT / "factory.toml"), args.port)
-    print(f"status page: http://127.0.0.1:{server.server_address[1]}/")
+    from factory.ui_server import make_server
+
+    server = make_server(load_settings(ROOT / "factory.toml"), host=args.host, port=args.port)
+    print(f"control screen: http://{args.host}:{server.server_address[1]}/")
     try:
         server.serve_forever()
     except KeyboardInterrupt:
@@ -233,7 +196,8 @@ def main(argv: list[str] | None = None) -> int:
     ev = sub.add_parser("eval", help="run the eval requests and score them with the hidden tests")
     ev.add_argument("--only", nargs="+", metavar="STEM", help="run only these request stems, e.g. 01-pluck")
     ev.set_defaults(func=cmd_eval)
-    ui = sub.add_parser("ui", help="serve the status page on 127.0.0.1")
+    ui = sub.add_parser("ui", help="serve the control screen (default 127.0.0.1:8765)")
+    ui.add_argument("--host", default="127.0.0.1", help="interface to bind; use 0.0.0.0 to show it on another laptop")
     ui.add_argument("--port", type=int, default=8765)
     ui.set_defaults(func=cmd_ui)
     args = parser.parse_args(argv)
