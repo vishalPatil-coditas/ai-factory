@@ -158,10 +158,12 @@ def _read_text(path: Path) -> str | None:
 
 
 def collect_rules(repo: Path, rules_dir: Path | None) -> str:
-    """Rules text for the agents: the factory's rules_dir files first, then the repo's rules files."""
+    """Rules text for the agents: the factory's rules_dir files first (except its top-level README.md), then the repo's rules files."""
     blocks: list[tuple[str, str]] = []
     if rules_dir is not None and Path(rules_dir).is_dir():
         for path in sorted(Path(rules_dir).rglob("*")):
+            if path.parent == Path(rules_dir) and path.name.lower() == "readme.md":
+                continue  # the folder's own how-to, not a rule
             text = _read_text(path) if path.is_file() else None
             if text:
                 blocks.append((f"{Path(rules_dir).name}/{path.relative_to(rules_dir).as_posix()}", text))

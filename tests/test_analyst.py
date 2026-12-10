@@ -158,3 +158,12 @@ def test_example_test_picks_existing_file(mini_repo, tmp_path):
     assert example_test(mini_repo, PY).startswith("tests/test_calc.py")  # smallest wins
     assert len(example_test(mini_repo, PY, max_lines=3).splitlines()) <= 4
     assert example_test(mini_repo, NODE) == ""
+
+
+def test_collect_rules_skips_rules_dir_readme(mini_repo, tmp_path):
+    rules = tmp_path / "rules"
+    _write(rules, "README.md", "HOW TO USE THIS FOLDER")
+    _write(rules, "standards.md", "use snake_case")
+    out = collect_rules(mini_repo, rules)
+    assert "use snake_case" in out
+    assert "HOW TO USE THIS FOLDER" not in out
