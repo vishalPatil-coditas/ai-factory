@@ -30,6 +30,7 @@ from factory.stacks import (
 from factory.workspace import _git, changed_files, diff_text
 
 OUTPUT_TAIL_CHARS = 8000
+SUITE_FAILED_PREFIX = "Test suite failed to run::"  # jest-junit's id for a suite that could not load
 DETAIL_MAX_CHARS = 600
 
 
@@ -203,7 +204,7 @@ def compile_crash_right_reason(output: str, new_files: list[str], profile: Stack
     if not profile.compile_error:
         return False
     names = _basenames(new_files)
-    lines = output.splitlines()
+    lines = _clean_text(output).splitlines()
     hits = [i for i, line in enumerate(lines) if any(re.search(p, line) for p in profile.compile_error)]
     if not hits:
         return False
@@ -294,6 +295,9 @@ def run_tests(
         passed, failed, failures = parse_junit_files(reports)
     except (ET.ParseError, OSError):
         return TestResult(set(), set(), True, output)
+    if any(test_id.startswith(SUITE_FAILED_PREFIX) for test_id in failed):
+        # jest-junit reports a suite that does not compile as a fake failed test; that is a build crash
+        return TestResult(passed, failed, True, output, failures)
     # a non-zero exit means the runner saw failures; if junit shows none, the report is not to be trusted
     if returncode != 0 and not failed:
         return TestResult(passed, failed, True, output, failures)

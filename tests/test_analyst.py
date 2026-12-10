@@ -167,3 +167,15 @@ def test_collect_rules_skips_rules_dir_readme(mini_repo, tmp_path):
     out = collect_rules(mini_repo, rules)
     assert "use snake_case" in out
     assert "HOW TO USE THIS FOLDER" not in out
+
+
+def test_build_context_cache_name_is_safe_for_odd_profile_names(mini_repo, tmp_path):
+    # an LLM-proposed profile name such as "python/unittest" must not make the cache write fail
+    profile = PY.model_copy(update={"name": "python/unit:test"})
+    cache = tmp_path / "cache"
+    out = build_context(mini_repo, FakeLLM({"analyst": ["summary"]}), cache, profile)
+    assert "def add(a, b)" in out
+    [written] = list(cache.iterdir())
+    assert written.is_file() and "/" not in written.name and ":" not in written.name
+    again = build_context(mini_repo, FakeLLM({"analyst": []}), cache, profile)  # served from the cache
+    assert again == out

@@ -210,7 +210,8 @@ def example_test(repo: Path, profile: StackProfile, max_lines: int = 60) -> str:
 
 
 def build_context(repo: Path, llm: LLMClient, cache_dir: Path, profile: StackProfile) -> str:
-    cache_file = cache_dir / f"{head(repo)}-{profile.name}.md"
+    safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", profile.name)  # an LLM-proposed name may hold "/" or ":"
+    cache_file = cache_dir / f"{head(repo)}-{safe_name}.md"
     if cache_file.is_file():
         return cache_file.read_text(encoding="utf-8")
 

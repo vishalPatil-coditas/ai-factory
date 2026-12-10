@@ -65,7 +65,7 @@ _NODE_SYMBOLS = [
     r"^\s*(export\s+(?:const|let|var)\s+\w+)",
 ]
 _NODE_EXCLUDES = ["node_modules/", "coverage/", "dist/"]
-_NODE_TS_ERRORS = r"error TS2305|TS2307|TS2339|TS2304|TS2551|TS2724"
+_NODE_TS_ERRORS = r"error TS(?:2305|2307|2339|2304|2551|2724)"
 _NODE_HINTS = (
     "Follow the repo's own test layout and naming. Name each new test file with a factory_ prefix, "
     "e.g. factory_pluck.test.ts. Import the code under test the way the existing tests do; in TypeScript "
@@ -131,7 +131,12 @@ BUILTIN: dict[str, StackProfile] = {
         detect=["package.json"],
         install_cmds=[["npm", "ci"], ["npm", "install", "--no-save", "jest-junit"]],
         test_cmd=["npx", "jest", "--ci", "--passWithNoTests", "--reporters=default", "--reporters=jest-junit"],
-        test_env={"JEST_JUNIT_OUTPUT_FILE": "{junit}", "JEST_JUNIT_REPORT_TEST_SUITE_ERRORS": "true"},
+        test_env={
+            "JEST_JUNIT_OUTPUT_FILE": "{junit}",
+            "JEST_JUNIT_REPORT_TEST_SUITE_ERRORS": "true",
+            # file-bound ids: two files may repeat a describe + title (jest-junit placeholders, left as is)
+            "JEST_JUNIT_CLASSNAME": "{filepath} {classname}",
+        },
         test_globs=_NODE_TEST_GLOBS,
         test_dirs=_NODE_TEST_DIRS,
         protected_files=_NODE_PROTECTED,

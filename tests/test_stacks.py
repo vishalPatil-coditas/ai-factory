@@ -106,7 +106,21 @@ def test_render_cmd_junit_dir(tmp_path):
 def test_render_env(tmp_path):
     junit = tmp_path / "junit.xml"
     env = render_env(get_profile("node-jest").test_env, junit, tmp_path, "py")
-    assert env == {"JEST_JUNIT_OUTPUT_FILE": str(junit), "JEST_JUNIT_REPORT_TEST_SUITE_ERRORS": "true"}
+    assert env == {
+        "JEST_JUNIT_OUTPUT_FILE": str(junit),
+        "JEST_JUNIT_REPORT_TEST_SUITE_ERRORS": "true",
+        "JEST_JUNIT_CLASSNAME": "{filepath} {classname}",  # jest-junit's own placeholders pass through
+    }
+
+
+def test_node_ts_errors_pattern_needs_error_prefix_on_every_code():
+    import re
+
+    from factory.stacks import _NODE_TS_ERRORS
+
+    for code in ("2305", "2307", "2339", "2304", "2551", "2724"):
+        assert re.search(_NODE_TS_ERRORS, f"a.ts:1:1 - error TS{code}: nope"), code
+        assert not re.search(_NODE_TS_ERRORS, f"mentions TS{code} in prose"), code
 
 
 def test_gradle_wrapper_swapped_on_windows(monkeypatch, tmp_path):

@@ -750,3 +750,43 @@ def test_parse_jest_ts_suite_error_is_clean_and_right_reason():
 ])
 def test_node_jest_right_reason_ts_compile_errors(detail, ok):
     assert failed_for_right_reason(detail, BUILTIN["node-jest"]) is ok
+
+
+def test_run_tests_jest_suite_error_is_a_crash(tmp_path, monkeypatch):
+    # jest-junit turns a suite that does not compile into a fake testcase; that is a build failure,
+    # not a failed test with an id of its own.
+    console = "FAIL tests/factory_shipping.test.ts\n  \u25cf Test suite failed to run\n"
+
+    def fake_run(cmd, env, timeout, cwd=None):
+        shutil.copy(FIXTURES / "jest-ts-suite-error.xml", env["JEST_JUNIT_OUTPUT_FILE"])
+        return ProcessOutcome(1, console, False)
+
+    monkeypatch.setattr(verifier, "run_with_timeout", fake_run)
+    result = run_tests(tmp_path, JEST, tmp_path / "junit.xml", 60)
+    assert result.crashed and not result.all_green
+    assert result.failed == {"Test suite failed to run::tests\\factory_shipping.test.ts"}
+    assert "has no exported member 'calculateShipping'" in next(iter(result.failures.values()))
+    assert "Test suite failed to run" in result.output
+
+
+def test_run_tests_jest_real_failures_are_not_a_crash(tmp_path, monkeypatch):
+    def fake_run(cmd, env, timeout, cwd=None):
+        shutil.copy(FIXTURES / "jest.xml", env["JEST_JUNIT_OUTPUT_FILE"])
+        return ProcessOutcome(1, "", False)
+
+    monkeypatch.setattr(verifier, "run_with_timeout", fake_run)
+    result = run_tests(tmp_path, JEST, tmp_path / "junit.xml", 60)
+    assert not result.crashed and result.failed
+
+
+def test_compile_crash_right_reason_on_ansi_coloured_output():
+    # jest prints colour codes when it thinks it has a terminal; they sit between the words
+    coloured = (
+        "\x1b[0m\x1b[7m\x1b[1m\x1b[31m FAIL \x1b[39m\x1b[22m\x1b[27m\x1b[0m \x1b[2mtests/\x1b[22m"
+        "\x1b[1mfactory_shipping.test.ts\x1b[22m\n"
+        "  \x1b[1m\x1b[31m\u25cf Test suite failed to run\x1b[39m\x1b[22m\n\n"
+        "    \x1b[96mtests/factory_shipping.test.ts\x1b[0m:\x1b[93m1\x1b[0m - \x1b[91merror\x1b[0m"
+        "\x1b[90m TS2305: \x1b[0mModule has no exported member 'calculateShipping'.\n"
+    )
+    assert compile_crash_right_reason(coloured, ["tests/factory_shipping.test.ts"], JEST)
+    assert not compile_crash_right_reason(coloured, ["tests/other.test.ts"], JEST)

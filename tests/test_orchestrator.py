@@ -293,6 +293,49 @@ def test_compile_crash_tests_accepted_and_counted_statically(mini_repo, tmp_path
     assert "ImportError" in (coder.feedbacks[1] or "")
 
 
+def test_ts_style_suite_crash_accepted_statically_then_recounted_from_real_ids(mini_repo, tmp_path, monkeypatch):
+    """jest/ts-jest: a new test file importing a symbol that does not exist yet makes run_tests return a
+    crash (the verifier turns jest's "Test suite failed to run" fake test into one). The tests are
+    accepted as red for the right reason and counted statically; once the code compiles the count is
+    taken from the real, file-bound ids."""
+    from factory import orchestrator
+    from factory.verifier import TestResult
+
+    base = {"tests/test_calc.py Calc::adds"}
+    real = {"tests/test_factory_mul.py Mul::multiplies", "tests/test_factory_mul.py Mul::by zero"}
+    console = (
+        "FAIL tests/test_factory_mul.py\n  \u25cf Test suite failed to run\n\n"
+        "    tests/test_factory_mul.py:1:10 - error TS2305: Module '\"../src\"' has no exported member 'mul'.\n"
+    )
+    suite_id = "Test suite failed to run::tests\\test_factory_mul.py"
+    calls: list[str] = []
+
+    def fake_run_tests(repo, profile, junit_path, timeout_s=900, python=sys.executable):
+        has_test = (Path(repo) / "tests" / "test_factory_mul.py").exists()
+        compiles = "def mul" in (Path(repo) / "calc.py").read_text(encoding="utf-8")
+        if has_test and not compiles:
+            calls.append("crash")
+            return TestResult(set(base), {suite_id}, True, console,
+                              {suite_id: "Test suite failed to run\nerror TS2305: has no exported member 'mul'"})
+        calls.append("real" if has_test else "baseline")
+        return TestResult(base | real if has_test else set(base), set(), False, "")
+
+    monkeypatch.setattr(orchestrator, "run_tests", fake_run_tests)
+    profile = PY.model_copy(update={"compile_error": BUILTIN["node-jest"].compile_error})
+    coder = FakeCoder([noop, add_mul])
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(PARAM_TEST)), coder,
+                  profile=profile)
+    [written] = [e for e in events(fc) if e["kind"] == "tests_written"]
+    assert written["crashed"] is True and written["collected"] is True
+    [loop_start] = [e for e in events(fc) if e["kind"] == "loop_start"]
+    assert loop_start["new_tests_total"] == 1  # static count: one `def test_` in the new file
+    verifies = [e for e in events(fc) if e["kind"] == "verify"]
+    assert verifies[0]["crashed"] is True and verifies[0]["new_passed"] == 0
+    assert calls[0] == "baseline" and calls[1] == "crash" and calls[-1] == "real"
+    assert out.status == "done"
+    assert (out.new_passed, out.new_total) == (2, 2)  # recounted from the real ids once it compiles
+
+
 def test_secret_in_green_state_reverted_with_feedback(mini_repo, tmp_path):
     key = "AKIA" + "QWERTYUIOPASDFGH"
     leaky = write("calc.py", ADD_MUL + f"KEY = '{key}'\n")
