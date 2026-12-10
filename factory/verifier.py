@@ -16,12 +16,15 @@ import tomllib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
+from typing import Literal
 
 from factory.errors import FactoryError
+from factory.intake import redact_url
 from factory.proc import is_secret_env_name, run_with_timeout
 from factory.stacks import (
     BUILTIN,
     StackProfile,
+    build_command,
     is_artifact,
     is_protected_path,
     render_cmd,
@@ -302,6 +305,38 @@ def run_tests(
     if returncode != 0 and not failed:
         return TestResult(passed, failed, True, output, failures)
     return TestResult(passed, failed, False, output, failures, empty=not passed and not failed)
+
+
+BUILD_TAIL_CHARS = 1500
+
+
+@dataclass
+class BuildResult:
+    """The end-of-run build check: `not_checked` means the stack has no build command (or it was switched off)."""
+
+    status: Literal["passed", "failed", "not_checked"]
+    cmd: list[str]
+    tail: str  # the last ~1500 characters of the cleaned output
+
+
+def run_build(repo: Path, profile: StackProfile, timeout_s: int, python: str | None = None) -> BuildResult:
+    """Build the finished code in `repo` with the same scrubbed environment the test runs use (repo code must not
+    see our API keys). A timeout or a command that cannot start is a failed build; nothing here raises."""
+    repo = Path(repo)
+    cmd = build_command(profile, repo, python)
+    if not cmd:
+        return BuildResult("not_checked", [], "")
+    shown = list(cmd)
+    cmd[0] = _resolve_argv0(cmd[0], repo)
+    try:
+        outcome = run_with_timeout(cmd, env=_child_env(), timeout=timeout_s, cwd=repo)
+    except OSError as exc:
+        return BuildResult("failed", shown, f"cannot run {shown}: {exc}"[-BUILD_TAIL_CHARS:])
+    text = _clean_text(outcome.output)
+    if outcome.timed_out:
+        text = f"{text}\n[build] timed out after {timeout_s}s".strip()
+    return BuildResult("passed" if outcome.returncode == 0 and not outcome.timed_out else "failed", shown,
+                       redact_url(text)[-BUILD_TAIL_CHARS:])
 
 
 def run_lint(repo: Path, lint_cmd: list[str]) -> tuple[bool, str]:

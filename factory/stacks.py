@@ -383,6 +383,48 @@ def install_commands(profile: StackProfile, repo: Path) -> list[list[str]]:
     return commands
 
 
+_PY_EXCLUDE = r"(\.venv|venv|node_modules|\.git|site-packages)"
+
+
+def _node_build(repo: Path) -> list[str] | None:
+    try:
+        data = json.loads((repo / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        data = None
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    if isinstance(scripts, dict) and isinstance(scripts.get("build"), str) and scripts["build"].strip():
+        return ["npm", "run", "build"]
+    if (repo / "tsconfig.json").is_file():
+        return ["npx", "tsc", "--noEmit"]
+    return None
+
+
+def build_command(profile: StackProfile, repo: Path, python: str | None = None) -> list[str] | None:
+    """The command that builds the finished code for the end-of-run build check, or None when the stack has none.
+
+    Node: `npm run build` when package.json has a build script, else `npx tsc --noEmit` when there is a tsconfig.
+    Python: `compileall` (a syntax check; the tests already import the code). Gradle and Maven build without tests.
+    `python` defaults to the interpreter the profile's test command was pinned to, else this one.
+    """
+    repo = Path(repo)
+    name = profile.name
+    if name.startswith("node-"):
+        cmd = _node_build(repo)
+    elif name == "python-pytest":
+        if python is None:
+            first = profile.test_cmd[0] if profile.test_cmd else "{python}"
+            python = first if "python" in Path(first).name.lower() and "{" not in first else sys.executable
+        cmd = [python, "-m", "compileall", "-q", "-x", _PY_EXCLUDE, "."]
+    elif name == "java-gradle":
+        wrapper = (repo / "gradlew").is_file() or (repo / "gradlew.bat").is_file()
+        cmd = ["./gradlew" if wrapper else "gradle", "build", "-x", "test"]
+    elif name == "java-maven":
+        cmd = ["mvn", "-q", "-DskipTests", "package"]
+    else:
+        return None
+    return _platform_cmd(cmd) if cmd else None
+
+
 _PLACEHOLDER = re.compile(r"\{(python|junit|junit_dir)\}")
 
 

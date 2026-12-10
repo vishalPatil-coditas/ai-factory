@@ -790,3 +790,69 @@ def test_compile_crash_right_reason_on_ansi_coloured_output():
     )
     assert compile_crash_right_reason(coloured, ["tests/factory_shipping.test.ts"], JEST)
     assert not compile_crash_right_reason(coloured, ["tests/other.test.ts"], JEST)
+
+
+# ---- run_build (the end-of-run build check) ----
+
+def _fake_run(monkeypatch, outcome=None, error=None):
+    seen = {}
+
+    def fake(cmd, env, timeout, cwd=None):
+        seen.update(cmd=cmd, env=env, timeout=timeout, cwd=cwd)
+        if error:
+            raise error
+        return outcome
+
+    monkeypatch.setattr(verifier, "run_with_timeout", fake)
+    return seen
+
+
+def test_run_build_passed_uses_the_scrubbed_env_the_timeout_and_the_repo(tmp_path, monkeypatch):
+    monkeypatch.setenv("GROQ_API_KEY", "secret-value")
+    monkeypatch.setenv("GH_TOKEN", "tok")
+    seen = _fake_run(monkeypatch, ProcessOutcome(0, "compiled ok\n", False))
+    result = verifier.run_build(tmp_path, BUILTIN["python-pytest"], 77)
+    assert result.status == "passed" and result.tail == "compiled ok"
+    assert result.cmd[1:4] == ["-m", "compileall", "-q"]
+    assert seen["cwd"] == tmp_path and seen["timeout"] == 77
+    assert "GROQ_API_KEY" not in seen["env"] and "GH_TOKEN" not in seen["env"]  # repo code never sees secrets
+
+
+def test_run_build_failed_keeps_only_the_cleaned_tail(tmp_path, monkeypatch):
+    noise = "x" * 4000 + "\x1b[31merror TS2304: Cannot find name 'foo'\x1b[0m\n"
+    _fake_run(monkeypatch, ProcessOutcome(2, noise, False))
+    result = verifier.run_build(tmp_path, BUILTIN["python-pytest"], 5)
+    assert result.status == "failed" and len(result.tail) <= 1500
+    assert result.tail.endswith("error TS2304: Cannot find name 'foo'") and "\x1b" not in result.tail
+
+
+def test_run_build_timeout_is_a_failed_build(tmp_path, monkeypatch):
+    _fake_run(monkeypatch, ProcessOutcome(None, "still compiling", True))
+    result = verifier.run_build(tmp_path, BUILTIN["python-pytest"], 9)
+    assert result.status == "failed" and "still compiling" in result.tail and "timed out after 9s" in result.tail
+
+
+def test_run_build_command_that_cannot_start_is_a_failed_build(tmp_path, monkeypatch):
+    (tmp_path / "package.json").write_text('{"scripts": {"build": "x"}}', encoding="utf-8")
+    _fake_run(monkeypatch, error=FileNotFoundError("npm"))
+    result = verifier.run_build(tmp_path, BUILTIN["node-jest"], 5)
+    assert result.status == "failed" and result.cmd == ["npm", "run", "build"] and "cannot run" in result.tail
+
+
+def test_run_build_without_a_build_command_is_not_checked(tmp_path, monkeypatch):
+    seen = _fake_run(monkeypatch, ProcessOutcome(0, "", False))
+    result = verifier.run_build(tmp_path, BUILTIN["go"], 5)
+    assert result == verifier.BuildResult("not_checked", [], "") and seen == {}
+
+
+def test_run_build_redacts_credentials_in_the_output(tmp_path, monkeypatch):
+    _fake_run(monkeypatch, ProcessOutcome(1, "fatal: https://bob:s3cret@github.com/a/b.git denied", False))
+    assert "s3cret" not in verifier.run_build(tmp_path, BUILTIN["python-pytest"], 5).tail
+
+
+def test_run_build_really_compiles_a_python_repo(mini_repo):
+    result = verifier.run_build(mini_repo, BUILTIN["python-pytest"], 120)
+    assert result.status == "passed"
+    (mini_repo / "broken.py").write_text("def oops(:\n", encoding="utf-8")
+    broken = verifier.run_build(mini_repo, BUILTIN["python-pytest"], 120)
+    assert broken.status == "failed" and "broken.py" in broken.tail

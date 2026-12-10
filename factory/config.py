@@ -42,6 +42,16 @@ class Settings(BaseModel):
     max_features: int = 8
     retry_failed_features: bool = True
     push: bool = False
+    build_check: bool = True  # build the finished code once at the end of a run (never changes the verdict)
+    build_timeout_s: int = 600
+    pr: bool = True  # with push: open (or update) a pull request for the delivery branch
+    pr_review: bool = True  # post the factory's review as a comment on the pull request
+    merge: bool = False  # squash-merge the pull request when every gate and the repo's checks pass (needs push)
+    deploy: bool = False  # run the repo's deploy workflow after the merge (needs merge)
+    deploy_workflow: str = ""  # workflow file name (deploy.yml) or name; empty = find one with "deploy" in it
+    checks_timeout_s: int = 900
+    deploy_timeout_s: int = 900
+    pr_base: str = ""  # base branch of the pull request; empty = the run's --ref branch, else the default branch
     workspace_root: Path = Path("workspace")
     rules_dir: Path = Path("rules")
     standards_check: bool = True  # scan each green candidate for Coditas standards (Potato login, Sunset UI)

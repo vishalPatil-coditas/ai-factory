@@ -266,3 +266,52 @@ def test_symbol_patterns_group_one_is_the_line():
     groups = [m.group(1) for p in patterns if (m := re.match(p, line))]
     assert groups and groups[0].startswith("export async function pluck")
     assert stacks.BUILTIN["python-pytest"].symbol_patterns == []  # Python keeps the ast index
+
+
+# ---- build_command (the end-of-run build check) ----
+
+def test_build_command_node_runs_the_build_script_when_there_is_one(tmp_path):
+    _package_json(tmp_path, scripts={"build": "tsc -p .", "test": "jest"})
+    (tmp_path / "tsconfig.json").write_text("{}", encoding="utf-8")
+    for name in ("node-jest", "node-vitest"):
+        assert stacks.build_command(get_profile(name), tmp_path) == ["npm", "run", "build"]
+
+
+def test_build_command_node_falls_back_to_tsc_with_a_tsconfig(tmp_path):
+    _package_json(tmp_path, scripts={"test": "jest"})
+    (tmp_path / "tsconfig.json").write_text("{}", encoding="utf-8")
+    assert stacks.build_command(get_profile("node-jest"), tmp_path) == ["npx", "tsc", "--noEmit"]
+    _package_json(tmp_path, scripts={"build": "  "})  # an empty build script is no build script
+    assert stacks.build_command(get_profile("node-jest"), tmp_path) == ["npx", "tsc", "--noEmit"]
+
+
+def test_build_command_node_without_a_build_is_none(tmp_path):
+    _package_json(tmp_path, scripts={"test": "jest"})
+    assert stacks.build_command(get_profile("node-jest"), tmp_path) is None
+    (tmp_path / "package.json").write_text("not json", encoding="utf-8")
+    assert stacks.build_command(get_profile("node-vitest"), tmp_path) is None
+
+
+def test_build_command_python_compiles_with_the_given_or_pinned_interpreter(tmp_path):
+    exclude = r"(\.venv|venv|node_modules|\.git|site-packages)"
+    expected = [sys.executable, "-m", "compileall", "-q", "-x", exclude, "."]
+    assert stacks.build_command(get_profile("python-pytest"), tmp_path) == expected  # {python} in the test command
+    assert stacks.build_command(get_profile("python-pytest"), tmp_path, python="/opt/py/bin/python")[0] == "/opt/py/bin/python"
+    pinned = get_profile("python-pytest").model_copy(update={"test_cmd": ["/run/.venv/bin/python", "-m", "pytest"]})
+    assert stacks.build_command(pinned, tmp_path)[:3] == ["/run/.venv/bin/python", "-m", "compileall"]
+
+
+def test_build_command_gradle_uses_the_wrapper_when_there_is_one(tmp_path, monkeypatch):
+    gradle = get_profile("java-gradle")
+    assert stacks.build_command(gradle, tmp_path) == ["gradle", "build", "-x", "test"]
+    (tmp_path / "gradlew").write_text("#!/bin/sh\n", encoding="utf-8")
+    monkeypatch.setattr(stacks.sys, "platform", "linux")
+    assert stacks.build_command(gradle, tmp_path) == ["./gradlew", "build", "-x", "test"]
+    monkeypatch.setattr(stacks.sys, "platform", "win32")
+    assert stacks.build_command(gradle, tmp_path) == ["gradlew.bat", "build", "-x", "test"]
+
+
+def test_build_command_maven_and_unknown_stacks(tmp_path):
+    assert stacks.build_command(get_profile("java-maven"), tmp_path) == ["mvn", "-q", "-DskipTests", "package"]
+    for name in ("go", "dotnet", "rust-cargo", "ruby-rspec"):
+        assert stacks.build_command(get_profile(name), tmp_path) is None

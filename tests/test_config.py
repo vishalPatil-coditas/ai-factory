@@ -55,6 +55,9 @@ def test_v2_defaults():
     assert s.rules_dir == Path("rules")
     assert s.prices_per_mtok == {}
     assert s.standards_check is True
+    assert (s.build_check, s.build_timeout_s, s.pr, s.pr_review) == (True, 600, True, True)
+    assert (s.merge, s.deploy, s.deploy_workflow, s.pr_base) == (False, False, "", "")
+    assert (s.checks_timeout_s, s.deploy_timeout_s) == (900, 900)
 
 
 def test_reporter_interval_s_is_gone(tmp_path):
