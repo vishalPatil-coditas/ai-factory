@@ -182,13 +182,29 @@ def test_scan_combines_and_dedupes(monkeypatch: pytest.MonkeyPatch, mini_repo: P
         lambda _repo, timeout_s=120: [
             SecretHit("cfg.py", 1, "aws_access_key"),
             SecretHit("cfg.py", 1, "aws-access-token"),
-            SecretHit("other.txt", 3, "generic-api-key"),
+            SecretHit("cfg.py", 2, "generic-api-key"),
         ],
     )
     assert scan(mini_repo, _head(mini_repo)) == [
         SecretHit("cfg.py", 1, "aws_access_key"),
-        SecretHit("other.txt", 3, "generic-api-key"),
+        SecretHit("cfg.py", 2, "generic-api-key"),
     ]
+
+
+def test_scan_drops_gitleaks_hits_in_unchanged_files(
+    monkeypatch: pytest.MonkeyPatch, mini_repo: Path
+) -> None:
+    (mini_repo / "cfg.py").write_text("x = 1\n", encoding="utf-8", newline="\n")
+    monkeypatch.setattr(
+        secrets,
+        "run_gitleaks",
+        lambda _repo, timeout_s=120: [
+            SecretHit("calc.py", 1, "generic-api-key"),  # tracked, not in the diff
+            SecretHit("fixtures/.env", 3, "generic-api-key"),  # not in the diff
+            SecretHit("cfg.py", 1, "generic-api-key"),  # in the diff
+        ],
+    )
+    assert scan(mini_repo, _head(mini_repo)) == [SecretHit("cfg.py", 1, "generic-api-key")]
 
 
 def test_scan_without_gitleaks(monkeypatch: pytest.MonkeyPatch, mini_repo: Path) -> None:

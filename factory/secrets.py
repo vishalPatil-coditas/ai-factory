@@ -64,9 +64,10 @@ def _post_image_path(header: str) -> str | None:
     return raw.removeprefix("b/")
 
 
-def scan_diff(diff: str) -> list[SecretHit]:
-    """Scan added lines of a unified diff. Removed and context lines are ignored."""
+def _parse_diff(diff: str) -> tuple[list[SecretHit], set[str]]:
+    """Return (hits on added lines, post-image paths of every changed file)."""
     hits: list[SecretHit] = []
+    changed: set[str] = set()
     path: str | None = None
     in_hunk = False
     line_no = 0
@@ -77,6 +78,8 @@ def scan_diff(diff: str) -> list[SecretHit]:
         if not in_hunk:
             if raw.startswith("+++ "):
                 path = _post_image_path(raw)
+                if path is not None:
+                    changed.add(path)
                 continue
             match = _HUNK.match(raw)
             if match:
@@ -93,7 +96,12 @@ def scan_diff(diff: str) -> list[SecretHit]:
         elif raw.startswith(" "):
             line_no += 1
         # "-" lines and "\ No newline at end of file" do not advance the post-image.
-    return hits
+    return hits, changed
+
+
+def scan_diff(diff: str) -> list[SecretHit]:
+    """Scan added lines of a unified diff. Removed and context lines are ignored."""
+    return _parse_diff(diff)[0]
 
 
 def run_gitleaks(repo: Path, timeout_s: int = 120) -> list[SecretHit] | None:
@@ -142,12 +150,16 @@ def run_gitleaks(repo: Path, timeout_s: int = 120) -> list[SecretHit] | None:
 
 
 def scan(repo: Path, base: str) -> list[SecretHit]:
-    """Added-line scan of the diff against base plus gitleaks hits, de-duplicated."""
-    hits = scan_diff(diff_text(repo, base))
+    """Added-line scan of the diff against base plus gitleaks hits, de-duplicated.
+
+    gitleaks scans the whole tree, so only its hits in files changed by the diff are
+    kept; findings in untouched files predate this run and cannot be fixed by it.
+    """
+    hits, changed = _parse_diff(diff_text(repo, base))
     seen = set(hits)
     located = {(h.path, h.line) for h in hits}
     for hit in run_gitleaks(repo) or []:
-        if hit in seen or (hit.path, hit.line) in located:
+        if hit.path not in changed or hit in seen or (hit.path, hit.line) in located:
             continue
         seen.add(hit)
         hits.append(hit)
