@@ -7,7 +7,7 @@ import tomllib
 from pathlib import Path
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, model_validator
+from pydantic import BaseModel, ConfigDict
 
 from factory.errors import FactoryError
 
@@ -24,21 +24,30 @@ class Settings(BaseModel):
     test_writer_repairs: int = 2
     test_revision_after_loops: int = 2
     json_retries: int = 3
-    reporter_interval_s: int = 60
+    status_interval_s: int = 180
     coder_timeout_s: int = 300
-    test_timeout_s: int = 600  # one pytest run (baseline, verify, scoring)
-    run_budget_s: int = 2400  # wall-clock budget for a whole run; checked between coder tasks and loops
-    test_cmd: list[str] = ["{python}", "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+    test_timeout_s: int = 600  # one test run (baseline, verify, scoring)
+    install_timeout_s: int = 900  # one dependency install command
+    run_budget_s: int = 10800  # wall-clock budget for a whole run
+    feature_budget_s: int = 2400  # wall-clock budget for one feature; checked between coder tasks and loops
+    stack: str = "auto"  # a profile name from factory.stacks, or "auto" to detect
+    test_cmd: list[str] = []  # empty = use the stack profile's command
     lint_cmd: list[str] = []
     checklist: Path = Path("checklists/standards.md")
+    question_timeout_s: int = 300
+    ask_questions: bool = True
+    status_export_path: Path | None = None
+    team_name: str = "ai-factory"
+    reviewer_max_rejections: int = 1
+    max_features: int = 8
+    retry_failed_features: bool = True
+    push: bool = False
+    workspace_root: Path = Path("workspace")
+    rules_dir: Path = Path("rules")
+    prices_per_mtok: dict[str, float] = {}  # model alias -> USD per 1M tokens
 
-    @model_validator(mode="after")
-    def _substitute_python(self) -> "Settings":
-        self.test_cmd = [sys.executable if a == "{python}" else a for a in self.test_cmd]
-        return self
 
-
-_PATH_FIELDS = ("runs_root", "target_repo", "checklist")
+_PATH_FIELDS = ("runs_root", "target_repo", "checklist", "workspace_root", "rules_dir", "status_export_path")
 _DRIVE_LETTER = re.compile(r"^[A-Za-z]:[\\/]")
 
 
@@ -57,6 +66,8 @@ def load_settings(path: Path = Path("factory.toml")) -> Settings:
     base = path.resolve().parent
     for name in _PATH_FIELDS:
         value = getattr(settings, name)
+        if value is None:
+            continue
         if not _on_windows() and _DRIVE_LETTER.match(str(value)):
             raise FactoryError(
                 f"{name} = {str(value)!r} is a Windows drive-letter path but this host is not Windows; "

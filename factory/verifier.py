@@ -9,12 +9,14 @@ import fnmatch
 import os
 import re
 import subprocess
+import sys
 import tomllib
 import xml.etree.ElementTree as ET
 from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from factory.errors import FactoryError
+from factory.stacks import get_profile, render_cmd
 from factory.workspace import _git, changed_files, diff_text
 
 OUTPUT_TAIL_CHARS = 8000
@@ -134,6 +136,13 @@ def failed_for_right_reason(detail: str) -> bool:
     if exc_type in _RIGHT_REASON_TYPES:
         return True
     return exc_type == "TypeError" and any(hint in message for hint in _SIGNATURE_HINTS)
+
+
+def base_test_cmd(settings) -> list[str]:
+    """The pytest command without its junit flag (`run_tests` appends it): the `test_cmd` override if
+    set, else the python-pytest profile's. Stopgap until the loop reads the stack profile."""
+    tokens = settings.test_cmd or get_profile("python-pytest").test_cmd[:-1]
+    return render_cmd(tokens, Path("."), Path("."), sys.executable)
 
 
 def run_tests(repo: Path, test_cmd: list[str], junit_path: Path, timeout_s: int = 900) -> TestResult:

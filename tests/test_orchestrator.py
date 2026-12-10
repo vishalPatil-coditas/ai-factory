@@ -561,7 +561,7 @@ def _clock(monkeypatch):
 def test_budget_stops_between_loops(mini_repo, tmp_path, monkeypatch):
     now = _clock(monkeypatch)
     settings = settings_for(mini_repo, tmp_path)
-    settings.run_budget_s = 100
+    settings.feature_budget_s = 100
 
     def slow_noop(repo):
         now[0] += 150  # one coder call eats the whole budget
@@ -580,7 +580,7 @@ def test_budget_stops_between_loops(mini_repo, tmp_path, monkeypatch):
 def test_budget_stops_between_tasks_and_discards_partial_work(mini_repo, tmp_path, monkeypatch):
     now = _clock(monkeypatch)
     settings = settings_for(mini_repo, tmp_path)
-    settings.run_budget_s = 100
+    settings.feature_budget_s = 100
     two_tasks = {**PLAN, "tasks": [
         {"id": "t1", "description": "add mul", "files": ["calc.py"]},
         {"id": "t2", "description": "polish", "files": ["calc.py"]},
@@ -602,8 +602,8 @@ def test_budget_stops_between_tasks_and_discards_partial_work(mini_repo, tmp_pat
     assert "def mul" not in (outcome.paths.repo / "calc.py").read_text(encoding="utf-8")  # reset to checkpoint
 
 
-def test_default_budget_is_forty_minutes():
-    assert Settings().run_budget_s == 2400
+def test_default_feature_budget_is_forty_minutes():
+    assert Settings().feature_budget_s == 2400  # the 40 min is now per feature
 
 
 def test_every_pytest_run_uses_test_timeout_not_coder_timeout(mini_repo, tmp_path, monkeypatch):

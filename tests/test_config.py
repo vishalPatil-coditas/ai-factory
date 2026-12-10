@@ -1,4 +1,3 @@
-import sys
 from pathlib import Path
 
 import pytest
@@ -16,7 +15,7 @@ def test_load_settings_defaults(tmp_path):
     assert s.proxy_key == "sk-factory-local"
     assert s.coder == "openhands"
     assert (s.fix_loop_cap, s.test_writer_repairs, s.json_retries) == (5, 2, 3)
-    assert s.test_cmd[0] == sys.executable
+    assert s.test_cmd == []  # empty = use the stack profile's command
     assert s.test_revision_after_loops == 2
     assert s.coder_timeout_s == 300
     assert s.test_timeout_s == 600
@@ -34,11 +33,62 @@ def test_load_settings_rejects_unknown_coder(tmp_path):
         load_settings(tmp_path / "factory.toml")
 
 
-def test_settings_constructible_directly_with_python_substituted():
+def test_settings_constructible_directly():
     s = Settings(proxy_url="http://example:1")
     assert s.proxy_url == "http://example:1"
-    assert s.test_cmd[0] == sys.executable
-    assert "{python}" not in s.test_cmd
+    assert s.test_cmd == []
+
+
+def test_v2_defaults():
+    s = Settings()
+    assert s.stack == "auto"
+    assert s.test_cmd == []
+    assert (s.run_budget_s, s.feature_budget_s) == (10800, 2400)
+    assert (s.question_timeout_s, s.status_interval_s, s.install_timeout_s) == (300, 180, 900)
+    assert s.ask_questions is True
+    assert s.status_export_path is None
+    assert s.team_name == "ai-factory"
+    assert (s.reviewer_max_rejections, s.max_features) == (1, 8)
+    assert s.retry_failed_features is True
+    assert s.push is False
+    assert s.workspace_root == Path("workspace")
+    assert s.rules_dir == Path("rules")
+    assert s.prices_per_mtok == {}
+
+
+def test_reporter_interval_s_is_gone(tmp_path):
+    (tmp_path / "factory.toml").write_text("reporter_interval_s = 60\n")
+    with pytest.raises(ValidationError, match="reporter_interval_s"):
+        load_settings(tmp_path / "factory.toml")
+
+
+def test_new_path_fields_resolve_against_toml_folder(tmp_path):
+    (tmp_path / "factory.toml").write_text(
+        'workspace_root = "ws"\nrules_dir = "rules"\nstatus_export_path = "out/status.json"\n'
+    )
+    s = load_settings(tmp_path / "factory.toml")
+    assert s.workspace_root == tmp_path / "ws"
+    assert s.rules_dir == tmp_path / "rules"
+    assert s.status_export_path == tmp_path / "out" / "status.json"
+    assert load_settings(_empty_toml(tmp_path / "e")).status_export_path is None
+
+
+def _empty_toml(folder: Path) -> Path:
+    folder.mkdir()
+    (folder / "factory.toml").write_text("")
+    return folder / "factory.toml"
+
+
+def test_prices_per_mtok_loads_from_toml(tmp_path):
+    (tmp_path / "factory.toml").write_text("[prices_per_mtok]\ncoder = 0.5\n")
+    assert load_settings(tmp_path / "factory.toml").prices_per_mtok == {"coder": 0.5}
+
+
+def test_factory_toml_v2_values():
+    s = load_settings(Path(__file__).resolve().parent.parent / "factory.toml")
+    assert (s.stack, s.team_name, s.status_interval_s) == ("auto", "ai-factory", 180)
+    assert (s.run_budget_s, s.feature_budget_s) == (10800, 2400)
+    assert s.test_cmd == []
 
 
 def test_runs_root_defaults_to_sibling_of_toml_folder(tmp_path, monkeypatch):

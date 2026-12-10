@@ -15,6 +15,7 @@ from factory.coders.base import child_env
 from factory.config import load_settings
 from factory.errors import FactoryError
 from factory.orchestrator import run_pipeline
+from factory.verifier import base_test_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
 TINYDB_URL = "https://github.com/msiemens/tinydb"
@@ -65,7 +66,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         subprocess.run(["git", "-C", str(repo), "checkout", TINYDB_TAG], check=True)
     try:
         result = subprocess.run(
-            settings.test_cmd, check=False, cwd=repo, capture_output=True, text=True, env=child_env(settings, {}),
+            base_test_cmd(settings), check=False, cwd=repo, capture_output=True, text=True, env=child_env(settings, {}),
             timeout=settings.test_timeout_s,
         )
     except subprocess.TimeoutExpired:

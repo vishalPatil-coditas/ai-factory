@@ -27,6 +27,7 @@ from factory.reporter import write_report, write_status
 from factory.verifier import (
     TestResult,
     added_skip_markers,
+    base_test_cmd,
     failed_for_right_reason,
     is_build_artifact,
     protected_violations,
@@ -118,7 +119,7 @@ def _best_effort(log: RunLog, what: str, fn, *args):
 
 def _start_reporter(settings: Settings, run_dir: Path) -> subprocess.Popen:
     cmd = [sys.executable, "-m", "factory.reporter", str(run_dir),
-           "--interval", str(settings.reporter_interval_s), "--runs-root", str(settings.runs_root)]
+           "--interval", str(settings.status_interval_s), "--runs-root", str(settings.runs_root)]
     return subprocess.Popen(
         cmd, cwd=PROJECT_ROOT, env=child_env(settings, {}),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,
@@ -211,7 +212,7 @@ def _execute(
     paths.context.write_text(context, encoding="utf-8", newline="\n")
     log.log(AGENT, "context", chars=len(context))
 
-    baseline = run_tests(repo, settings.test_cmd, paths.run_dir / "junit-baseline.xml", settings.test_timeout_s)
+    baseline = run_tests(repo, base_test_cmd(settings), paths.run_dir / "junit-baseline.xml", settings.test_timeout_s)
     log.log(AGENT, "baseline", passed=len(baseline.passed), failed=len(baseline.failed),
             crashed=baseline.crashed, all_green=baseline.all_green)
     if not baseline.all_green:
@@ -229,7 +230,7 @@ def _execute(
     r: TestResult | None = None
     for attempt in range(1, 2 + settings.test_writer_repairs):
         files = write_tests(plan, context, repo, llm, feedback, settings.json_retries)
-        r = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-tests-{attempt}.xml",
+        r = run_tests(repo, base_test_cmd(settings), paths.run_dir / f"junit-tests-{attempt}.xml",
                       settings.test_timeout_s)
         modules = _modules(repo, files)
         new_ids = _new_ids(r.passed | r.failed, modules)
@@ -281,7 +282,7 @@ def _execute(
             reset_hard(repo, checkpoint_sha)
             log.log(AGENT, "tests_revision_rejected", loop=loop, reason=f"{type(exc).__name__}: {exc}"[:500])
             return None
-        rr = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-revision-{loop}.xml", settings.test_timeout_s)
+        rr = run_tests(repo, base_test_cmd(settings), paths.run_dir / f"junit-revision-{loop}.xml", settings.test_timeout_s)
         revised_ids = _new_ids(rr.passed | rr.failed, modules)
         if rr.crashed or not revised_ids:
             reason = "revised tests do not collect"
@@ -304,10 +305,10 @@ def _execute(
 
     def over_budget(loop: int, where: str) -> bool:
         elapsed = _now() - started
-        if elapsed <= settings.run_budget_s:
+        if elapsed <= settings.feature_budget_s:
             return False
         log.log(AGENT, "budget_exceeded", loop=loop, where=where, elapsed_s=round(elapsed),
-                budget_s=settings.run_budget_s)
+                budget_s=settings.feature_budget_s)
         return True
 
     try:
@@ -334,7 +335,7 @@ def _execute(
                         to_sha=checkpoint_sha)
                 continue
 
-            r = run_tests(repo, settings.test_cmd, paths.run_dir / f"junit-loop-{loop}.xml", settings.test_timeout_s)
+            r = run_tests(repo, base_test_cmd(settings), paths.run_dir / f"junit-loop-{loop}.xml", settings.test_timeout_s)
             lint_ok, lint_out = run_lint(repo, settings.lint_cmd)
             now_new = new_passed(r)
             log.log(AGENT, "verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,
