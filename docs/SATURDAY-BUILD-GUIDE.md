@@ -4,6 +4,8 @@ AIFwd Buildathon, Saturday 12 Dec 2026. Team of 3. Build window 10:30-3:30, code
 
 **Do first: section 5 (Mac checklist), before Saturday.** The OpenHands smoke test there decides whether OpenHands or Aider is the coder.
 
+**Codebase not in Python? Read 3.12 (language profiles) at kickoff.** The trial's Verifier, protected-file patterns, right-reason check, Analyst and Test Writer are pytest-specific.
+
 **The point:** build a small, boring, deterministic "software factory" on site. A Python script runs 7 agents in a fixed order. A test runner (not an LLM) decides green. Git checkpoints make every failure cheap. Every model call goes through one OpenAI-compatible proxy. By **12:00** the factory must take one trivial feature request end to end. Everything after that is making it pass more often and look better.
 
 This guide describes the trial factory we built on Wednesday and Thursday (TinyDB as the target, Python 3.12, free models). It scored 29/29 hidden tests on 4 requests (section 6). You will rebuild it on site, mostly without reusing its code. Use Claude Code to write the code. The design, the settings and the lessons below are what you carry over. The guide and the code are current; the files under `docs/superpowers/` (specs, plans) are historical design notes and may differ.
@@ -364,9 +366,60 @@ On site, replace each `model:` and add the event `api_base`. All four aliases ma
 
 Start: `litellm --config litellm.yaml --host 127.0.0.1 --port 4000` with the keys in the environment, in its own terminal. Check `GET /health/liveliness` before any run. (The trial's `uv run factory proxy` also reads `.env`.)
 
+### 3.12 Language-agnostic build (Dev 1 + Dev 2, at kickoff)
+
+The loop, checkpoints, proxy, Planner, Reviewer and Coders are language-neutral; five pieces of the trial are Python-specific (Verifier, protected-file patterns and skip scan, right-reason classifier, Analyst, Test Writer) and need a per-language **profile**, so build them from the start as "read the profile", not "pytest". A profile is a small dict in the settings: `test_cmd` (with a `{junit}` placeholder for the report path), `junit_glob`, `install_cmd`, `test_globs`, `skip_regex`, `missing_regex`, `factory_prefix`. Replace the trial's `test_cmd` list with it.
+
+**A. Run and report.** `<abs>` = an absolute path outside the repo. Delete stale reports before every run (for the directory-based runners, the whole report directory).
+
+| Language / runner | Test command that writes JUnit XML | Report lands in | Reporter install | Baseline deps command |
+|---|---|---|---|---|
+| Python, pytest | `python -m pytest -q -p no:cacheprovider --junitxml=<abs>` | `<abs>` | built in | `uv sync` or `pip install -e .` plus the test requirements |
+| JS/TS, Jest | `JEST_JUNIT_OUTPUT_FILE=<abs> npx jest --ci --reporters=default --reporters=jest-junit` | `<abs>` (default without the variable: `junit.xml` in the cwd) | `npm i -D jest-junit` | `npm ci` |
+| JS/TS, Vitest | `npx vitest run --reporter=junit --outputFile=<abs>` (always pass `--outputFile`) | `<abs>` | built in | `npm ci` |
+| Go | `gotestsum --junitfile <abs> -- ./...` | `<abs>` | `go install gotest.tools/gotestsum@latest` | `go mod download` |
+| Java, Maven | `mvn -q test` | `target/surefire-reports/TEST-*.xml` (one file per class; parse all) | built in (Surefire) | `mvn -q -DskipTests install` |
+| Java, Gradle | `./gradlew test` (use `cleanTest test` so an up-to-date task does not skip the run) | `build/test-results/test/*.xml` | built in | `./gradlew build -x test` (unverified) |
+| C# / .NET | `dotnet test --logger "junit;LogFilePath=<abs>"` | `<abs>` | `dotnet add <test project> package JUnitXml.TestLogger` | `dotnet restore` |
+| Rust, nextest | `cargo nextest run --profile ci` | `target/nextest/ci/junit.xml` | `.config/nextest.toml`: `[profile.ci.junit]` `path = "junit.xml"`; install nextest | `cargo fetch` (unverified) |
+| Ruby, RSpec | `bundle exec rspec --format RspecJunitFormatter --out <abs>` | `<abs>` | Gemfile: `gem "rspec_junit_formatter", require: false` | `bundle install` |
+
+**B. Protect and classify.** Patterns and failure texts here are typical values, not doc-checked; confirm each against the real repo at kickoff.
+
+| Language | Test files to protect (plus any file under a test directory) | Skip / disable markers to reject in added lines | Typical "feature missing" failure text |
+|---|---|---|---|
+| Python | `test_*.py`, `*_test.py`, `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`, pytest tables in `pyproject.toml` | `pytest.mark.skip`, `pytest.mark.xfail`, `pytest.skip(`, `@unittest.skip` | `AttributeError`, `ImportError`, `NameError`, `NotImplementedError`, `AssertionError`, `DID NOT RAISE` |
+| JS/TS | `*.test.{js,jsx,ts,tsx}`, `*.spec.*`, `__tests__/`, `jest.config.*`, `vitest.config.*`, `package.json` `jest` key | `.skip(`, `xit(`, `xdescribe(`, `xtest(`, `.todo(`, `.only(` | `is not a function`, `Cannot find module`, `is not defined`, ts-jest/tsc `Property 'x' does not exist` |
+| Go | `*_test.go`, `testdata/` | `t.Skip(`, `t.Skipf(`, `t.SkipNow(` | build error `undefined: X`, `has no field or method`, `not enough arguments`; or a test `want ... got` |
+| Java | `src/test/**`, `*Test.java`, `*Tests.java`, `*IT.java`, Surefire/Gradle test config in `pom.xml` / `build.gradle*` | `@Disabled`, `@Ignore`, `assumeTrue(`, `<skip>`/`skipTests` | compile error `cannot find symbol`, `package ... does not exist`; `NoSuchMethodError`; `AssertionFailedError` |
+| C# | `*Tests.cs`, `*Test.cs`, `*.Tests/`, test `.csproj` | `Skip =`, `[Ignore]`, `[Skip]` | `CS1061 ... does not contain a definition for`, `CS0103 The name ... does not exist`, `NotImplementedException` |
+| Rust | `tests/`, `#[cfg(test)]` blocks inside `src/` (diff-scan those lines too) | `#[ignore]` | `E0425 cannot find`, `E0599 no method named`, `not yet implemented` (`todo!()`) |
+| Ruby | `spec/`, `*_spec.rb`, `.rspec`, `spec_helper.rb` | `skip`, `xit`, `xdescribe`, `pending`, `:skip` | `NoMethodError`, `uninitialized constant`, `NotImplementedError` |
+
+**How each of the five pieces becomes language-neutral**
+
+- **Verifier:** run the profile's command, parse the JUnit file(s) with the same rules as 3.2 (crash means red, never green; missing, empty or unparseable report means crash; `<skipped>` counts as neither). A **compile or build failure** (Go, Java, TS, C#, Rust) is red: it often yields no XML, which the crash rule already covers; check by hand how each runner reports one.
+- **Protected files:** the profile's `test_globs` plus "any file under a test directory" (`test`, `tests`, `testing`, `spec`, `__tests__`, `src/test`); the profile's `skip_regex` on added lines, as in the trial's skip scan.
+- **Right-reason check:** match the profile's `missing_regex`. A compile error that names the **new** symbol is the right reason (Go `undefined: X`, Java `cannot find symbol`, TS `Property 'x' does not exist`); a compile error about anything else is a broken test. If the classifier cannot decide, fall back to the one mid-run test revision (3.1) instead of looping.
+- **Analyst:** `git ls-files` plus ripgrep or `universal-ctags` (multi-language) in place of Python `ast`, same ~300-line cap. At kickoff it **detects the language and picks the profile** from the manifest: `package.json`, `go.mod`, `pom.xml` / `build.gradle*`, `pyproject.toml` / `requirements*.txt`, `Cargo.toml`, `*.csproj`, `Gemfile`. It also reports one existing test file as the example.
+- **Test Writer:** follow the repo's own layout and naming, copying the example test file the Analyst reports; add a fixed `factory_` prefix to the file name (`factory_pluck_test.go`, `FactoryPluckTest.java`, `factory_pluck.test.ts`) so its files are identifiable. Replace "pytest" and the lazy-import rule in the prompt by the language's equivalent (late import or a reference inside the test body where the language allows it; otherwise accept that a missing symbol is a compile error and use the right-reason rule above).
+
+**Kickoff step (9:00-9:45):** detect the language, pick the profile, run the baseline dependency command and then the baseline test command once by hand, confirm a JUnit XML file appears at the expected path (open it, look at the test names and a failure message), then fill the profile into the settings. If no JUnit file appears, fix that before anything else: the whole Verifier rests on it.
+
+**Mac prep before Saturday** (formulas and casks checked on formulae.brew.sh; not run on a Mac):
+- Node: `brew install node` (check `node -v`; older lines are `node@24`, `node@22` is deprecated)
+- Go: `brew install go`, then `brew install gotestsum`
+- JDK: `brew install --cask temurin@21`
+- Python 3.12: `brew install python@3.12` (or `uv python install 3.12`, section 5)
+- .NET: `brew install --cask dotnet-sdk`; Rust nextest: `brew install cargo-nextest` (needs a Rust toolchain via rustup, unverified)
+- Analyst tools: `brew install ripgrep universal-ctags`
+- Reporters you can pre-install: `npm i -D jest-junit` (per project, so at kickoff), `dotnet add package JUnitXml.TestLogger` (per project, at kickoff). Maven and Gradle need nothing extra.
+
+Sources: pytest https://docs.pytest.org/en/stable/how-to/output.html · jest-junit https://github.com/jest-community/jest-junit · Vitest https://vitest.dev/guide/reporters.html · gotestsum https://github.com/gotestyourself/gotestsum · Surefire `reportsDirectory` https://maven.apache.org/surefire/maven-surefire-plugin/test-mojo.html · Gradle https://docs.gradle.org/current/userguide/java_testing.html · JUnitXml.TestLogger https://github.com/spekt/junit.testlogger · nextest https://nexte.st/docs/machine-readable/junit/ · rspec_junit_formatter https://github.com/sj26/rspec_junit_formatter · Homebrew https://formulae.brew.sh/. Not doc-checked (unverified): the `TEST-*.xml` file-name pattern, Gradle `cleanTest`, `vitest run`, Gradle/Rust/.NET baseline commands, all of table B, and how each runner reports a compile failure.
+
 ---
 
-## 4. Traps we hit in the trial (the 14 that matter on Saturday)
+## 4. Traps we hit in the trial (the 15 that matter on Saturday)
 
 | # | Trap | Symptom | Fix |
 |---|---|---|---|
@@ -384,6 +437,7 @@ Start: `litellm --config litellm.yaml --host 127.0.0.1 --port 4000` with the key
 | 12 | API keys leak to children and logs | Aider or the agent can read the key from env; keys appear in event tails | Only the proxy process has real keys. Children get `child_env`: drop every `*_API_KEY`, pass only the proxy key. Redact key patterns in logged output |
 | 13 | `test_cmd` uses the factory's Python, not the target's | `ModuleNotFoundError` for the target's dependencies, baseline "crashes" | Set `test_cmd` to the **target repo's** venv Python (`["<target>/.venv/bin/python", "-m", "pytest", ...]`). Run the baseline by hand first |
 | 14 | Target uses `test/`, `testing/` or `spec/`, not `tests/` | Coder edits tests unnoticed; new test files in the wrong place | Protect all of those directory names (the trial missed `test/` and `testing/` at first); let the Test Writer prompt name the right directory from the analyst's context |
+| 15 | **Assuming Python:** the trial factory only handles pytest | On a Go, Java, JS or C# codebase the Verifier finds no junit file, protected patterns miss `*_test.go` / `src/test`, the right-reason check rejects every test | Build the five pieces from a language profile (3.12) and run the baseline test command by hand at kickoff |
 
 ### Other traps (one-liners)
 
@@ -446,7 +500,7 @@ EOF
 | Model names (and which is biggest, fastest) | `litellm.yaml` `model:` per alias (`planner`, `reviewer`, `cheap`, `coder`, plus fallbacks) |
 | API key | A local `.env` that is git-ignored. Read only by the proxy |
 | Rate limits, context sizes | `OPENHANDS_*` limits and `--map-tokens` (3.7); loop, timeout and budget settings |
-| Codebase language and test command | `test_cmd` in the settings; Analyst prompt |
+| Codebase language and test command | Language profile (3.12): `test_cmd` in the settings; Analyst prompt |
 | Status trigger format; how requests are given | Reporter wrapper (3.9); request runner |
 
 Then:
@@ -485,10 +539,10 @@ Token counts undercount the Coder: some Aider calls were not parsed (the 04 row 
 
 Ask at kickoff, in this order. Record each answer in the shared file.
 
-1. **Can we bring prompts, schemas and notes?** (This guide counts as notes.) If not, the team writes everything fresh and uses this only as memory.
-2. **Status-trigger delivery:** what format and channel (file, HTTP, a message), how often, and what must the status contain?
-3. **Models, endpoint, rate limits:** base URL, model names, context sizes, requests or tokens per minute, per team or shared, how a 429 looks.
-4. **Codebase:** language, size, test command, layout (`tests/`, `test/`, `spec/`), how to install its dependencies, whether tests run offline.
+1. **Which language and test runner does the codebase use?** Also size, test command, layout (`tests/`, `test/`, `spec/`), how to install its dependencies, whether tests run offline. Picks the language profile (3.12).
+2. **Can we bring prompts, schemas and notes?** (This guide counts as notes.) If not, the team writes everything fresh and uses this only as memory.
+3. **Status-trigger delivery:** what format and channel (file, HTTP, a message), how often, and what must the status contain?
+4. **Models, endpoint, rate limits:** base URL, model names, context sizes, requests or tokens per minute, per team or shared, how a 429 looks.
 5. **How is a feature request given?** A file, a prompt, an HTTP call? In what format? Where do unseen requests arrive?
 6. **Usage meter:** is cost scored, and do Aider or OpenHands tokens count?
 7. **Internet at run time:** are installs, model downloads and docs allowed while the factory runs?
