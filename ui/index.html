@@ -2,63 +2,29 @@
 <html lang="en">
 <head>
 <meta charset="utf-8">
-<title>Factory run status</title>
-<style>
-  body { font-family: system-ui, sans-serif; margin: 2rem; max-width: 40rem; }
-  dl { display: grid; grid-template-columns: 10rem 1fr; gap: .4rem 1rem; }
-  dt { color: #555; }
-  dd { margin: 0; font-weight: 600; }
-  #verdict.full_green { color: #0a7d2c; }
-  #verdict.partial, #verdict.no_progress { color: #b36b00; }
-  #verdict.error, #verdict.baseline_red { color: #b00020; }
-  #note { color: #777; font-size: .85rem; }
-</style>
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>Coditas Factory - control screen</title>
+<link rel="stylesheet" href="/app.css">
 </head>
 <body>
-<h1>Factory run status</h1>
-<dl>
-  <dt>Run</dt><dd id="run_id">-</dd>
-  <dt>Stage</dt><dd id="stage">-</dd>
-  <dt>Fix loop</dt><dd id="loop">-</dd>
-  <dt>Elapsed</dt><dd id="elapsed">-</dd>
-  <dt>Tokens</dt><dd id="tokens">-</dd>
-  <dt>LLM calls</dt><dd id="llm_calls">-</dd>
-  <dt>Rate limited (429)</dt><dd id="rate_limited">-</dd>
-  <dt>Last event</dt><dd id="last_event">-</dd>
-  <dt>Verdict</dt><dd id="verdict">running or no run yet</dd>
-</dl>
-<p id="note"></p>
-<script>
-function fmt(seconds) {
-  const m = Math.floor(seconds / 60), s = seconds % 60;
-  return m ? m + "m " + s + "s" : s + "s";
-}
-function set(id, value) {
-  document.getElementById(id).textContent = value === null || value === undefined ? "-" : value;
-}
-async function refresh() {
-  const note = document.getElementById("note");
-  try {
-    const status = await (await fetch("/status.json", { cache: "no-store" })).json();
-    if (!status.run_id) { note.textContent = "No run yet."; return; }
-    set("run_id", status.run_id);
-    set("stage", status.stage);
-    set("loop", status.loop);
-    set("elapsed", fmt(status.elapsed_s || 0));
-    set("tokens", status.tokens);
-    set("llm_calls", status.llm_calls);
-    set("rate_limited", status.rate_limited);
-    set("last_event", status.last_event ? status.last_event.agent + ": " + status.last_event.kind : null);
-    const verdict = document.getElementById("verdict");
-    verdict.textContent = status.verdict || "running";
-    verdict.className = status.verdict || "";
-    note.textContent = "Updated " + new Date().toLocaleTimeString();
-  } catch (err) {
-    note.textContent = "Status unavailable: " + err;
-  }
-}
-refresh();
-setInterval(refresh, 5000);
-</script>
+<header class="topbar">
+  <div class="topbar-inner">
+    <a class="brand" href="#/new" aria-label="Coditas Factory, new run">
+      <span class="brand-mark" aria-hidden="true"></span>
+      <span class="brand-word">coditas</span>
+      <span class="brand-tag">Factory</span>
+    </a>
+    <nav class="nav" aria-label="Main">
+      <a class="nav-link" id="nav-new" href="#/new">New run</a>
+      <a class="nav-link" id="nav-runs" href="#/runs">Runs</a>
+    </nav>
+    <a class="active-pill" id="active-pill" href="#/runs" hidden></a>
+  </div>
+  <div class="topbar-accent" aria-hidden="true"></div>
+</header>
+<main id="view" class="page" aria-live="polite"></main>
+<footer class="foot">Clean code evangelists delivering exceptional products with clean code and exceptional UX.</footer>
+<noscript><p class="page">This screen needs JavaScript.</p></noscript>
+<script src="/app.js"></script>
 </body>
 </html>
