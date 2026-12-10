@@ -14,7 +14,7 @@ import shutil
 import subprocess
 import sys
 import time
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
@@ -106,6 +106,8 @@ class FeatureOutcome:
     holdout_total: int
     reviewer_approved: bool | None
     summary: str  # one line, e.g. the last failure summary's head; used as retry feedback
+    dropped_tests: list[str] = field(default_factory=list)  # partial: factory test files removed (unfinished)
+    dropped_test_names: list[str] = field(default_factory=list)  # partial: names of the failing tests in them
 
 
 def _wrong_reason_feedback(wrong: dict[str, str]) -> str:
@@ -171,6 +173,30 @@ def _one_line(text: str, limit: int = SUMMARY_MAX_CHARS) -> str:
 def _test_name(test_id: str) -> str:
     """`classname::name` -> `name`: all the Coder may hear about a hidden check."""
     return test_id.split("::", 1)[-1]
+
+
+def _owning_files(test_id: str, files: list[str]) -> set[str]:
+    """The repo-relative `files` a test id (`<owner>::<name>`) can belong to; empty when none is recognisable.
+
+    The owner is a file path (jest), a dotted module path, optionally with a class (pytest
+    `tests.test_x.TestC`) or a package-qualified class (java `com.acme.FooTest$Inner`). Ambiguity
+    (two files of the same basename) returns both: dropping a file too many is the safe side.
+    """
+    owner = test_id.split("::", 1)[0].replace("\\", "/").split("$", 1)[0]
+    parts = owner.split(".")
+    found: set[str] = set()
+    for rel in files:
+        dotted = ".".join(PurePosixPath(rel).with_suffix("").parts)
+        if (owner == rel or owner.endswith("/" + rel) or rel.endswith("/" + owner)
+                or owner.startswith(rel + " ") or f"/{rel} " in owner):  # jest: "<file> <suite>"
+            found.add(rel)
+            continue
+        for k in range(len(parts), 0, -1):
+            prefix = ".".join(parts[:k])
+            if dotted == prefix or dotted.endswith("." + prefix):
+                found.add(rel)
+                break
+    return found
 
 
 def _changed(repo: Path, sha: str, profile: StackProfile) -> list[str]:
@@ -278,10 +304,14 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
     holdout: list[str] = []  # repo-relative paths of the stashed hold-out files
     holdout_passed = holdout_total = 0
     approved: bool | None = None
+    checkpoint_result: TestResult | None = None  # the verify result of the tree the checkpoint commit holds
+    dropped: list[str] = []  # partial: factory test files removed before the final commit
+    dropped_names: list[str] = []
 
     def outcome(status: FeatureStatus, summary: str) -> FeatureOutcome:
         return FeatureOutcome(feature_id, status, start_sha, head(repo), loops, checkpoint_new, new_total,
-                              holdout_passed, holdout_total, approved, _one_line(summary))
+                              holdout_passed, holdout_total, approved, _one_line(summary),
+                              list(dropped), list(dropped_names))
 
     env_dirty = False  # an install ran for a working tree that is not committed
     env_sha: str | None = None  # the commit whose manifests the last install matched
@@ -391,6 +421,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
 
         tests_sha = checkpoint_sha = commit_all(repo, f"factory: {tag} tests: {title}")
         checkpoint_new = new_passed(r_vis) if r_vis is not None and new_ids else 0
+        checkpoint_result = r_vis
         checklist = fc.checklist
         if fc.rules.strip():
             checklist += "\n\n## Repository and organiser rules\n" + fc.rules.strip()
@@ -407,7 +438,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
 
         def revise(loop: int, r: TestResult) -> TestResult | None:
             """One mid-run test revision. Returns the new verify result if accepted, else None (tree reset)."""
-            nonlocal tests_sha, checkpoint_sha, checkpoint_new, new_ids, new_total
+            nonlocal tests_sha, checkpoint_sha, checkpoint_new, checkpoint_result, new_ids, new_total
             details = "\n".join(f"- {i}: {r.failures.get(i, '')}" for i in sorted(new_ids & r.failed))
             failures = summarize_failures(r) + "\n\nFailure details of your new tests:\n" + details
             reset_hard(repo, checkpoint_sha)
@@ -431,7 +462,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             else:
                 new_ids, new_total = revised_ids, len(revised_ids)
                 tests_sha = checkpoint_sha = commit_all(repo, f"factory: {tag} tests revised")
-                checkpoint_new = new_passed(rr)
+                checkpoint_new, checkpoint_result = new_passed(rr), rr
                 log("tests_revised", loop=loop, tests=sorted(new_ids), new_passed=checkpoint_new, sha=tests_sha)
                 return rr
             reset_hard(repo, checkpoint_sha)
@@ -487,6 +518,30 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             if not h_ids:
                 return "hidden checks did not run"
             return None
+
+        def drop_unfinished_tests() -> bool:
+            """A partial feature keeps its code and the factory test files that pass; a visible test file
+            with any failing new test is removed and committed, so the delivered branch carries no red
+            factory test (and a retry or resume starts from a clean baseline). False when the suite is
+            not green afterwards (the caller resets the feature)."""
+            nonlocal checkpoint_sha
+            present = [p for p in _rel(repo, visible) if (repo / p).is_file()]
+            failing = sorted(new_ids - checkpoint_result.passed) if checkpoint_result is not None else []
+            if not failing or not present:
+                return True
+            owners = [_owning_files(i, present) for i in failing]
+            # a failing id that no file claims: keep nothing the suite cannot vouch for
+            drop = present if any(not o for o in owners) else sorted(set().union(*owners))
+            _remove(repo, drop)
+            checkpoint_sha = commit_all(repo, f"factory: {feature_id} partial \u2014 drop unfinished tests")
+            after = tests("partial-drop")
+            green = not after.crashed and baseline.passed <= after.passed and after.green_except(known_failing)
+            reset_hard(repo, checkpoint_sha)  # run by-products out of the tree
+            dropped.extend(drop)
+            dropped_names.extend(_test_name(i) for i in failing)
+            log("partial_drop", files=drop, names=dropped_names[:50], green=green, sha=checkpoint_sha,
+                new_passed=checkpoint_new, new_total=new_total)
+            return green
 
         for loop in range(1, settings.fix_loop_cap + 1):
             if over_budget(loop, "before_loop"):
@@ -554,7 +609,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 checkpoint_moved = True
                 if env_dirty:  # the installed dependencies now match this checkpoint
                     env_dirty, env_sha = False, checkpoint_sha
-            checkpoint_new = now_new
+            checkpoint_new, checkpoint_result = now_new, r
             log("checkpoint", loop=loop, sha=checkpoint_sha, new_passed=now_new)
 
             if (not visible_green(r) and not revision_done and loop >= settings.test_revision_after_loops
@@ -603,6 +658,13 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             log("holdout_not_committed", reason=end_reason, files=holdout)
         summary = feedback or ("feature budget or deadline reached" if end_reason == "budget" else "no progress")
         if checkpoint_moved:
+            if not drop_unfinished_tests():
+                restore(start_sha, "partial_drop_failed")
+                checkpoint_sha = start_sha
+                dropped.clear()
+                dropped_names.clear()
+                return outcome("failed", "dropping the unfinished tests left the suite red; the partial work was "
+                                         "reset to the feature's start. " + summary)
             return outcome("partial", summary)
         restore(start_sha, "feature_failed")
         checkpoint_sha = start_sha

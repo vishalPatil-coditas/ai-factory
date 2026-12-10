@@ -350,6 +350,10 @@ def _run_features(s: _Session) -> None:
             fs.status, fs.summary = "partial", out.summary
             fs.end_sha = out.end_sha = head(s.paths.repo)
         else:
+            if out.status == "partial":  # earlier drops stay listed: those files are gone from the branch
+                out.dropped_tests = [*fs.dropped_tests, *(t for t in out.dropped_tests if t not in fs.dropped_tests)]
+                out.dropped_test_names = [*fs.dropped_test_names, *out.dropped_test_names]
+            fs.dropped_tests, fs.dropped_test_names = out.dropped_tests, out.dropped_test_names
             fs.status = out.status
             fs.start_sha, fs.end_sha = out.start_sha, out.end_sha
             fs.new_passed, fs.new_total = out.new_passed, out.new_total
@@ -358,7 +362,8 @@ def _run_features(s: _Session) -> None:
         if fs.status in ("done", "partial"):
             state.last_green_sha = out.end_sha or head(s.paths.repo)
         log.log(AGENT, "feature_end", id=fs.id, status=fs.status, new_passed=fs.new_passed, new_total=fs.new_total,
-                holdout_passed=fs.holdout_passed, holdout_total=fs.holdout_total, summary=fs.summary[:300])
+                holdout_passed=fs.holdout_passed, holdout_total=fs.holdout_total, summary=fs.summary[:300],
+                dropped_tests=fs.dropped_tests, dropped_test_names=fs.dropped_test_names[:50])
         save_state(s.paths.run_dir, state)
         if fs.status in ("done", "partial"):
             _deliver(s)
@@ -550,6 +555,10 @@ def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: 
             warnings.append(f"WARNING: {f.id} is green but the reviewer did not approve")
         if f.status in ("failed", "partial") and f.summary:
             warnings.append(f"{f.id} {f.status}: {f.summary}")
+        if f.dropped_tests:
+            warnings.append(f"{f.id}: Unfinished tests removed from the delivered branch (they still failed; "
+                            f"new tests {f.new_passed}/{f.new_total} passed before the removal): "
+                            f"files {', '.join(f.dropped_tests)}; failing tests {', '.join(f.dropped_test_names[:50])}")
         plan = _plan_summary(paths, f.id)
         if plan:
             warnings.append(f"Plan {f.id}: {plan}")

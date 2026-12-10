@@ -25,6 +25,8 @@ class FeatureState(BaseModel):
     holdout_total: int = 0
     reviewer_approved: bool | None = None
     summary: str = ""
+    dropped_tests: list[str] = []  # factory test files a partial attempt removed because they still failed
+    dropped_test_names: list[str] = []  # the failing tests in them
 
 
 class RunState(BaseModel):

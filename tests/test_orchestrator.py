@@ -180,10 +180,137 @@ def test_partial_keeps_last_checkpoint(mini_repo, tmp_path):
     out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(two)), coder)
     assert out.status == "partial"
     assert (out.new_passed, out.new_total) == (1, 2)
-    assert subjects(fc.repo)[0] == "factory: f1/1 green after loop 1"
+    assert subjects(fc.repo)[:2] == ["factory: f1 partial \u2014 drop unfinished tests", "factory: f1/1 green after loop 1"]
     assert out.end_sha == head(fc.repo)
     assert "def mul" in (fc.repo / "calc.py").read_text(encoding="utf-8")
     assert git_out(fc.repo, "status", "--porcelain") == ""
+    assert out.dropped_tests == ["tests/test_factory_mul.py"]  # the only factory file has a failing test
+
+
+def two_file_reply() -> list[str]:
+    """Test Writer reply with a file whose test will pass and a file whose test never does."""
+    return [json.dumps({"files": [
+        {"path": "tests/test_factory_mul.py", "content": MUL_TEST},
+        {"path": "tests/test_factory_div.py", "content": DIV_TEST},
+    ]})]
+
+
+DIV_TEST = "import calc\n\n\ndef test_div():\n    assert calc.div(6, 3) == 2\n"
+
+
+def partial_run(mini_repo, tmp_path, **kw) -> tuple[FeatureOutcome, FeatureContext]:
+    coder = FakeCoder([add_mul] + [noop] * 4)
+    return run(mini_repo, tmp_path, make_llm([], writer=two_file_reply()), coder, **kw)
+
+
+def test_partial_drops_only_the_failing_factory_test_files(mini_repo, tmp_path):
+    out, fc = partial_run(mini_repo, tmp_path)
+    assert out.status == "partial"
+    assert out.dropped_tests == ["tests/test_factory_div.py"]
+    assert out.dropped_test_names == ["test_div"]
+    assert (fc.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8") == MUL_TEST  # passes: kept
+    assert not (fc.repo / "tests" / "test_factory_div.py").exists()
+    assert "def mul" in (fc.repo / "calc.py").read_text(encoding="utf-8")  # the code stays
+    assert (out.new_passed, out.new_total) == (1, 2)  # what passed before the drop
+    assert subjects(fc.repo)[0] == "factory: f1 partial \u2014 drop unfinished tests"
+    assert "test_factory_div.py" not in git_out(fc.repo, "ls-tree", "-r", "--name-only", "HEAD")
+    assert out.end_sha == head(fc.repo)
+    assert git_out(fc.repo, "status", "--porcelain") == ""
+
+
+def test_suite_is_green_after_a_partial_drop_and_a_retry_sees_a_clean_baseline(mini_repo, tmp_path):
+    from factory.verifier import run_tests
+
+    out, fc = partial_run(mini_repo, tmp_path)
+    after = run_tests(fc.repo, PY, tmp_path / "after.xml")
+    assert after.all_green and not after.failed
+    assert "tests.test_factory_mul::test_mul" in after.passed
+    [drop] = [e for e in events(fc) if e["kind"] == "partial_drop"]
+    assert drop["green"] is True and drop["files"] == ["tests/test_factory_div.py"]
+    # the retry's baseline holds no failing factory test
+    again = [json.dumps({"files": [{"path": "tests/test_factory_div.py", "content": DIV_TEST}]})]
+    fc.llm, fc.coder = make_llm([], writer=again), FakeCoder([noop] * 5)
+    feature(fc, retry_feedback=out.summary)
+    baseline = [e for e in events(fc) if e["kind"] == "baseline"][-1]
+    assert baseline["known_failing"] == [] and baseline["failed"] == 0
+
+
+def test_partial_drop_never_touches_pre_existing_tests(mini_repo, tmp_path):
+    original = (mini_repo / "tests" / "test_calc.py").read_bytes()
+    out, fc = partial_run(mini_repo, tmp_path)
+    assert (fc.repo / "tests" / "test_calc.py").read_bytes() == original
+    assert not set(out.dropped_tests) & {"tests/test_calc.py"}
+    assert "tests/test_calc.py" in git_out(fc.repo, "ls-tree", "-r", "--name-only", "HEAD")
+
+
+def test_partial_with_failing_baseline_tests_keeps_them(mini_repo, tmp_path):
+    (mini_repo / "tests" / "test_legacy.py").write_text("def test_legacy():\n    assert False\n", encoding="utf-8")
+    _git(mini_repo, "add", "-A")
+    _git(mini_repo, "commit", "--no-verify", "-m", "legacy red test")
+    out, fc = partial_run(mini_repo, tmp_path)
+    assert out.status == "partial"
+    assert out.dropped_tests == ["tests/test_factory_div.py"]
+    assert (fc.repo / "tests" / "test_legacy.py").is_file()  # known failing at baseline: not ours, not dropped
+
+
+def test_partial_drop_is_logged_with_files_and_names(mini_repo, tmp_path):
+    out, fc = partial_run(mini_repo, tmp_path)
+    [drop] = [e for e in events(fc) if e["kind"] == "partial_drop"]
+    assert drop["files"] == ["tests/test_factory_div.py"] and drop["names"] == ["test_div"]
+    assert drop["new_passed"] == 1 and drop["new_total"] == 2
+    assert drop["feature"] == "f1"
+
+
+def test_partial_with_every_visible_test_passing_drops_nothing(mini_repo, tmp_path):
+    out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(MUL_TEST, holdout=HOLDOUT)),
+                  FakeCoder([abs_mul] * 5))
+    assert out.status == "partial"  # only the hold-out fails
+    assert out.dropped_tests == [] and out.dropped_test_names == []
+    assert "partial_drop" not in kinds(fc)
+    assert (fc.repo / "tests" / "test_factory_mul.py").is_file()
+
+
+def test_unmappable_failing_test_drops_every_visible_file(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    monkeypatch.setattr(orchestrator, "_owning_files", lambda test_id, files: set())
+    out, fc = partial_run(mini_repo, tmp_path)
+    assert out.status == "partial"
+    assert sorted(out.dropped_tests) == ["tests/test_factory_div.py", "tests/test_factory_mul.py"]
+    assert (fc.repo / "tests" / "test_calc.py").is_file()
+    assert git_out(fc.repo, "status", "--porcelain") == ""
+
+
+def test_red_suite_after_the_drop_resets_the_feature(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    real = orchestrator.run_tests
+
+    def red_after_drop(repo, profile, junit_path, *a, **kw):
+        if junit_path.name == "partial-drop.xml":
+            return orchestrator.TestResult(set(), {"tests.test_calc::test_add"}, False, "red")
+        return real(repo, profile, junit_path, *a, **kw)
+
+    monkeypatch.setattr(orchestrator, "run_tests", red_after_drop)
+    out, fc = partial_run(mini_repo, tmp_path)
+    assert out.status == "failed"
+    assert "dropping the unfinished tests left the suite red" in out.summary
+    assert out.dropped_tests == []
+    assert head(fc.repo) == out.start_sha == out.end_sha
+    assert not (fc.repo / "tests" / "test_factory_mul.py").exists()
+    assert git_out(fc.repo, "status", "--porcelain") == ""
+
+
+def test_owning_files_maps_ids_to_files():
+    from factory.orchestrator import _owning_files
+
+    files = ["tests/test_a.py", "tests/test_b.py", "src/test/java/com/acme/FooTest.java", "web/x.test.js"]
+    assert _owning_files("tests.test_a::test_x", files) == {"tests/test_a.py"}
+    assert _owning_files("tests.test_b.TestC::test_x", files) == {"tests/test_b.py"}
+    assert _owning_files("com.acme.FooTest$Inner::works", files) == {"src/test/java/com/acme/FooTest.java"}
+    assert _owning_files("web/x.test.js Suite::works", ["web/x.test.js"]) == {"web/x.test.js"}
+    assert _owning_files("C:/repo/web/x.test.js::works", files) == {"web/x.test.js"}
+    assert _owning_files("tests.test_zzz::test_x", files) == set()
 
 
 def test_reviewer_rejection_loops(mini_repo, tmp_path):
@@ -617,7 +744,8 @@ def test_revision_happens_once_and_respects_protection(mini_repo, tmp_path):
     assert kinds(fc).count("tests_revision_rejected") == 1
     assert "tests_revised" not in kinds(fc)
     assert (fc.repo / "tests" / "test_calc.py").read_bytes() == protected_before
-    assert "== 7" in (fc.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+    assert out.dropped_tests == ["tests/test_factory_mul.py"]  # still red at the end: removed from the branch
+    assert not (fc.repo / "tests" / "test_factory_mul.py").exists()
     assert "factory: f1/1 tests revised" not in subjects(fc.repo)
 
 
@@ -628,7 +756,7 @@ def test_revision_rejected_if_it_breaks_collection(mini_repo, tmp_path):
     rejected = [e for e in events(fc) if e["kind"] == "tests_revision_rejected"]
     assert len(rejected) == 1
     assert "tests_revised" not in kinds(fc)
-    assert "== 7" in (fc.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+    assert out.dropped_tests == ["tests/test_factory_mul.py"]
 
 
 def test_no_revision_when_some_new_test_passes(mini_repo, tmp_path):

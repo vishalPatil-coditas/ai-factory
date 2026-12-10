@@ -4,7 +4,7 @@ everything else (intake, workspace, state, delivery, questions, manager, reporte
 import json
 import subprocess
 from collections.abc import Callable
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from pathlib import Path
 
 import pytest
@@ -65,6 +65,8 @@ class FeatureOutcome:
     holdout_total: int
     reviewer_approved: bool | None
     summary: str
+    dropped_tests: list[str] = field(default_factory=list)
+    dropped_test_names: list[str] = field(default_factory=list)
 
 
 # ---- helpers ----
@@ -279,6 +281,28 @@ def test_partial_feature_counts_as_partial_verdict(mini_repo, settings, problem)
     out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
     assert out.verdict == "partial"
     assert git(mini_repo, "rev-parse", "factory/r1") == out.features[0].end_sha
+
+
+def test_partial_feature_lists_its_dropped_tests_in_state_event_and_report(mini_repo, settings, problem):
+    def partial(fc, request, feedback):
+        start = head(fc.repo)
+        (fc.repo / "p.txt").write_text("p\n", encoding="utf-8", newline="\n")
+        end = commit_all(fc.repo, "factory: f1 partial drop unfinished tests")
+        out = _outcome("f1", "partial", start, end, new=(1, 2), approved=None, summary="1 of 2")
+        out.dropped_tests, out.dropped_test_names = ["tests/test_factory_div.py"], ["test_div"]
+        return out
+
+    feats = ScriptedFeatures({"f1": [partial, failed()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    fs = out.features[0]
+    assert fs.status == "partial" and fs.dropped_tests == ["tests/test_factory_div.py"]
+    assert load_state(out.paths.run_dir).features[0].dropped_test_names == ["test_div"]
+    [end] = [e for e in RunLog(out.paths.events).read() if e["kind"] == "feature_end" and e["id"] == "f1"][-1:]
+    assert end["dropped_tests"] == ["tests/test_factory_div.py"] and end["dropped_test_names"] == ["test_div"]
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert "Unfinished tests removed" in report
+    assert "tests/test_factory_div.py" in report and "test_div" in report
+    assert "1/2" in report  # what passed before the removal stays reported
 
 
 def test_feature_n_tests_protect_feature_1(mini_repo, settings, problem):
