@@ -35,6 +35,7 @@ from factory.stacks import (
 )
 from factory.verifier import (
     TestResult,
+    _clean_text,
     added_skip_markers,
     compile_crash_right_reason,
     failed_for_right_reason,
@@ -476,7 +477,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 failed_names=names, holdout_passed=holdout_passed, holdout_total=holdout_total)
             if hr.crashed:
                 if compile_crash_right_reason(hr.output, holdout, profile):
-                    symbols = missing_symbols(hr.output, profile)
+                    symbols = missing_symbols(_clean_text(hr.output), profile)
                     if symbols:
                         return "hidden checks do not compile: missing " + ", ".join(symbols)
                     return "hidden checks do not compile"

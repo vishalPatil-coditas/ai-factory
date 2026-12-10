@@ -260,7 +260,7 @@ Every field is computed from the event log and git, never typed by a person:
 - `tests`: passing of total from the latest whole-suite test run.
 - `commits`: commits in the run copy since the start (`git rev-list --count`).
 - `cost`: tokens priced with `prices_per_mtok`; see section 10.
-- `stuck on`: `waiting for answers (q1), 3m left`, `rate limited by the model provider` (a 429 in the last 5 minutes), `feature fN failed: ...` (in the last 10 minutes), `error: ...`, or `nothing`.
+- `stuck on`: `waiting for answers (q1), 2m left`, `rate limited by the model provider` (a 429 in the last 5 minutes), `feature fN failed: ...` (in the last 10 minutes), `error: ...`, or `nothing`.
 
 **Final report** (`report.md`, from `write_report` in `factory/runner.py`): verdict, delivery branch and checkout command, push failure if any, final commit, stack and test command, a table of features (status, attempts, new tests, hold-out, reviewer), warnings (done with no new tests, green but not approved by the reviewer, failed or partial reasons), the Planner's summaries, questions with answered or assumed, known-failing baseline tests, secrets findings, usage (tokens, calls, 429s, wall time) and test-quality notes.
 

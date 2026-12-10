@@ -265,3 +265,21 @@ def test_manifest_contents_in_llm_prompt(mini_repo, env, monkeypatch):
     resolve_stack(mini_repo, _settings(), llm, log, run_dir, _no_ask)
     assert '"name": "xxxxxxxxxx"' in prompts[0]
     assert "y" * 4500 not in prompts[0]  # truncated to 4k chars
+
+
+def test_install_keeps_registry_tokens_but_drops_api_keys(mini_repo, monkeypatch):
+    from factory import stack_setup
+    from factory.proc import ProcessOutcome
+    seen = {}
+
+    def fake_run(cmd, env, timeout, cwd):
+        seen.update(env)
+        return ProcessOutcome(returncode=0, output="", timed_out=False)
+
+    monkeypatch.setattr(stack_setup, "run_with_timeout", fake_run)
+    monkeypatch.setenv("NPM_TOKEN", "npm-registry-token")
+    monkeypatch.setenv("GROQ_API_KEY", "llm-key")
+    ok, _ = stack_setup._run_command(["git", "--version"], mini_repo, 30)
+    assert ok
+    assert seen.get("NPM_TOKEN") == "npm-registry-token"
+    assert "GROQ_API_KEY" not in seen

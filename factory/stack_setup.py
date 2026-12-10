@@ -6,6 +6,7 @@ commands succeed and the baseline test run does not crash (a run with zero tests
 """
 
 import json
+import os
 import re
 import shlex
 import sys
@@ -30,7 +31,7 @@ from factory.stacks import (
     install_commands,
     with_test_cmd,
 )
-from factory.verifier import TestResult, _child_env, _resolve_argv0, _tail, run_tests
+from factory.verifier import TestResult, _resolve_argv0, _tail, run_tests
 from factory.workspace import _git
 
 MANIFEST_MAX_CHARS = 4000
@@ -83,12 +84,18 @@ def exclude_artifacts(repo: Path, profile: StackProfile) -> None:
         f.write(prefix + "\n".join(missing) + "\n")
 
 
+def _install_env() -> dict[str, str]:
+    """Install commands keep registry tokens and passwords (NPM_TOKEN, NODE_AUTH_TOKEN, ...) that private
+    dependencies need; only the LLM API keys are dropped."""
+    return {k: v for k, v in os.environ.items() if not k.upper().endswith("_API_KEY")}
+
+
 def _run_command(cmd: list[str], repo: Path, timeout_s: int) -> tuple[bool, str]:
     """Run one command in `repo` through the tree-killing runner. Returns (ok, output)."""
     cmd = [*cmd]
     cmd[0] = _resolve_argv0(cmd[0], repo)
     try:
-        outcome = run_with_timeout(cmd, env=_child_env(), timeout=timeout_s, cwd=repo)
+        outcome = run_with_timeout(cmd, env=_install_env(), timeout=timeout_s, cwd=repo)
     except OSError as exc:
         return False, f"[stack] cannot run {cmd}: {exc}"
     if outcome.timed_out:
