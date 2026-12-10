@@ -133,6 +133,8 @@ def cmd_run(args: argparse.Namespace) -> int:
     settings = load_settings(ROOT / "factory.toml")
     if args.coder:
         settings.coder = args.coder  # this run only; factory.toml is untouched
+    if args.repo:
+        settings.target_repo = Path(args.repo).resolve()  # this run only; a relative path means the cwd
     try:
         outcome = run_pipeline(Path(args.request), settings)
     except FactoryError as exc:
@@ -144,7 +146,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     print(f"verdict: {outcome.verdict}")
     print(f"run dir: {outcome.paths.run_dir}")
     print(f"report: {outcome.paths.report}")
-    return 0 if outcome.verdict in ("full_green", "partial", "no_progress") else 1
+    if outcome.verdict == "no_progress":
+        print("warning: no_progress: the coder made no verified progress; nothing was delivered", file=sys.stderr)
+        return 2
+    return 0 if outcome.verdict in ("full_green", "partial") else 1
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
@@ -216,6 +221,7 @@ def main(argv: list[str] | None = None) -> int:
     run = sub.add_parser("run", help="run the pipeline on a feature request")
     run.add_argument("--request", required=True, help="path to the request markdown file")
     run.add_argument("--coder", choices=["openhands", "aider"], help="override the coder for this run")
+    run.add_argument("--repo", help="target repo for this run (overrides target_repo in factory.toml)")
     run.set_defaults(func=cmd_run)
     ev = sub.add_parser("eval", help="run the eval requests and score them with the hidden tests")
     ev.add_argument("--only", nargs="+", metavar="STEM", help="run only these request stems, e.g. 01-pluck")

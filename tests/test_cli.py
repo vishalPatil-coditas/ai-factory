@@ -87,7 +87,7 @@ def test_run_command_prints_verdict_and_exit_codes(monkeypatch, tmp_path, capsys
         return SimpleNamespace(verdict=seen["verdict"], paths=paths)
 
     monkeypatch.setattr(cli, "run_pipeline", fake_pipeline)
-    for verdict, code in [("full_green", 0), ("partial", 0), ("no_progress", 0), ("error", 1), ("baseline_red", 1)]:
+    for verdict, code in [("full_green", 0), ("partial", 0), ("no_progress", 2), ("error", 1), ("baseline_red", 1)]:
         seen["verdict"] = verdict
         assert cli.main(["run", "--request", "req.md", "--coder", "aider"]) == code
         out = capsys.readouterr().out
@@ -150,3 +150,33 @@ def test_setup_runs_tests_with_test_timeout(monkeypatch, tmp_path):
     monkeypatch.setattr(cli.subprocess, "run", fake_run)
     assert cli.main(["setup"]) == 0
     assert seen["timeout"] == 77
+
+
+def test_run_no_progress_prints_distinct_warning(monkeypatch, tmp_path, capsys):
+    from types import SimpleNamespace
+
+    paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md")
+    monkeypatch.setattr(cli, "run_pipeline", lambda *a, **kw: SimpleNamespace(verdict="no_progress", paths=paths))
+    assert cli.main(["run", "--request", "req.md"]) == 2
+    assert "no_progress" in capsys.readouterr().err
+    monkeypatch.setattr(cli, "run_pipeline", lambda *a, **kw: SimpleNamespace(verdict="partial", paths=paths))
+    assert cli.main(["run", "--request", "req.md"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_run_repo_overrides_target_repo_for_this_run(monkeypatch, tmp_path):
+    from types import SimpleNamespace
+
+    seen = []
+    paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md")
+
+    def fake_pipeline(request, settings, **kw):
+        seen.append(settings.target_repo)
+        return SimpleNamespace(verdict="full_green", paths=paths)
+
+    monkeypatch.setattr(cli, "run_pipeline", fake_pipeline)
+    other = tmp_path / "other repo"
+    assert cli.main(["run", "--request", "req.md", "--repo", str(other)]) == 0
+    assert cli.main(["run", "--request", "req.md"]) == 0
+    assert seen[0] == other.resolve()
+    assert seen[1] == (cli.ROOT / "workspace" / "tinydb")  # default from factory.toml, untouched
