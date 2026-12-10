@@ -19,13 +19,28 @@ The factory delivers in three places and exports the status as a file, because w
 
 1. **How do they collect the code?** From a git URL, a local folder on our Mac, a zip, a merge into `main`? Today the factory leaves it as the run copy (`<runs folder>/<run id>/repo`), a local branch `factory/<run id>` in the repo we were given, and, with `--push`, a pushed branch of the same name. Answer: _open_.
 2. **How do they collect the status report?** A file they read, an HTTP call, a message, something else? How often, and exact format (slide 20 is marked "Draft")? Today it is `status.md` every 180 s in the run folder, `latest-status.md` in the runs folder, and a copy at `status_export_path` if set. Pushing it somewhere is a small sender to add on the day. Answer: _open_.
-3. **What are the free-model sources?** Endpoint, model names, keys, context sizes, rate limits, per team or shared. Needed to fill `litellm.yaml` (four aliases: `coder`, `planner`, `reviewer`, `cheap`). Answer: _open_.
+3. **What are the free-model sources?** Endpoint, model names, keys, context sizes, rate limits, per team or shared. Needed to fill `litellm.yaml` (four aliases: `coder`, `planner`, `reviewer`, `cheap`). Answer: _the organisers provide the keys on the day._ Still ask: the coder model's **context size** (Aider sends 10-15k tokens per request, up to ~36k) and the **daily request limit** per team (one 3-feature run used most of OpenRouter's 50/day).
 4. **Is changing a setting after the reveal "operating" or "editing code"?** (Budgets, a model name in `litellm.yaml`, the test command on a restart.) Answer: _open_.
 5. **Do hidden tests need a running server** (HTTP checks, a browser)? The factory only runs the repo's own test command. Answer: _open_.
 
 ## v2 end-to-end results
 
-_To be filled in by Task 17: the practice runs on `11-ts-shipping`, `12-ts-cart-merge`, `01-pluck`, `02-between-query` and `05-multi-feature`, with verdict, hidden tests, loops, wall time and any problems found._
+Thursday 10 Dec, Windows, free models through the local proxy (coder: OpenRouter `nemotron-3-ultra` free; planner/reviewer/cheap: Groq). Task 17 was cut down to two real runs to save quota; `01-pluck` and `02-between-query` were not re-run (the trial scored them 14/14).
+
+| run | result | notes |
+|---|---|---|
+| `factory setup` | TinyDB 219/219, ts-shop 10/10 | both practice repos ready |
+| `11-ts-shipping` (first try) | 0 valid tests | **bug found:** a TypeScript test that imports a not-yet-written export failed to compile and was rejected as "wrong reason" 3 times. Fixed (jest suite errors are compile crashes; file-bound jest ids; colour codes stripped). |
+| `11-ts-shipping` (after fix) | **full_green, hidden 7/7** | stack `node-jest` detected, 1 feature, 3 loops (the hold-out caught a missed edge case on loop 2), 48.5k tokens, 8.5 min, delivered to `factory/<run id>` |
+| `05-multi-feature` from the control screen | stack, split, Stop, Resume all worked; feature 1 **partial** (4/24) | Manager split exactly the 3 expected features with no questions. Stop and Resume through the control screen worked (no processes left; resume restarted from `state.json`). Feature 1 ran out of its 40-min budget because the **OpenRouter free quota ran out** (64 `free-models-per-day` errors): 8 of 9 Aider calls timed out, and the Groq fallback rejects Aider-sized requests (8k tokens/min). Run stopped; not re-run (organisers provide keys on Saturday). |
+
+What changed because of these runs:
+- TypeScript tests now work end to end (see above).
+- A partial feature now drops its own still-failing test files before delivery and lists them in the report, so the delivered suite stays green.
+- A failing feature (provider error, bad JSON) no longer ends the run; the next feature starts.
+- `question_timeout_s` is 120 s; the report and control screen show "Human input: …" (answers, resumes, defaults).
+
+**Saturday model check (5 minutes, before the reveal):** put the organisers' endpoint and models in `litellm.yaml` (all four aliases, and delete or repoint the fallbacks), start `uv run factory proxy`, then `uv run factory eval --only 11-ts-shipping`. Watch the first `coder` event in the run's `events.jsonl`: `timed_out: true` or `RateLimitError` means the coder model is too slow, too small, or out of quota. Pick a model with at least 32k context for `coder`.
 
 ---
 
