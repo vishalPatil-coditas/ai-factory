@@ -1,0 +1,524 @@
+"""The run-level loop: problem + repo -> features -> per-feature pipeline -> delivered branch.
+
+Order (spec 5.1): intake, run copy, stack, context and rules, Manager, questions, then each feature in turn on top
+of the last green commit, a retry pass, the verdict, the pristine check, `run_end`, the report and the final status.
+State goes to `run_dir/state.json` after every step so `resume_run` can continue where a run stopped.
+
+Everything that was built as a separate stage (stack resolution, Analyst, Manager, questions, `run_feature`) is reached
+through `RunHooks`, so the loop is tested with fakes and the real stages are imported only by `_default_hooks`.
+"""
+
+import json
+import time
+from collections.abc import Callable
+from dataclasses import dataclass, field
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Literal
+
+from factory.agents.manager import feature_request
+from factory.coders import get_coder
+from factory.coders.base import CoderAdapter
+from factory.config import Settings
+from factory.errors import FactoryError
+from factory.events import RunLog
+from factory.fsutil import write_atomic
+from factory.intake import deliver_branch, delivery_branch, push_branch, resolve_repo
+from factory.llm import LLMClient, ProxyLLM, preflight
+from factory.orchestrator import _best_effort, _start_reporter, _stop_reporter
+from factory.reporter import _duration, _test_quality_lines, build_status, write_status
+from factory.schemas import ManagerPlan, Question
+from factory.state import FeatureState, RunState, load_state, save_state
+from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
+
+AGENT = "orchestrator"
+_now = time.monotonic  # patched in tests
+
+Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error"]
+ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
+
+
+@dataclass
+class RunOutcome:
+    run_id: str
+    verdict: Verdict
+    final_sha: str
+    features: list[FeatureState]
+    paths: RunPaths
+    delivery_branch: str
+
+
+@dataclass
+class RunHooks:
+    """The stages of a run. Real ones come from `_default_hooks`; tests pass fakes."""
+
+    resolve_stack: Callable[..., Any]  # (repo, settings, llm, log, run_dir, ask) -> StackResolution
+    build_context: Callable[..., str]  # (repo, llm, cache_dir, profile) -> CONTEXT.md text
+    collect_rules: Callable[..., str]  # (repo, rules_dir) -> RULES.md text
+    example_test: Callable[..., str]  # (repo, profile, max_lines) -> one existing test file; embedded by build_context
+    make_features: Callable[..., ManagerPlan]  # (problem, context, rules, llm, retries, max_features)
+    run_feature: Callable[..., Any]  # (fc, request, feature_id, index, total, deadline, retry_feedback) -> outcome
+    post_questions: Callable[..., None]  # (run_dir, questions, log)
+    wait_for_answers: Callable[..., Any]  # (run_dir, questions, timeout_s, log) -> AnswerSet
+    make_feature_context: Callable[..., Any]  # FeatureContext(**fields)
+    stack_unknown_error: type[BaseException]  # raised by resolve_stack when no test command can be found
+
+
+def _default_hooks() -> RunHooks:
+    from factory import questions
+    from factory.agents import analyst, manager
+    from factory.orchestrator import FeatureContext, run_feature
+    from factory.stack_setup import StackUnknown, resolve_stack
+
+    return RunHooks(
+        resolve_stack=resolve_stack,
+        build_context=analyst.build_context,
+        collect_rules=analyst.collect_rules,
+        example_test=analyst.example_test,
+        make_features=manager.make_features,
+        run_feature=run_feature,
+        post_questions=questions.post_questions,
+        wait_for_answers=questions.wait_for_answers,
+        make_feature_context=FeatureContext,
+        stack_unknown_error=StackUnknown,
+    )
+
+
+@dataclass
+class _Session:
+    settings: Settings
+    llm: LLMClient
+    coder: CoderAdapter
+    hooks: RunHooks
+    paths: RunPaths
+    log: RunLog
+    state: RunState
+    pristine: Path
+    pristine_before: tuple[str, str]
+    deadline: float
+    problem: str = ""
+    plan: ManagerPlan | None = None
+    answers: dict[str, str] = field(default_factory=dict)
+    context: str = ""
+    rules: str = ""
+    delivered_sha: str = ""
+    resumed_with_feedback: set[str] = field(default_factory=set)
+
+
+# ---- run_problem / resume_run ----
+
+def run_problem(
+    problem_path: Path,
+    repo_source: str,
+    settings: Settings,
+    ref: str | None = None,
+    llm: LLMClient | None = None,
+    coder: CoderAdapter | None = None,
+    run_id: str | None = None,
+    start_reporter: bool = True,
+    hooks: RunHooks | None = None,
+) -> RunOutcome:
+    problem_path = Path(problem_path)
+    if llm is None or coder is None:
+        preflight(settings)  # fail fast, before any run directory exists
+    try:
+        problem = problem_path.read_text(encoding="utf-8")
+    except OSError as exc:
+        raise FactoryError(f"cannot read the problem file {problem_path}: {exc}") from exc
+    hooks = hooks or _default_hooks()
+    run_id = run_id or new_run_id(problem_path)
+
+    pristine = resolve_repo(repo_source, settings.workspace_root, ref)
+    pristine_before = snapshot(pristine.path)
+    paths = create_run(pristine.path, settings.runs_root, run_id)
+    write_atomic(paths.problem, problem)
+    log = RunLog(paths.events)
+    start_sha = head(paths.repo)
+    state = RunState(
+        run_id=run_id, problem_path=str(problem_path), repo_source=repo_source, pristine=str(pristine.path),
+        url=pristine.url, ref=ref, start_sha=start_sha, last_green_sha=start_sha,
+    )
+    log.log(AGENT, "run_start", run_id=run_id, problem=str(problem_path), repo_source=repo_source,
+            pristine_sha=start_sha, team=settings.team_name)
+    llm = llm or ProxyLLM(settings, log)
+    coder = coder or get_coder(settings, log)
+    s = _Session(settings, llm, coder, hooks, paths, log, state, pristine.path, pristine_before,
+                 deadline=_now() + settings.run_budget_s, problem=problem)
+    return _drive(s, start_reporter, resumed=False)
+
+
+def resume_run(
+    run_id: str,
+    settings: Settings,
+    llm: LLMClient | None = None,
+    coder: CoderAdapter | None = None,
+    start_reporter: bool = True,
+    hooks: RunHooks | None = None,
+) -> RunOutcome:
+    run_dir = settings.runs_root / run_id
+    if not (run_dir / "state.json").exists():
+        raise FactoryError(f"no run {run_id!r} to resume: {run_dir / 'state.json'} does not exist")
+    paths = run_paths(run_dir)
+    state = load_state(run_dir)
+    if not state.features or not paths.features.exists():
+        raise FactoryError(f"run {run_id} stopped before the Manager split the problem; start a new run instead")
+    if llm is None or coder is None:
+        preflight(settings)
+    hooks = hooks or _default_hooks()
+    log = RunLog(paths.events)
+    llm = llm or ProxyLLM(settings, log)
+    coder = coder or get_coder(settings, log)
+
+    sha = state.last_green_sha or state.start_sha
+    reset_hard(paths.repo, sha)
+    log.log(AGENT, "run_resume", run_id=run_id, sha=sha,
+            features_done=sum(f.status == "done" for f in state.features), features_total=len(state.features))
+    state.verdict = None
+    s = _Session(settings, llm, coder, hooks, paths, log, state, Path(state.pristine), snapshot(Path(state.pristine)),
+                 deadline=_now() + settings.run_budget_s)
+    try:
+        s.problem = paths.problem.read_text(encoding="utf-8")
+        s.plan = ManagerPlan.model_validate_json(paths.features.read_text(encoding="utf-8"))
+        s.context = paths.context.read_text(encoding="utf-8") if paths.context.exists() else ""
+        s.rules = paths.rules.read_text(encoding="utf-8") if paths.rules.exists() else ""
+        answers, answered = _read_answers_used(paths)
+        s.answers = {i: answers[i] for i in answered if i in answers}
+    except (OSError, ValueError) as exc:
+        raise FactoryError(f"cannot resume {run_id}: {exc}") from exc
+    if state.profile is None:
+        raise FactoryError(f"cannot resume {run_id}: its state has no stack profile")
+    return _drive(s, start_reporter, resumed=True)
+
+
+# ---- shared driver ----
+
+def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
+    settings, log, paths = s.settings, s.log, s.paths
+    reporter = _best_effort(log, "start", _start_reporter, settings, paths.run_dir) if start_reporter else None
+    try:
+        try:
+            if resumed or _prepare(s):
+                _run_features(s)
+                verdict = _verdict(s.state.features)
+            else:
+                verdict = "stack_unknown"
+        except BaseException as exc:  # incl. KeyboardInterrupt: record it, then let it propagate unchanged
+            _fail(s, exc)
+            raise
+        return _conclude(s, verdict)
+    finally:
+        # the final snapshot includes run_end; the reporter would have written it too, but not if it never started
+        _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root, settings.team_name,
+                     settings.status_export_path, settings.prices_per_mtok)
+        if reporter is not None:
+            _best_effort(log, "stop", _stop_reporter, reporter)
+
+
+def _prepare(s: _Session) -> bool:
+    """Steps 8 to 13 (stack, context, rules, Manager, questions, initial state). False means `stack_unknown`."""
+    settings, hooks, log, paths, state = s.settings, s.hooks, s.log, s.paths, s.state
+    try:
+        resolution = hooks.resolve_stack(paths.repo, settings, s.llm, log, paths.run_dir, _make_ask(s))
+    except hooks.stack_unknown_error as exc:
+        log.log(AGENT, "stack_unknown", error=str(exc)[:500])
+        return False
+    state.profile = resolution.profile
+    baseline = resolution.baseline
+    log.log(AGENT, "stack_baseline", profile=resolution.profile.name, source=resolution.source,
+            passed=len(baseline.passed), failed=len(baseline.failed), empty=baseline.empty,
+            known_failing=sorted(baseline.failed)[:50])
+
+    cache_dir = settings.runs_root / ".context-cache"
+    s.context = hooks.build_context(paths.repo, s.llm, cache_dir, resolution.profile)
+    write_atomic(paths.context, s.context)
+    log.log(AGENT, "context", chars=len(s.context))
+    rules_dir = settings.rules_dir if settings.rules_dir.is_dir() else None
+    s.rules = hooks.collect_rules(paths.repo, rules_dir)
+    write_atomic(paths.rules, s.rules)
+
+    plan = hooks.make_features(s.problem, s.context, s.rules, s.llm, settings.json_retries, settings.max_features)
+    s.plan = plan
+    write_atomic(paths.features, plan.model_dump_json(indent=2))
+    log.log(AGENT, "manager", features=[{"id": f.id, "title": f.title} for f in plan.features],
+            questions=len(plan.questions))
+
+    s.answers = _ask_questions(s, plan)
+    state.features = [FeatureState(id=f.id, title=f.title) for f in plan.features]
+    save_state(paths.run_dir, state)
+    return True
+
+
+def _make_ask(s: _Session) -> Callable[[Question], str | None]:
+    """The stack fallback's question goes through the same channel as the Manager's."""
+    def ask(question: Question) -> str | None:
+        if not s.settings.ask_questions:
+            return None
+        s.hooks.post_questions(s.paths.run_dir, [question], s.log)
+        result = s.hooks.wait_for_answers(s.paths.run_dir, [question], s.settings.question_timeout_s, s.log)
+        return result.answers.get(question.id, "").strip() or None
+    return ask
+
+
+def _ask_questions(s: _Session, plan: ManagerPlan) -> dict[str, str]:
+    defaults = {q.id: q.default_assumption for q in plan.questions}
+    if plan.questions and s.settings.ask_questions:
+        s.hooks.post_questions(s.paths.run_dir, plan.questions, s.log)
+        result = s.hooks.wait_for_answers(s.paths.run_dir, plan.questions, s.settings.question_timeout_s, s.log)
+        answers, answered = dict(result.answers), list(result.answered)
+    else:
+        answers, answered = defaults, []
+        if plan.questions:
+            s.log.log("manager", "questions_skipped", ids=list(defaults))
+    used = {"answers": answers, "answered": answered, "defaulted": [i for i in answers if i not in answered]}
+    write_atomic(s.paths.run_dir / ANSWERS_USED_FILE, json.dumps(used, indent=2))
+    return {i: answers[i] for i in answered}  # only real answers: the request marks the rest "(assumed)"
+
+
+def _read_answers_used(paths: RunPaths) -> tuple[dict[str, str], list[str]]:
+    try:
+        used = json.loads((paths.run_dir / ANSWERS_USED_FILE).read_text(encoding="utf-8"))
+        return dict(used["answers"]), list(used["answered"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}, []
+
+
+def _run_features(s: _Session) -> None:
+    settings, log, state, plan = s.settings, s.log, s.state, s.plan
+    assert plan is not None and state.profile is not None
+    fc = s.hooks.make_feature_context(
+        settings=settings, llm=s.llm, coder=s.coder, repo=s.paths.repo, run_dir=s.paths.run_dir, log=log,
+        profile=state.profile, context=s.context, rules=s.rules, checklist=settings.checklist.read_text(encoding="utf-8"),
+    )
+    if s.rules.strip():
+        s.coder.read_files = [s.paths.rules]  # Aider passes these as --read
+    by_id = {f.id: f for f in plan.features}
+    total = len(state.features)
+
+    def attempt(index: int, fs: FeatureState, retry_feedback: str | None) -> None:
+        request = feature_request(by_id[fs.id], plan, s.answers)
+        log.log(AGENT, "feature_start", index=index, total=total, id=fs.id, title=fs.title)
+        before = fs.status
+        fs.status, fs.attempts = "running", fs.attempts + 1
+        save_state(s.paths.run_dir, state)
+        # An exception leaves the feature `running` and last_green_sha at the feature's start: run_feature has
+        # already put the tree back on a checkpoint, and resume resets to the sha recorded here.
+        out = s.hooks.run_feature(fc, request, fs.id, index, total, s.deadline, retry_feedback)
+        if before == "partial" and out.status == "failed":
+            # the retry added nothing, but the earlier partial work is still in the tree: it stays `partial`
+            fs.status, fs.summary = "partial", out.summary
+        else:
+            fs.status = out.status
+            fs.start_sha, fs.end_sha = out.start_sha, out.end_sha
+            fs.new_passed, fs.new_total = out.new_passed, out.new_total
+            fs.holdout_passed, fs.holdout_total = out.holdout_passed, out.holdout_total
+            fs.reviewer_approved, fs.summary = out.reviewer_approved, out.summary
+        if fs.status in ("done", "partial"):
+            state.last_green_sha = out.end_sha or head(s.paths.repo)
+        log.log(AGENT, "feature_end", id=fs.id, status=fs.status, new_passed=fs.new_passed, new_total=fs.new_total,
+                holdout_passed=fs.holdout_passed, holdout_total=fs.holdout_total, summary=fs.summary[:300])
+        save_state(s.paths.run_dir, state)
+        if fs.status in ("done", "partial"):
+            _deliver(s)
+
+    def out_of_budget(where: str) -> bool:
+        if _now() < s.deadline:
+            return False
+        log.log(AGENT, "budget_exceeded", where=where, run_budget_s=settings.run_budget_s)
+        return True
+
+    for index, fs in enumerate(state.features, 1):
+        if fs.status == "done":
+            continue
+        if out_of_budget(f"before {fs.id}"):
+            break
+        feedback = fs.summary or None  # only set when a resumed run meets a feature that already had an attempt
+        if feedback:
+            s.resumed_with_feedback.add(fs.id)
+        attempt(index, fs, feedback)
+
+    if settings.retry_failed_features:
+        for index, fs in enumerate(state.features, 1):
+            if fs.status not in ("failed", "partial") or fs.id in s.resumed_with_feedback:
+                continue
+            if out_of_budget(f"retry of {fs.id}"):
+                break
+            attempt(index, fs, fs.summary or None)
+
+    # a resumed run may have crashed between a feature's state save and its delivery
+    _deliver(s)
+
+
+def _deliver(s: _Session) -> None:
+    """Best effort: refresh the local delivery branch (and push when asked). Never changes a verdict."""
+    state, log = s.state, s.log
+    if not any(f.status in ("done", "partial") for f in state.features):
+        return
+    sha = head(s.paths.repo)
+    if sha == s.delivered_sha:
+        return
+    branch = delivery_branch(state.run_id)
+    try:
+        deliver_branch(s.paths.repo, s.pristine, branch)
+    except Exception as exc:
+        log.log(AGENT, "delivery", branch=branch, ok=False, error=f"{type(exc).__name__}: {exc}"[:500])
+    else:
+        s.delivered_sha = sha
+        state.delivery_branch = branch
+        save_state(s.paths.run_dir, state)
+        log.log(AGENT, "delivery", branch=branch, ok=True, sha=sha)
+    if s.settings.push and state.url:
+        try:
+            push_branch(s.paths.repo, state.url, branch)
+        except Exception as exc:
+            log.log(AGENT, "push", branch=branch, ok=False, error=f"{type(exc).__name__}: {exc}"[:500])
+        else:
+            log.log(AGENT, "push", branch=branch, ok=True)
+
+
+def _verdict(features: list[FeatureState]) -> Verdict:
+    """From the features' statuses only: a zero-test (`empty`) result is all-green but never a success."""
+    if features and all(f.status == "done" for f in features):
+        return "full_green"
+    if any(f.status in ("done", "partial") for f in features):
+        return "partial"
+    return "no_progress"
+
+
+def _final_sha(s: _Session) -> str:
+    try:
+        return head(s.paths.repo)
+    except Exception:
+        return ""
+
+
+def _end_fields(s: _Session, verdict: str) -> dict:
+    features = s.state.features
+    return {"verdict": verdict, "final_sha": _final_sha(s), "features_done": sum(f.status == "done" for f in features),
+            "features_total": len(features), "delivery_branch": s.state.delivery_branch}
+
+
+def _conclude(s: _Session, verdict: Verdict) -> RunOutcome:
+    pristine_changed = False
+    try:
+        pristine_changed = snapshot(s.pristine) != s.pristine_before  # HEAD and working tree; refs may change
+    except Exception as exc:
+        s.log.log(AGENT, "pristine_check_failed", error=f"{type(exc).__name__}: {exc}"[:500])
+    if pristine_changed:
+        s.log.log(AGENT, "pristine_changed", pristine=str(s.pristine))
+        verdict = "error"
+    s.state.verdict = verdict
+    save_state(s.paths.run_dir, s.state)
+    s.log.log(AGENT, "run_end", **_end_fields(s, verdict))
+    outcome = RunOutcome(s.state.run_id, verdict, _final_sha(s), s.state.features, s.paths, s.state.delivery_branch)
+    _best_effort(s.log, "report", lambda: write_report(s.paths, outcome, s.state, s.log.read()))
+    return outcome
+
+
+def _fail(s: _Session, exc: BaseException) -> None:
+    """Record an aborted run (the original error is re-raised by the caller; nothing here may mask it)."""
+    try:
+        s.state.verdict = "error"
+        save_state(s.paths.run_dir, s.state)
+    except Exception:
+        pass
+    try:
+        s.log.log(AGENT, "run_end", error=f"{type(exc).__name__}: {exc}"[:500], **_end_fields(s, "error"))
+        outcome = RunOutcome(s.state.run_id, "error", _final_sha(s), s.state.features, s.paths, s.state.delivery_branch)
+        _best_effort(s.log, "report", lambda: write_report(s.paths, outcome, s.state, s.log.read()))
+    except Exception:
+        pass
+
+
+# ---- report ----
+
+def _cell(text: object) -> str:
+    return str(text).replace("|", "\\|").replace("\n", " ")
+
+
+def _reviewer(fs: FeatureState) -> str:
+    return {True: "approved", False: "not approved (capped)", None: "n/a"}[fs.reviewer_approved]
+
+
+def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: list[dict]) -> None:
+    status = build_status(events, datetime.now(timezone.utc))
+    branch = outcome.delivery_branch
+    lines = [f"# Run report: {outcome.run_id}", "", f"Verdict: {outcome.verdict}"]
+    if branch:
+        lines += [f"Delivery branch: {branch}", f"Check it out: git -C {state.pristine} checkout {branch}"]
+    else:
+        lines.append("Delivery branch: none (nothing was delivered)")
+    lines += [f"Final commit: {outcome.final_sha or 'n/a'}", f"Run copy: {paths.repo}", ""]
+    end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
+    if end and end.get("error"):
+        lines += [f"ERROR: {end['error']}", ""]
+    if any(e.get("kind") == "pristine_changed" for e in events):
+        lines += ["ERROR: the pristine repository's HEAD or working tree changed during the run", ""]
+
+    baseline = next((e for e in reversed(events) if e.get("kind") == "stack_baseline"), None)
+    lines += ["## Stack", ""]
+    if state.profile:
+        lines.append(f"Profile: {state.profile.name}" + (f" ({baseline['source']})" if baseline else ""))
+        lines.append(f"Test command: {' '.join(state.profile.test_cmd)}")
+    else:
+        lines.append("Not resolved.")
+    lines.append("")
+
+    lines += ["## Features", ""]
+    if state.features:
+        lines += ["| id | title | status | attempts | new tests | hold-out | reviewer |",
+                  "|---|---|---|---|---|---|---|"]
+        for f in state.features:
+            lines.append(f"| {f.id} | {_cell(f.title)} | {f.status} | {f.attempts} | {f.new_passed}/{f.new_total} | "
+                         f"{f.holdout_passed}/{f.holdout_total} | {_reviewer(f)} |")
+    else:
+        lines.append("None.")
+    lines.append("")
+    warnings = []
+    for f in state.features:
+        if f.status == "done" and f.new_total == 0:
+            warnings.append(f"WARNING: {f.id} is done but has no new tests, so green proves nothing about it")
+        if f.status == "done" and f.reviewer_approved is not True:
+            warnings.append(f"WARNING: {f.id} is green but the reviewer did not approve")
+        if f.status in ("failed", "partial") and f.summary:
+            warnings.append(f"{f.id} {f.status}: {f.summary}")
+    lines += [*warnings, *([""] if warnings else [])]
+
+    lines += _questions_section(paths)
+    known = (baseline or {}).get("known_failing") or []
+    lines += ["## Known-failing baseline tests", "", *([f"- {t}" for t in known] or ["None."]), ""]
+    lines += _secrets_section(events)
+    lines += ["## Usage", "", f"Total tokens: {status['tokens']}", f"LLM calls: {status['llm_calls']}",
+              f"Rate limited (429): {status['rate_limited']}", f"Wall time: {_duration(status['elapsed_s'])}", ""]
+    lines += _quality_section(state, events)
+    write_atomic(paths.report, "\n".join(lines))
+
+
+def _questions_section(paths: RunPaths) -> list[str]:
+    lines = ["## Questions", ""]
+    try:
+        plan = ManagerPlan.model_validate_json(paths.features.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return [*lines, "None.", ""]
+    answers, answered = _read_answers_used(paths)
+    for q in plan.questions:
+        if q.id in answered:
+            lines.append(f"- {q.id}: {q.question} answered: {answers.get(q.id, '')}")
+        else:
+            lines.append(f"- {q.id}: {q.question} assumed: {answers.get(q.id, q.default_assumption)}")
+    return [*lines, *([] if plan.questions else ["None."]), ""]
+
+
+def _secrets_section(events: list[dict]) -> list[str]:
+    lines = ["## Secrets findings", ""]
+    for e in events:
+        if e.get("kind") == "secrets_found":
+            lines += [f"- {e.get('feature', '?')}: {hit}" for hit in e.get("hits") or []]  # file and line only
+    return [*(lines if len(lines) > 2 else [*lines, "None."]), ""]
+
+
+def _quality_section(state: RunState, events: list[dict]) -> list[str]:
+    lines = ["## Test quality", ""]
+    for f in state.features:
+        part = _test_quality_lines([e for e in events if e.get("feature") == f.id])
+        lines += [f"### {f.id}: {f.title}", "", *part[2:]]
+    return lines

@@ -1,0 +1,706 @@
+"""Run-level loop tests. `run_feature` and the stack/analyst hooks are fakes (built in parallel by other tasks);
+everything else (intake, workspace, state, delivery, questions, manager, reporter) is real."""
+
+import json
+import subprocess
+from collections.abc import Callable
+from dataclasses import dataclass
+from pathlib import Path
+
+import pytest
+
+from factory import questions as questions_mod
+from factory import runner
+from factory.agents import manager
+from factory.config import Settings
+from factory.errors import FactoryError
+from factory.events import RunLog
+from factory.schemas import Question
+from factory.stacks import BUILTIN, StackProfile
+from factory.state import load_state
+from factory.verifier import TestResult, protected_violations
+from factory.workspace import commit_all, head, reset_hard, snapshot
+from tests.fakes import FakeCoder, FakeLLM
+
+
+# ---- local copies of the interfaces other tasks build (coded to the plan, exactly) ----
+
+class StackUnknown(FactoryError):
+    pass
+
+
+@dataclass
+class StackResolution:
+    profile: StackProfile
+    baseline: TestResult
+    source: str
+    install_output: str
+
+
+@dataclass
+class FeatureContext:
+    settings: Settings
+    llm: object
+    coder: object
+    repo: Path
+    run_dir: Path
+    log: RunLog
+    profile: StackProfile
+    context: str
+    rules: str
+    checklist: str
+
+
+@dataclass
+class FeatureOutcome:
+    feature_id: str
+    status: str
+    start_sha: str
+    end_sha: str
+    loops: int
+    new_passed: int
+    new_total: int
+    holdout_passed: int
+    holdout_total: int
+    reviewer_approved: bool | None
+    summary: str
+
+
+# ---- helpers ----
+
+def git(repo: Path, *args: str) -> str:
+    return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True,
+                          encoding="utf-8", errors="replace").stdout.strip()
+
+
+def manager_json(n: int = 2, questions: list[dict] | None = None) -> str:
+    return json.dumps({
+        "summary": "Build a shop",
+        "features": [{"id": f"f{i}", "title": f"Feature {i}", "description": f"do thing {i}",
+                      "acceptance_criteria": [f"thing {i} works"]} for i in range(1, n + 1)],
+        "questions": questions or [],
+        "assumptions": ["python 3"],
+    })
+
+
+def feature_of(request: str) -> str:
+    return request.split("\n", 1)[0].split(":")[0].replace("# Feature ", "").strip()
+
+
+def _outcome(fid, status, start, end, *, new=(2, 2), holdout=(1, 1), approved=True, summary="") -> FeatureOutcome:
+    return FeatureOutcome(fid, status, start, end, 1, new[0], new[1], holdout[0], holdout[1], approved, summary)
+
+
+def done(**kw):
+    def behave(fc, request, feedback):
+        fid = feature_of(request)
+        start = head(fc.repo)
+        (fc.repo / f"{fid}-{start[:6]}.txt").write_text("x\n", encoding="utf-8", newline="\n")
+        end = commit_all(fc.repo, f"factory: {fid} done")
+        return _outcome(fid, "done", start, end, **kw)
+    return behave
+
+
+def failed(summary: str = "tests still failing"):
+    def behave(fc, request, feedback):
+        sha = head(fc.repo)
+        return _outcome(feature_of(request), "failed", sha, sha, new=(0, 2), holdout=(0, 0), approved=None,
+                        summary=summary)
+    return behave
+
+
+def raising(exc: BaseException, checkpoint: bool = True):
+    """Mimics run_feature interrupted after a green checkpoint: tree reset to it, then the error propagates."""
+    def behave(fc, request, feedback):
+        if checkpoint:
+            (fc.repo / "checkpoint.txt").write_text("c\n", encoding="utf-8", newline="\n")
+            commit_all(fc.repo, "factory: f green after loop 1")
+        (fc.repo / "junk.txt").write_text("half applied\n", encoding="utf-8", newline="\n")
+        reset_hard(fc.repo, head(fc.repo))
+        raise exc
+    return behave
+
+
+class ScriptedFeatures:
+    def __init__(self, scripts: dict[str, list[Callable]]):
+        self.scripts = {k: list(v) for k, v in scripts.items()}
+        self.calls: list[dict] = []
+        self.contexts: list[FeatureContext] = []
+
+    def __call__(self, fc, request, feature_id, index, total, deadline, retry_feedback=None):
+        self.calls.append({"id": feature_id, "index": index, "total": total, "deadline": deadline,
+                           "feedback": retry_feedback, "request": request})
+        self.contexts.append(fc)
+        return self.scripts[feature_id].pop(0)(fc, request, retry_feedback)
+
+
+def baseline(passed=("tests.test_calc::test_add",), failed=(), empty=False) -> TestResult:
+    return TestResult(passed=set(passed), failed=set(failed), crashed=False, output="", empty=empty)
+
+
+def make_hooks(features, *, base: TestResult | None = None, resolve=None, post=None, wait=None, **over):
+    def default_resolve(repo, settings, llm, log, run_dir, ask):
+        return StackResolution(BUILTIN["python-pytest"], base or baseline(), "detected", "")
+
+    values = dict(
+        resolve_stack=resolve or default_resolve,
+        build_context=lambda repo, llm, cache_dir, profile: "# Context\n",
+        collect_rules=lambda repo, rules_dir: "Always write docstrings.\n",
+        example_test=lambda repo, profile, max_lines=60: "",
+        make_features=manager.make_features,
+        run_feature=features,
+        post_questions=post or questions_mod.post_questions,
+        wait_for_answers=wait or questions_mod.wait_for_answers,
+        make_feature_context=FeatureContext,
+        stack_unknown_error=StackUnknown,
+    )
+    values.update(over)
+    return runner.RunHooks(**values)
+
+
+@pytest.fixture
+def settings(tmp_path) -> Settings:
+    checklist = tmp_path / "standards.md"
+    checklist.write_text("- be good\n", encoding="utf-8")
+    return Settings(runs_root=tmp_path / "runs", workspace_root=tmp_path / "ws", checklist=checklist,
+                    rules_dir=tmp_path / "no-rules", question_timeout_s=0, run_budget_s=1000)
+
+
+@pytest.fixture
+def problem(tmp_path) -> Path:
+    p = tmp_path / "problem.md"
+    p.write_text("Build a small shop with a cart and checkout.\n", encoding="utf-8")
+    return p
+
+
+def go(problem, source, settings, hooks, *, n=2, replies=None, run_id="r1", start_reporter=False):
+    llm = FakeLLM({"manager": [manager_json(n)] if replies is None else replies})
+    return runner.run_problem(problem, str(source), settings, llm=llm, coder=FakeCoder([]), run_id=run_id,
+                              start_reporter=start_reporter, hooks=hooks)
+
+
+def events_of(outcome, kind=None) -> list[dict]:
+    return [e for e in RunLog(outcome.paths.events).read() if kind is None or e["kind"] == kind]
+
+
+# ---- tests ----
+
+def test_two_features_both_done_full_green(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()], "f2": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+
+    assert out.verdict == "full_green"
+    assert [f.status for f in out.features] == ["done", "done"]
+    assert [c["id"] for c in feats.calls] == ["f1", "f2"]
+    assert [(c["index"], c["total"]) for c in feats.calls] == [(1, 2), (2, 2)]
+    assert out.final_sha == head(out.paths.repo)
+    assert out.features[0].new_passed == 2 and out.features[0].holdout_total == 1
+    assert out.features[1].start_sha == out.features[0].end_sha  # f2 builds on f1's green commit
+    st = load_state(out.paths.run_dir)
+    assert st.verdict == "full_green" and st.last_green_sha == out.final_sha
+    assert st.profile is not None and st.profile.name == "python-pytest"
+    assert out.paths.problem.read_text(encoding="utf-8").startswith("Build a small shop")
+    assert (out.paths.run_dir / "RULES.md").read_text(encoding="utf-8") == "Always write docstrings.\n"
+    assert json.loads(out.paths.features.read_text(encoding="utf-8"))["features"][1]["id"] == "f2"
+    assert out.paths.context.read_text(encoding="utf-8") == "# Context\n"
+
+
+def test_feature_context_is_built_for_the_run_copy(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()]})
+    coder = FakeCoder([])
+    out = runner.run_problem(problem, str(mini_repo), settings, llm=FakeLLM({"manager": [manager_json(1)]}),
+                             coder=coder, run_id="r1", start_reporter=False, hooks=make_hooks(feats))
+    fc = feats.contexts[0]
+    assert fc.repo == out.paths.repo and fc.run_dir == out.paths.run_dir
+    assert fc.profile.name == "python-pytest" and fc.context == "# Context\n"
+    assert fc.rules == "Always write docstrings.\n" and fc.checklist == "- be good\n"
+    assert coder.read_files == [out.paths.run_dir / "RULES.md"]
+    assert feats.calls[0]["request"].startswith("# Feature f1: Feature 1")
+
+
+def test_run_start_run_end_and_events(mini_repo, settings, problem):
+    settings.team_name = "team-x"
+    feats = ScriptedFeatures({"f1": [done()], "f2": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    start = events_of(out, "run_start")[0]
+    assert start["run_id"] == "r1" and start["team"] == "team-x" and start["repo_source"] == str(mini_repo)
+    assert start["problem"] == str(problem)
+    assert start["pristine_sha"] == head(mini_repo) == out.features[0].start_sha  # the run copy's start sha
+    mgr = events_of(out, "manager")[0]
+    assert mgr["features"] == [{"id": "f1", "title": "Feature 1"}, {"id": "f2", "title": "Feature 2"}]
+    assert mgr["questions"] == 0
+    fs = events_of(out, "feature_start")
+    assert [(e["index"], e["total"], e["id"], e["title"]) for e in fs] == [(1, 2, "f1", "Feature 1"),
+                                                                           (2, 2, "f2", "Feature 2")]
+    fe = events_of(out, "feature_end")[0]
+    assert (fe["id"], fe["status"], fe["new_passed"], fe["new_total"], fe["holdout_passed"],
+            fe["holdout_total"]) == ("f1", "done", 2, 2, 1, 1)
+    end = events_of(out, "run_end")[0]
+    assert (end["verdict"], end["features_done"], end["features_total"]) == ("full_green", 2, 2)
+    assert end["final_sha"] == out.final_sha and end["delivery_branch"] == "factory/r1"
+    kinds = [e["kind"] for e in events_of(out)]
+    assert kinds.index("run_start") < kinds.index("manager") < kinds.index("feature_start") < kinds.index("run_end")
+
+
+def test_second_feature_fails_first_kept_partial(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()], "f2": [failed("boom"), failed("boom again")]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert out.verdict == "partial"
+    assert [f.status for f in out.features] == ["done", "failed"]
+    assert out.features[1].summary == "boom again" and out.features[1].attempts == 2
+    assert out.final_sha == out.features[0].end_sha  # f1 kept
+    assert git(mini_repo, "rev-parse", "factory/r1") == out.features[0].end_sha
+
+
+def test_all_features_failed_is_no_progress(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [failed(), failed()], "f2": [failed(), failed()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert out.verdict == "no_progress"
+    assert out.delivery_branch == ""
+    assert git(mini_repo, "branch", "--list", "factory/*") == ""
+
+
+def test_verdict_comes_from_feature_statuses_only(mini_repo, settings, problem):
+    """An empty (zero-test) baseline is all_green, but a failed feature is never success."""
+    feats = ScriptedFeatures({"f1": [failed(), failed()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats, base=baseline(passed=(), empty=True)), n=1)
+    assert out.verdict == "no_progress"
+
+
+def test_partial_feature_counts_as_partial_verdict(mini_repo, settings, problem):
+    def partial(fc, request, feedback):
+        start = head(fc.repo)
+        (fc.repo / "p.txt").write_text("p\n", encoding="utf-8", newline="\n")
+        end = commit_all(fc.repo, "factory: f1 green after loop 1")
+        return _outcome("f1", "partial", start, end, new=(1, 2), approved=None, summary="1 of 2")
+
+    feats = ScriptedFeatures({"f1": [partial, failed()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    assert out.verdict == "partial"
+    assert git(mini_repo, "rev-parse", "factory/r1") == out.features[0].end_sha
+
+
+def test_feature_n_tests_protect_feature_1(mini_repo, settings, problem):
+    """f2 runs on top of f1's commit with the resolved profile: editing f1's test is a protected violation."""
+    seen = {}
+
+    def f1(fc, request, feedback):
+        start = head(fc.repo)
+        (fc.repo / "tests").mkdir(exist_ok=True)
+        (fc.repo / "tests" / "test_factory_f1.py").write_text("def test_f1():\n    assert True\n", encoding="utf-8",
+                                                              newline="\n")
+        return _outcome("f1", "done", start, commit_all(fc.repo, "factory: f1/2 done"))
+
+    def f2(fc, request, feedback):
+        start = head(fc.repo)
+        (fc.repo / "tests" / "test_factory_f1.py").write_text("def test_f1():\n    assert False\n", encoding="utf-8",
+                                                              newline="\n")
+        seen["violations"] = protected_violations(fc.repo, start, fc.profile)
+        reset_hard(fc.repo, start)
+        return _outcome("f2", "failed", start, start, new=(0, 1), approved=None, summary="protected files changed")
+
+    feats = ScriptedFeatures({"f1": [f1], "f2": [f2, f2]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert any("test_factory_f1.py" in v for v in seen["violations"])
+    assert out.verdict == "partial"
+    assert "True" in (out.paths.repo / "tests" / "test_factory_f1.py").read_text(encoding="utf-8")
+
+
+def test_retry_pass_reattempts_failed_once(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()], "f2": [failed("f2 broke on edge case"), done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert [(c["id"], c["feedback"]) for c in feats.calls] == [("f1", None), ("f2", None),
+                                                               ("f2", "f2 broke on edge case")]
+    assert out.verdict == "full_green" and out.features[1].attempts == 2
+    assert len(events_of(out, "feature_end")) == 3
+
+
+def test_retry_pass_is_once_and_can_be_disabled(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [failed(), failed(), failed()]})
+    go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    assert len(feats.calls) == 2  # attempt + one retry, never a third
+
+    settings.retry_failed_features = False
+    feats = ScriptedFeatures({"f1": [failed()]})
+    go(problem, mini_repo, settings, make_hooks(feats), n=1, run_id="r2")
+    assert len(feats.calls) == 1
+
+
+def test_blocking_question_waits_then_defaults(mini_repo, settings, problem):
+    q = [{"id": "q1", "question": "Which currency?", "default_assumption": "EUR", "blocking": True}]
+    waited = []
+
+    def wait(run_dir, qs, timeout_s, log, **kw):
+        waited.append(timeout_s)
+        return questions_mod.wait_for_answers(run_dir, qs, timeout_s, log, **kw)
+
+    feats = ScriptedFeatures({"f1": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats, wait=wait), n=1, replies=[manager_json(1, q)])
+    assert waited == [0]  # question_timeout_s
+    rows = json.loads((out.paths.run_dir / "questions.json").read_text(encoding="utf-8"))
+    assert rows[0]["id"] == "q1"
+    assert "Which currency? A (assumed): EUR" in feats.calls[0]["request"]
+    assert events_of(out, "questions_done")[0]["defaulted"] == ["q1"]
+    assert "assumed" in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_answered_question_reaches_the_feature_request(mini_repo, settings, problem):
+    q = [{"id": "q1", "question": "Which currency?", "default_assumption": "EUR", "blocking": True}]
+
+    def post(run_dir, qs, log):
+        questions_mod.post_questions(run_dir, qs, log)
+        questions_mod.save_answers(run_dir, {"q1": "CHF"})  # the operator answers on the screen
+
+    settings.question_timeout_s = 5
+    feats = ScriptedFeatures({"f1": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats, post=post), n=1, replies=[manager_json(1, q)])
+    assert "Which currency? A: CHF" in feats.calls[0]["request"]
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert "CHF" in report and "answered" in report
+
+
+def test_no_questions_flag_skips_wait(mini_repo, settings, problem):
+    q = [{"id": "q1", "question": "Which currency?", "default_assumption": "EUR", "blocking": True}]
+
+    def boom(*a, **kw):
+        raise AssertionError("must not be called with ask_questions=False")
+
+    settings.ask_questions = False
+    feats = ScriptedFeatures({"f1": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats, post=boom, wait=boom), n=1, replies=[manager_json(1, q)])
+    assert out.verdict == "full_green"
+    assert "A (assumed): EUR" in feats.calls[0]["request"]
+
+
+def test_stack_question_uses_the_same_mechanism(mini_repo, settings, problem):
+    asked = {}
+
+    def resolve(repo, settings_, llm, log, run_dir, ask):
+        asked["answer"] = ask(Question(id="stack", question="cmd?", default_assumption="", blocking=True))
+        return StackResolution(BUILTIN["python-pytest"], baseline(), "answer", "")
+
+    def post(run_dir, qs, log):
+        questions_mod.post_questions(run_dir, qs, log)
+        if qs[0].id == "stack":
+            questions_mod.save_answers(run_dir, {"stack": "pytest --junitxml={junit}"})
+
+    settings.question_timeout_s = 5
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), resolve=resolve, post=post),
+             n=1)
+    assert asked["answer"] == "pytest --junitxml={junit}"
+    assert out.verdict == "full_green"
+
+    settings.ask_questions = False  # --no-questions: the stack question is not asked either
+    go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), resolve=resolve, post=post), n=1,
+       run_id="r2")
+    assert asked["answer"] is None
+
+
+def test_delivery_branch_created_in_pristine(mini_repo, settings, problem):
+    before = snapshot(mini_repo)
+    feats = ScriptedFeatures({"f1": [done()], "f2": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert out.delivery_branch == "factory/r1"
+    assert git(mini_repo, "rev-parse", "factory/r1") == out.final_sha
+    assert snapshot(mini_repo) == before  # HEAD and working tree untouched
+    assert load_state(out.paths.run_dir).delivery_branch == "factory/r1"
+
+
+def test_delivery_follows_each_feature(mini_repo, settings, problem):
+    tips = []
+
+    def f2(fc, request, feedback):
+        tips.append(git(mini_repo, "rev-parse", "factory/r1"))  # already delivered after f1
+        return done()(fc, request, feedback)
+
+    feats = ScriptedFeatures({"f1": [done()], "f2": [f2]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert tips == [out.features[0].end_sha]
+
+
+def test_delivery_failure_is_not_fatal(mini_repo, settings, problem, monkeypatch):
+    def boom(*a, **kw):
+        raise FactoryError("cannot fetch")
+
+    monkeypatch.setattr(runner, "deliver_branch", boom)
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert out.verdict == "full_green" and out.delivery_branch == ""
+    assert any(not e["ok"] and "cannot fetch" in e["error"] for e in events_of(out, "delivery"))
+
+
+def test_push_off_by_default_and_only_with_url(mini_repo, settings, problem, monkeypatch):
+    pushed = []
+    monkeypatch.setattr(runner, "push_branch", lambda *a: pushed.append(a))
+    go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    settings.push = True
+    go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1, run_id="r2")  # no URL
+    assert pushed == []
+
+
+def test_push_success_lands_on_origin(mini_repo, settings, problem):
+    settings.push = True
+    out = go(problem, mini_repo.as_uri(), settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [done()]})))
+    assert git(mini_repo, "rev-parse", "refs/heads/factory/r1") == out.final_sha
+    assert [e["ok"] for e in events_of(out, "push")] == [True, True]
+
+
+def test_push_failure_is_not_fatal(mini_repo, settings, problem, monkeypatch):
+    def boom(run_repo, url, branch):
+        raise FactoryError("remote rejected")
+
+    monkeypatch.setattr(runner, "push_branch", boom)
+    settings.push = True
+    out = go(problem, mini_repo.as_uri(), settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [done()]})))
+    assert out.verdict == "full_green"
+    pushes = events_of(out, "push")
+    assert len(pushes) == 2 and all(e["ok"] is False and "remote rejected" in e["error"] for e in pushes)
+
+
+def test_pristine_head_change_is_error(mini_repo, settings, problem):
+    def meddle(fc, request, feedback):
+        (mini_repo / "meddled.txt").write_text("x\n", encoding="utf-8", newline="\n")
+        git(mini_repo, "add", "-A")
+        git(mini_repo, "commit", "--no-verify", "-m", "meddle")
+        return done()(fc, request, feedback)
+
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [meddle]})), n=1)
+    assert out.verdict == "error"
+    assert events_of(out, "pristine_changed")
+    assert events_of(out, "run_end")[0]["verdict"] == "error"
+
+
+def test_pristine_dirty_tree_is_error(mini_repo, settings, problem):
+    def meddle(fc, request, feedback):
+        (mini_repo / "calc.py").write_text("# edited\n", encoding="utf-8", newline="\n")
+        return done()(fc, request, feedback)
+
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [meddle]})), n=1)
+    assert out.verdict == "error"
+
+
+def test_resume_skips_done_and_retries_running(mini_repo, settings, problem):
+    first = ScriptedFeatures({"f1": [done()], "f2": [raising(KeyboardInterrupt())]})
+    with pytest.raises(KeyboardInterrupt):
+        go(problem, mini_repo, settings, make_hooks(first))
+    run_dir = settings.runs_root / "r1"
+    st = load_state(run_dir)
+    assert [f.status for f in st.features] == ["done", "running"]
+    f1_end = st.features[0].end_sha
+    assert st.last_green_sha == f1_end
+
+    def f2(fc, request, feedback):
+        assert head(fc.repo) == f1_end  # reset to the last green sha
+        assert not (fc.repo / "checkpoint.txt").exists()
+        return done()(fc, request, feedback)
+
+    second = ScriptedFeatures({"f2": [f2]})  # f1 must not run again
+    mgr_calls = []
+    hooks = make_hooks(second, make_features=lambda *a, **kw: mgr_calls.append(a))
+    resume_settings = settings.model_copy(update={"run_budget_s": 777})
+    out = runner.resume_run("r1", resume_settings, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                            hooks=hooks)
+    assert out.verdict == "full_green" and [c["id"] for c in second.calls] == ["f2"]
+    assert mgr_calls == []  # the Manager is not asked again
+    assert "Feature 2" in second.calls[0]["request"]
+    assert out.features[1].attempts == 2 and out.features[0].status == "done"
+    assert git(mini_repo, "rev-parse", "factory/r1") == out.final_sha
+    resume_events = events_of(out, "run_resume")
+    assert len(resume_events) == 1 and resume_events[0]["run_id"] == "r1"
+    assert load_state(run_dir).verdict == "full_green"
+    assert second.calls[0]["deadline"] - runner._now() <= 777  # fresh budget, counted from now
+
+
+def test_resume_gives_failed_feature_its_summary_as_feedback(mini_repo, settings, problem):
+    settings.retry_failed_features = False
+    go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [failed("edge case")]})))
+    second = ScriptedFeatures({"f2": [done()]})
+    out = runner.resume_run("r1", settings, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                            hooks=make_hooks(second))
+    assert second.calls[0]["feedback"] == "edge case" and out.verdict == "full_green"
+    assert len(second.calls) == 1
+
+
+def test_resume_unknown_run(settings):
+    with pytest.raises(FactoryError, match="nope"):
+        runner.resume_run("nope", settings, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                          hooks=make_hooks(ScriptedFeatures({})))
+
+
+def test_resume_reuses_answers(mini_repo, settings, problem):
+    q = [{"id": "q1", "question": "Which currency?", "default_assumption": "EUR", "blocking": True}]
+    with pytest.raises(KeyboardInterrupt):
+        go(problem, mini_repo, settings,
+           make_hooks(ScriptedFeatures({"f1": [raising(KeyboardInterrupt(), checkpoint=False)]})),
+           n=1, replies=[manager_json(1, q)])
+    second = ScriptedFeatures({"f1": [done()]})
+    runner.resume_run("r1", settings, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                      hooks=make_hooks(second))
+    assert "A (assumed): EUR" in second.calls[0]["request"]
+
+
+def test_stack_unknown_verdict(mini_repo, settings, problem):
+    def resolve(*a, **kw):
+        raise StackUnknown("no test command")
+
+    feats = ScriptedFeatures({})
+    hooks = make_hooks(feats, resolve=resolve, make_features=lambda *a, **kw: pytest.fail("manager must not run"))
+    out = go(problem, mini_repo, settings, hooks)
+    assert out.verdict == "stack_unknown" and out.features == [] and feats.calls == []
+    assert events_of(out, "run_end")[0]["verdict"] == "stack_unknown"
+    assert "stack_unknown" in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_other_stack_errors_propagate_as_error(mini_repo, settings, problem):
+    def resolve(*a, **kw):
+        raise FactoryError("proxy down")
+
+    with pytest.raises(FactoryError, match="proxy down"):
+        go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({}), resolve=resolve))
+    end = [e for e in RunLog(settings.runs_root / "r1" / "events.jsonl").read() if e["kind"] == "run_end"][0]
+    assert end["verdict"] == "error" and "proxy down" in end["error"]
+
+
+def test_zero_test_repo_proceeds(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats, base=baseline(passed=(), empty=True)), n=1)
+    assert out.verdict == "full_green" and len(feats.calls) == 1
+
+
+def test_run_budget_stops_before_next_feature(mini_repo, settings, problem, monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(runner, "_now", lambda: clock["t"])
+    settings.run_budget_s = 100
+
+    def f1(fc, request, feedback):
+        clock["t"] += 150  # the first feature eats the whole budget
+        return done()(fc, request, feedback)
+
+    feats = ScriptedFeatures({"f1": [f1], "f2": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert [c["id"] for c in feats.calls] == ["f1"]
+    assert feats.calls[0]["deadline"] == 100
+    assert [f.status for f in out.features] == ["done", "pending"]
+    assert out.verdict == "partial"
+    assert events_of(out, "budget_exceeded")
+
+
+def test_run_budget_skips_retry_pass(mini_repo, settings, problem, monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(runner, "_now", lambda: clock["t"])
+    settings.run_budget_s = 100
+
+    def f2(fc, request, feedback):
+        clock["t"] += 150
+        return failed()(fc, request, feedback)
+
+    feats = ScriptedFeatures({"f1": [done()], "f2": [f2]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert [c["id"] for c in feats.calls] == ["f1", "f2"] and out.verdict == "partial"
+
+
+def test_report_has_feature_table_and_branch(mini_repo, settings, problem):
+    def f1(fc, request, feedback):
+        fc.log.log("orchestrator", "secrets_found", feature="f1", hits=["app/config.py:3 (aws-key)"])
+        fc.log.log("orchestrator", "tests_wrong_reason", feature="f1", attempt=1,
+                   tests={"tests.test_x::test_a": "TypeError: bad setup"})
+        return done(approved=False)(fc, request, feedback)
+
+    q = [{"id": "q1", "question": "Which currency?", "default_assumption": "EUR", "blocking": False}]
+    feats = ScriptedFeatures({"f1": [f1], "f2": [failed("could not make it"), failed("still not")]})
+    base = baseline(passed=("tests.test_calc::test_add",), failed=("tests.test_calc::test_legacy",))
+    out = go(problem, mini_repo, settings, make_hooks(feats, base=base), replies=[manager_json(2, q)])
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert "# Run report: r1" in report
+    assert "Verdict: partial" in report
+    assert "factory/r1" in report and f"git -C {mini_repo} checkout factory/r1" in report
+    assert "| f1 | Feature 1 | done | 1 | 2/2 | 1/1 |" in report
+    assert "| f2 | Feature 2 | failed | 2 | 0/2 | 0/0 |" in report
+    assert "python-pytest" in report and "detected" in report
+    assert "Which currency?" in report and "EUR" in report and "assumed" in report
+    assert "tests.test_calc::test_legacy" in report  # known-failing baseline test
+    assert "app/config.py:3" in report  # secrets finding (file and line only)
+    assert "TypeError: bad setup" in report  # test quality, per feature
+    assert "## Usage" in report and "## Test quality" in report
+
+
+def test_final_status_snapshot_uses_team_export_and_prices(mini_repo, settings, problem, monkeypatch, tmp_path):
+    seen = []
+    real = runner.write_status
+
+    def spy(*args, **kwargs):
+        seen.append((args, kwargs))
+        return real(*args, **kwargs)
+
+    monkeypatch.setattr(runner, "write_status", spy)
+    settings.team_name = "team-y"
+    settings.status_export_path = tmp_path / "export" / "status.md"
+    settings.prices_per_mtok = {"planner": 1.5}
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert len(seen) == 1
+    args, kwargs = seen[0]
+    merged = dict(zip(["run_dir", "runs_root", "team", "export_path", "prices_per_mtok"], args)) | kwargs
+    assert merged == {"run_dir": out.paths.run_dir, "runs_root": settings.runs_root, "team": "team-y",
+                      "export_path": settings.status_export_path, "prices_per_mtok": {"planner": 1.5}}
+    status = json.loads((out.paths.run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["verdict"] == "full_green" and status["delivery_branch"] == "factory/r1"
+    assert status["commits"] == 1  # counted from the run copy's start sha
+    assert (tmp_path / "export" / "status.md").exists()
+
+
+def test_reporter_failure_never_changes_the_verdict(mini_repo, settings, problem, monkeypatch):
+    def boom(*a, **kw):
+        raise OSError("disk full")
+
+    monkeypatch.setattr(runner, "write_status", boom)
+    monkeypatch.setattr(runner, "_start_reporter", boom)
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1, start_reporter=True)
+    assert out.verdict == "full_green"
+    assert any(e["kind"] == "reporter_error" for e in events_of(out))
+
+
+def test_reporter_is_started_and_stopped(mini_repo, settings, problem, monkeypatch):
+    calls = []
+    proc = object()
+    monkeypatch.setattr(runner, "_start_reporter", lambda s, run_dir: calls.append(("start", run_dir)) or proc)
+    monkeypatch.setattr(runner, "_stop_reporter", lambda p: calls.append(("stop", p)))
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1, start_reporter=True)
+    assert calls == [("start", out.paths.run_dir), ("stop", proc)]
+
+
+def test_interrupt_leaves_checkpoint_and_running_state(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()], "f2": [raising(KeyboardInterrupt())]})
+    with pytest.raises(KeyboardInterrupt):
+        go(problem, mini_repo, settings, make_hooks(feats))
+    run_dir = settings.runs_root / "r1"
+    repo = run_dir / "repo"
+    assert (repo / "checkpoint.txt").exists() and not (repo / "junk.txt").exists()  # reset to the checkpoint
+    assert snapshot(repo)[1] == ""
+    st = load_state(run_dir)
+    assert [(f.id, f.status) for f in st.features] == [("f1", "done"), ("f2", "running")]
+    assert st.verdict == "error"
+    end = [e for e in RunLog(run_dir / "events.jsonl").read() if e["kind"] == "run_end"][0]
+    assert end["verdict"] == "error" and "KeyboardInterrupt" in end["error"]
+    assert (run_dir / "status.json").exists()  # the final status is written on the way out too
+    assert (run_dir / "report.md").exists()
+
+
+def test_exception_in_feature_logs_run_end_with_error_then_reraises(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [raising(RuntimeError("kaboom"), checkpoint=False)]})
+    with pytest.raises(RuntimeError, match="kaboom"):
+        go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    events = RunLog(settings.runs_root / "r1" / "events.jsonl").read()
+    end = [e for e in events if e["kind"] == "run_end"][0]
+    assert end["verdict"] == "error" and "RuntimeError: kaboom" in end["error"]
+
+
+def test_missing_problem_file_fails_before_any_run_dir(mini_repo, settings, tmp_path):
+    with pytest.raises(FactoryError, match="problem"):
+        runner.run_problem(tmp_path / "missing.md", str(mini_repo), settings, llm=FakeLLM({}),
+                           coder=FakeCoder([]), run_id="r1", start_reporter=False,
+                           hooks=make_hooks(ScriptedFeatures({})))
+    assert not (settings.runs_root / "r1").exists()
+
+
+def test_stages_are_reached_through_hooks_only():
+    # the stack resolver, Analyst and run_feature are imported lazily by _default_hooks, never at module level
+    assert not any(hasattr(runner, name) for name in ("resolve_stack", "run_feature", "build_context", "make_features"))

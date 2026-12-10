@@ -1,4 +1,5 @@
 import subprocess
+from pathlib import Path
 
 from factory import cli
 from factory.cli import parse_env_file
@@ -75,35 +76,121 @@ def test_cmd_proxy_missing_openrouter_key_warns(monkeypatch, tmp_path, capsys):
     assert "OPENROUTER_API_KEY" not in captured["env"]
 
 
+def _outcome(tmp_path, verdict, branch="factory/r1"):
+    from types import SimpleNamespace
+
+    paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md")
+    return SimpleNamespace(verdict=verdict, paths=paths, delivery_branch=branch)
+
+
 def test_run_command_prints_verdict_and_exit_codes(monkeypatch, tmp_path, capsys):
     from pathlib import Path
-    from types import SimpleNamespace
 
     seen = {}
 
-    def fake_pipeline(request, settings, **kw):
-        seen["request"], seen["coder"] = request, settings.coder
-        paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md")
-        return SimpleNamespace(verdict=seen["verdict"], paths=paths)
+    def fake_run_problem(problem, repo, settings, **kw):
+        seen.update(problem=problem, repo=repo, coder=settings.coder, kw=kw)
+        return _outcome(tmp_path, seen["verdict"])
 
-    monkeypatch.setattr(cli, "run_pipeline", fake_pipeline)
-    for verdict, code in [("full_green", 0), ("partial", 0), ("no_progress", 2), ("error", 1), ("baseline_red", 1)]:
+    monkeypatch.setattr(cli, "run_problem", fake_run_problem)
+    for verdict, code in [("full_green", 0), ("partial", 0), ("no_progress", 2), ("error", 1), ("stack_unknown", 1)]:
         seen["verdict"] = verdict
-        assert cli.main(["run", "--request", "req.md", "--coder", "aider"]) == code
+        assert cli.main(["run", "--problem", "req.md", "--coder", "aider"]) == code
         out = capsys.readouterr().out
-        assert f"verdict: {verdict}" in out and "report.md" in out
-    assert seen["request"] == Path("req.md") and seen["coder"] == "aider"
+        assert f"verdict: {verdict}" in out and "report.md" in out and "delivery branch: factory/r1" in out
+    assert seen["problem"] == Path("req.md") and seen["coder"] == "aider"
 
 
-def test_run_command_reports_factory_error(monkeypatch, capsys):
+def test_run_flags_reach_run_problem(monkeypatch, tmp_path):
+    from pathlib import Path
+
+    seen = {}
+
+    def fake_run_problem(problem, repo, settings, **kw):
+        seen.update(problem=problem, repo=repo, settings=settings, kw=kw)
+        return _outcome(tmp_path, "full_green")
+
+    monkeypatch.setattr(cli, "run_problem", fake_run_problem)
+    url = "https://github.com/acme/shop.git"
+    assert cli.main([
+        "run", "--problem", "p.md", "--repo", url, "--ref", "v2", "--stack", "node-jest", "--test-cmd",
+        'npm test -- --reporters "jest-junit"', "--coder", "aider", "--push", "--no-questions", "--run-id", "mine",
+        "--team", "team-z",
+    ]) == 0
+    s = seen["settings"]
+    assert seen["problem"] == Path("p.md") and seen["repo"] == url  # a URL is passed through untouched
+    assert seen["kw"] == {"ref": "v2", "run_id": "mine"}
+    assert s.stack == "node-jest" and s.test_cmd == ["npm", "test", "--", "--reporters", "jest-junit"]
+    assert s.coder == "aider" and s.push is True and s.ask_questions is False and s.team_name == "team-z"
+
+
+def test_run_defaults_leave_settings_alone(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(cli, "run_problem", lambda problem, repo, settings, **kw: (
+        seen.update(repo=repo, settings=settings, kw=kw), _outcome(tmp_path, "full_green"))[1])
+    assert cli.main(["run", "--request", "req.md"]) == 0  # --request is an alias of --problem
+    s = seen["settings"]
+    assert s.push is False and s.ask_questions is True and s.stack == "auto" and s.test_cmd == []
+    assert seen["kw"] == {"ref": None, "run_id": None}
+
+
+def test_resume_command(monkeypatch, tmp_path, capsys):
+    seen = {}
+
+    def fake_resume(run_id, settings, **kw):
+        seen["run_id"] = run_id
+        return _outcome(tmp_path, seen["verdict"], branch="")
+
+    monkeypatch.setattr(cli, "resume_run", fake_resume)
+    for verdict, code in [("full_green", 0), ("partial", 0), ("no_progress", 2), ("error", 1)]:
+        seen["verdict"] = verdict
+        assert cli.main(["resume", "20261210-120000-shop"]) == code
+        out = capsys.readouterr().out
+        assert f"verdict: {verdict}" in out and "delivery branch" not in out
+    assert seen["run_id"] == "20261210-120000-shop"
+
+
+def test_run_and_resume_report_factory_error(monkeypatch, capsys):
     from factory.errors import FactoryError
 
     def boom(*a, **kw):
         raise FactoryError("LiteLLM proxy not reachable")
 
-    monkeypatch.setattr(cli, "run_pipeline", boom)
-    assert cli.main(["run", "--request", "req.md"]) == 1
+    monkeypatch.setattr(cli, "run_problem", boom)
+    monkeypatch.setattr(cli, "resume_run", boom)
+    assert cli.main(["run", "--problem", "req.md"]) == 1
     assert "LiteLLM proxy not reachable" in capsys.readouterr().err
+    assert cli.main(["resume", "r1"]) == 1
+    assert "LiteLLM proxy not reachable" in capsys.readouterr().err
+
+
+def test_run_interrupt_exits_130_and_names_resume(monkeypatch, capsys):
+    def interrupted(*a, **kw):
+        raise KeyboardInterrupt
+
+    monkeypatch.setattr(cli, "run_problem", interrupted)
+    assert cli.main(["run", "--problem", "req.md"]) == 130
+    assert "factory resume" in capsys.readouterr().err
+
+
+def test_no_progress_exit_code_2(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "run_problem", lambda *a, **kw: _outcome(tmp_path, "no_progress", branch=""))
+    assert cli.main(["run", "--problem", "req.md"]) == 2
+    assert "no_progress" in capsys.readouterr().err
+    monkeypatch.setattr(cli, "run_problem", lambda *a, **kw: _outcome(tmp_path, "partial"))
+    assert cli.main(["run", "--problem", "req.md"]) == 0
+    assert capsys.readouterr().err == ""
+
+
+def test_run_repo_path_is_resolved_and_defaults_to_target_repo(monkeypatch, tmp_path):
+    seen = []
+    monkeypatch.setattr(cli, "run_problem", lambda problem, repo, settings, **kw: (
+        seen.append(repo), _outcome(tmp_path, "full_green"))[1])
+    other = tmp_path / "other repo"
+    assert cli.main(["run", "--problem", "req.md", "--repo", str(other)]) == 0
+    assert cli.main(["run", "--problem", "req.md"]) == 0
+    assert seen[0] == str(other.resolve())
+    assert Path(seen[1]) == (cli.ROOT / "workspace" / "tinydb")  # default from factory.toml, untouched
 
 
 def test_setup_runs_tests_with_test_timeout(monkeypatch, tmp_path):
@@ -123,31 +210,3 @@ def test_setup_runs_tests_with_test_timeout(monkeypatch, tmp_path):
     assert seen["timeout"] == 77
 
 
-def test_run_no_progress_prints_distinct_warning(monkeypatch, tmp_path, capsys):
-    from types import SimpleNamespace
-
-    paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md")
-    monkeypatch.setattr(cli, "run_pipeline", lambda *a, **kw: SimpleNamespace(verdict="no_progress", paths=paths))
-    assert cli.main(["run", "--request", "req.md"]) == 2
-    assert "no_progress" in capsys.readouterr().err
-    monkeypatch.setattr(cli, "run_pipeline", lambda *a, **kw: SimpleNamespace(verdict="partial", paths=paths))
-    assert cli.main(["run", "--request", "req.md"]) == 0
-    assert capsys.readouterr().err == ""
-
-
-def test_run_repo_overrides_target_repo_for_this_run(monkeypatch, tmp_path):
-    from types import SimpleNamespace
-
-    seen = []
-    paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md")
-
-    def fake_pipeline(request, settings, **kw):
-        seen.append(settings.target_repo)
-        return SimpleNamespace(verdict="full_green", paths=paths)
-
-    monkeypatch.setattr(cli, "run_pipeline", fake_pipeline)
-    other = tmp_path / "other repo"
-    assert cli.main(["run", "--request", "req.md", "--repo", str(other)]) == 0
-    assert cli.main(["run", "--request", "req.md"]) == 0
-    assert seen[0] == other.resolve()
-    assert seen[1] == (cli.ROOT / "workspace" / "tinydb")  # default from factory.toml, untouched

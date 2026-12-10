@@ -1,0 +1,56 @@
+"""Run state (`run_dir/state.json`): what `factory resume` needs to continue a run."""
+
+from pathlib import Path
+from typing import Literal
+
+from pydantic import BaseModel, ValidationError
+
+from factory.errors import FactoryError
+from factory.fsutil import write_atomic
+from factory.stacks import StackProfile
+
+STATE_FILE = "state.json"
+
+
+class FeatureState(BaseModel):
+    id: str
+    title: str
+    status: Literal["pending", "running", "done", "partial", "failed"] = "pending"
+    attempts: int = 0
+    start_sha: str | None = None
+    end_sha: str | None = None
+    new_passed: int = 0
+    new_total: int = 0
+    holdout_passed: int = 0
+    holdout_total: int = 0
+    reviewer_approved: bool | None = None
+    summary: str = ""
+
+
+class RunState(BaseModel):
+    run_id: str
+    problem_path: str
+    repo_source: str
+    pristine: str
+    url: str | None
+    ref: str | None
+    profile: StackProfile | None = None
+    start_sha: str = ""
+    last_green_sha: str = ""
+    delivery_branch: str = ""
+    features: list[FeatureState] = []
+    verdict: str | None = None
+
+
+def load_state(run_dir: Path) -> RunState:
+    path = Path(run_dir) / STATE_FILE
+    try:
+        return RunState.model_validate_json(path.read_text(encoding="utf-8"))
+    except OSError as exc:
+        raise FactoryError(f"cannot read {path}: {exc}") from exc
+    except (ValidationError, ValueError) as exc:
+        raise FactoryError(f"{path} is not a valid run state: {exc}") from exc
+
+
+def save_state(run_dir: Path, state: RunState) -> None:
+    write_atomic(Path(run_dir) / STATE_FILE, state.model_dump_json(indent=2))

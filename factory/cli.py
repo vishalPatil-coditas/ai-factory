@@ -1,8 +1,9 @@
-"""Command line entry point: `factory setup`, `proxy`, `run`, `eval`, `ui`."""
+"""Command line entry point: `factory setup`, `proxy`, `run`, `resume`, `eval`, `ui`."""
 
 import argparse
 import os
 import re
+import shlex
 import shutil
 import subprocess
 import sys
@@ -12,16 +13,13 @@ from urllib.parse import urlparse
 from factory.coders.base import child_env
 from factory.config import load_settings
 from factory.errors import FactoryError
+from factory.intake import is_url
+from factory.runner import resume_run, run_problem
 from factory.stacks import BUILTIN, render_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
 TINYDB_URL = "https://github.com/msiemens/tinydb"
 TINYDB_TAG = "v4.9.0"
-
-
-def run_pipeline(*args, **kwargs):
-    """Removed with the trial's single-request pipeline; the v2 run arrives in Task 11."""
-    raise NotImplementedError("run_pipeline was replaced by orchestrator.run_feature; the v2 run arrives in Task 11")
 
 
 def parse_env_file(path: Path) -> dict[str, str]:
@@ -138,27 +136,55 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         return 0
 
 
-def cmd_run(args: argparse.Namespace) -> int:
-    settings = load_settings(ROOT / "factory.toml")
-    if args.coder:
-        settings.coder = args.coder  # this run only; factory.toml is untouched
-    if args.repo:
-        settings.target_repo = Path(args.repo).resolve()  # this run only; a relative path means the cwd
-    try:
-        outcome = run_pipeline(Path(args.request), settings)
-    except FactoryError as exc:
-        print(f"error: {exc}", file=sys.stderr)
-        return 1
-    except Exception as exc:  # the run log and report already record the failure
-        print(f"error: run failed: {type(exc).__name__}: {exc}", file=sys.stderr)
-        return 1
+def _print_outcome(outcome) -> int:
     print(f"verdict: {outcome.verdict}")
     print(f"run dir: {outcome.paths.run_dir}")
     print(f"report: {outcome.paths.report}")
+    if outcome.delivery_branch:
+        print(f"delivery branch: {outcome.delivery_branch}")
     if outcome.verdict == "no_progress":
         print("warning: no_progress: the coder made no verified progress; nothing was delivered", file=sys.stderr)
         return 2
     return 0 if outcome.verdict in ("full_green", "partial") else 1
+
+
+def _guarded(fn) -> int:
+    try:
+        return _print_outcome(fn())
+    except FactoryError as exc:
+        print(f"error: {exc}", file=sys.stderr)
+        return 1
+    except KeyboardInterrupt:  # state.json keeps the run resumable
+        print("interrupted: continue with `factory resume <run id>` (the run folder name)", file=sys.stderr)
+        return 130
+    except Exception as exc:  # the run log and report already record the failure
+        print(f"error: run failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        return 1
+
+
+def cmd_run(args: argparse.Namespace) -> int:
+    settings = load_settings(ROOT / "factory.toml")
+    if args.coder:
+        settings.coder = args.coder  # this run only; factory.toml is untouched
+    if args.stack:
+        settings.stack = args.stack
+    if args.test_cmd:
+        settings.test_cmd = shlex.split(args.test_cmd)
+    if args.push:
+        settings.push = True
+    if args.no_questions:
+        settings.ask_questions = False
+    if args.team:
+        settings.team_name = args.team
+    source = args.repo or str(settings.target_repo)
+    if not is_url(source):
+        source = str(Path(source).resolve())  # a relative path means the cwd
+    return _guarded(lambda: run_problem(Path(args.problem), source, settings, ref=args.ref, run_id=args.run_id))
+
+
+def cmd_resume(args: argparse.Namespace) -> int:
+    settings = load_settings(ROOT / "factory.toml")
+    return _guarded(lambda: resume_run(args.run_id, settings))
 
 
 def cmd_eval(args: argparse.Namespace) -> int:
@@ -195,11 +221,22 @@ def main(argv: list[str] | None = None) -> int:
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("setup", help="clone TinyDB v4.9.0 and run its test suite").set_defaults(func=cmd_setup)
     sub.add_parser("proxy", help="run the LiteLLM proxy in the foreground").set_defaults(func=cmd_proxy)
-    run = sub.add_parser("run", help="run the pipeline on a feature request")
-    run.add_argument("--request", required=True, help="path to the request markdown file")
+    run = sub.add_parser("run", help="turn a problem statement into features and build them in a repo")
+    run.add_argument("--problem", "--request", dest="problem", required=True,
+                     help="path to the problem statement (markdown); --request is an alias")
+    run.add_argument("--repo", help="git URL or local path (default: target_repo in factory.toml)")
+    run.add_argument("--ref", help="branch, tag or sha to start from")
+    run.add_argument("--stack", help="stack profile name (default: detect)")
+    run.add_argument("--test-cmd", help='test command, e.g. "npm test"; use {junit} for the JUnit report path')
     run.add_argument("--coder", choices=["openhands", "aider"], help="override the coder for this run")
-    run.add_argument("--repo", help="target repo for this run (overrides target_repo in factory.toml)")
+    run.add_argument("--push", action="store_true", help="push factory/<run_id> to the repo URL after each feature")
+    run.add_argument("--no-questions", action="store_true", help="do not wait for answers; use the assumptions")
+    run.add_argument("--run-id", help="name of the run folder (default: timestamp and problem file name)")
+    run.add_argument("--team", help="team name for the status report")
     run.set_defaults(func=cmd_run)
+    res = sub.add_parser("resume", help="continue a stopped run from its last green commit")
+    res.add_argument("run_id")
+    res.set_defaults(func=cmd_resume)
     ev = sub.add_parser("eval", help="run the eval requests and score them with the hidden tests")
     ev.add_argument("--only", nargs="+", metavar="STEM", help="run only these request stems, e.g. 01-pluck")
     ev.set_defaults(func=cmd_eval)

@@ -1,5 +1,6 @@
 """Git plumbing for run workspaces: clone, commit, reset, diff, snapshot."""
 
+import os
 import subprocess
 from dataclasses import dataclass
 from datetime import datetime
@@ -17,17 +18,30 @@ class RunPaths:
     report: Path
     plan: Path
     context: Path
+    state: Path | None = None
+    problem: Path | None = None
+    features: Path | None = None
+    rules: Path | None = None
+
+    def __post_init__(self) -> None:
+        # derived from run_dir unless given, so older positional constructions keep working
+        self.state = self.state or self.run_dir / "state.json"
+        self.problem = self.problem or self.run_dir / "problem.md"
+        self.features = self.features or self.run_dir / "features.json"
+        self.rules = self.rules or self.run_dir / "RULES.md"
 
 
 _RUN_EXCLUDES = ("__pycache__/", "*.pyc", "*.pyo", ".pytest_cache/")
 
 
-def _git(cwd: Path, *args: str) -> str:
+def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
+    """Run git; `env` entries are added to the inherited environment."""
     cmd = ["git", *args]
     try:
         result = subprocess.run(
             cmd,
             cwd=cwd,
+            env={**os.environ, **env} if env else None,
             check=True,
             capture_output=True,
             text=True,
@@ -57,9 +71,15 @@ def create_run(src_repo: Path, runs_root: Path, run_id: str) -> RunPaths:
     exclude.parent.mkdir(parents=True, exist_ok=True)
     with exclude.open("a", encoding="utf-8", newline="\n") as f:
         f.write("\n" + "\n".join(_RUN_EXCLUDES) + "\n")
+    return run_paths(run_dir)
+
+
+def run_paths(run_dir: Path) -> RunPaths:
+    """The standard file layout of a run directory (nothing is created)."""
+    run_dir = Path(run_dir)
     return RunPaths(
         run_dir=run_dir,
-        repo=repo,
+        repo=run_dir / "repo",
         events=run_dir / "events.jsonl",
         status=run_dir / "status.json",
         report=run_dir / "report.md",

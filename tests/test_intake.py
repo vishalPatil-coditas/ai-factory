@@ -200,3 +200,100 @@ def test_push_branch_to_file_url(mini_repo, tmp_path):
 def test_push_branch_failure_raises(mini_repo, tmp_path):
     with pytest.raises(FactoryError):
         push_branch(mini_repo, (tmp_path / "nope.git").as_uri(), "factory/x")
+
+
+def test_existing_clone_prefers_origin_ref_over_stale_local_branch(mini_repo, tmp_path):
+    url = mini_repo.as_uri()
+    ws = tmp_path / "workspace"
+    first = resolve_repo(url, ws)
+    stale = head(first.path)
+    git(first.path, "branch", "topic", stale)  # a stale local branch in the workspace clone
+    git(mini_repo, "checkout", "-b", "topic")
+    topic_sha = commit_file(mini_repo, "topic.py")
+
+    p = resolve_repo(url, ws, ref="topic")
+    assert head(p.path) == topic_sha != stale
+
+
+def test_existing_clone_without_ref_follows_origin_head(mini_repo, tmp_path):
+    url = mini_repo.as_uri()
+    ws = tmp_path / "workspace"
+    first = resolve_repo(url, ws)
+    new_sha = commit_file(mini_repo, "later.py")
+    assert head(first.path) != new_sha
+
+    again = resolve_repo(url, ws)
+    assert head(again.path) == new_sha  # never stale
+    assert (again.path / "later.py").exists()
+
+
+def test_existing_clone_with_other_remote_is_a_slug_collision(tmp_path, mini_repo):
+    one = tmp_path / "one" / "acme" / "shop"
+    two = tmp_path / "two" / "acme" / "shop"
+    for dest in (one, two):
+        dest.parent.mkdir(parents=True)
+        git(tmp_path, "clone", str(mini_repo), str(dest))
+    ws = tmp_path / "workspace"
+    assert repo_slug(one.as_uri()) == repo_slug(two.as_uri())
+    resolve_repo(one.as_uri(), ws)
+    with pytest.raises(FactoryError) as err:
+        resolve_repo(two.as_uri(), ws)
+    assert one.as_uri() in str(err.value) and two.as_uri() in str(err.value)
+    resolve_repo(one.as_uri(), ws)  # the same source is fine
+
+
+def test_slug_collision_check_ignores_trailing_slash_and_git_suffix(mini_repo, tmp_path):
+    ws = tmp_path / "workspace"
+    url = mini_repo.as_uri()
+    resolve_repo(url, ws)
+    resolve_repo(url + "/", ws)
+
+
+def test_local_repo_with_ref_must_be_clean(mini_repo, tmp_path):
+    first = head(mini_repo)
+    commit_file(mini_repo, "later.py")
+    later = head(mini_repo)
+    (mini_repo / "calc.py").write_text("# local edit\n", encoding="utf-8", newline="\n")
+    with pytest.raises(FactoryError, match="uncommitted"):
+        resolve_repo(str(mini_repo), tmp_path / "workspace", ref=first)
+    assert head(mini_repo) == later  # no checkout happened
+    assert (mini_repo / "calc.py").read_text(encoding="utf-8") == "# local edit\n"
+    # without --ref a dirty local repo is accepted as is
+    assert resolve_repo(str(mini_repo), tmp_path / "workspace").path == mini_repo
+
+
+def test_git_never_prompts_for_credentials(mini_repo, tmp_path, monkeypatch):
+    from factory import intake
+
+    url = mini_repo.as_uri()
+    seen = []
+
+    def spy(cwd, *args, env=None):
+        seen.append((args[0], env))
+        return url + "\n" if args[:2] == ("remote", "get-url") else ""
+
+    monkeypatch.setattr(intake, "_git", spy)
+    ws = tmp_path / "workspace"
+    resolve_repo(url, ws)  # clone
+    (ws / repo_slug(url) / ".git").mkdir(parents=True)
+    resolve_repo(url, ws)  # fetch
+    push_branch(mini_repo, url, "factory/x")
+    by_cmd = {cmd: env for cmd, env in seen if cmd in ("clone", "fetch", "push")}
+    assert set(by_cmd) == {"clone", "fetch", "push"}
+    assert all(env == {"GIT_TERMINAL_PROMPT": "0"} for env in by_cmd.values())
+
+
+def test_workspace_git_merges_env(monkeypatch, tmp_path):
+    from factory import workspace
+
+    seen = {}
+
+    def fake_run(cmd, **kw):
+        seen.update(kw)
+        return subprocess.CompletedProcess(cmd, 0, stdout="", stderr="")
+
+    monkeypatch.setattr(workspace.subprocess, "run", fake_run)
+    workspace._git(tmp_path, "status")
+    assert seen["env"] is None
+    workspace._git(tmp_path, "status", env={"GIT_TERMINAL_PROMPT": "0"})
+    assert seen["env"]["GIT_TERMINAL_PROMPT"] == "0" and len(seen["env"]) > 1  # inherited env kept
