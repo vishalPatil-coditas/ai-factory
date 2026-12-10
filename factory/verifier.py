@@ -1,13 +1,14 @@
 """The Verifier: the only thing in the factory that decides pass/fail.
 
-It never trusts pytest's console output. Test outcomes come from the junit XML;
-a missing or empty junit file, an unexpected exit code, a timeout, or a command
-that cannot start all count as `crashed`, which is never green.
+It never trusts a runner's console output. Test outcomes come from JUnit XML; a missing or
+empty report, an unexpected exit code, a timeout, or a command that cannot start all count as
+`crashed`, which is never green. What to run, where the report lands, which files are protected
+and which failures mean "feature missing" all come from a StackProfile (factory/stacks.py).
 """
 
-import fnmatch
 import os
 import re
+import shutil
 import subprocess
 import sys
 import tomllib
@@ -16,32 +17,29 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from factory.errors import FactoryError
-from factory.stacks import get_profile, render_cmd
+from factory.stacks import (
+    BUILTIN,
+    StackProfile,
+    is_artifact,
+    is_protected_path,
+    render_cmd,
+    render_env,
+)
 from factory.workspace import _git, changed_files, diff_text
 
 OUTPUT_TAIL_CHARS = 8000
-_OK_EXIT_CODES = {0, 1}  # 0 = all passed, 1 = some tests failed; anything else is a crash
-
-_PROTECTED_BASENAMES = (
-    "test_*.py",
-    "*_test.py",
-    "conftest.py",
-    "pytest.ini",
-    "tox.ini",
-    "setup.cfg",
-)
-_PROTECTED_DIRS = ("tests", "test", "testing")
-_SKIP_PATTERN = re.compile(r"pytest\.mark\.skip|pytest\.mark\.xfail|pytest\.skip\(|@unittest\.skip")
+DETAIL_MAX_CHARS = 600
 
 
 @dataclass
 class TestResult:
-    """Outcome of one pytest run.
+    """Outcome of one test run.
 
     Test ids are `f"{classname}::{name}"` taken from the junit `<testcase>` element
-    (e.g. `tests.test_calc::test_add`); they are stable and unique per test.
+    (e.g. `tests.test_calc::test_add`); they are stable and unique per test. A testcase without
+    `classname` uses its `file` attribute, else its testsuite's name.
     A testcase with `<failure>` or `<error>` is in `failed`; one with only `<skipped>`
-    is in neither set.
+    is in neither set. `empty` means the runner reported "no tests" (not a crash, no ids).
     """
 
     __test__ = False  # not a pytest test class, despite the name
@@ -51,10 +49,19 @@ class TestResult:
     crashed: bool
     output: str
     failures: dict[str, str] = field(default_factory=dict)  # failed test id -> "<ExceptionType>: <message>"
+    empty: bool = False
 
     @property
     def all_green(self) -> bool:
         return not self.crashed and not self.failed
+
+    @property
+    def ids(self) -> set[str]:
+        return self.passed | self.failed
+
+    def green_except(self, known_failing: set[str]) -> bool:
+        """Green once failures that already failed at baseline are ignored."""
+        return not self.crashed and self.failed <= known_failing
 
 
 def _child_env() -> dict[str, str]:
@@ -81,75 +88,170 @@ def _failure_detail(element: ET.Element) -> str:
     element text is always `path:line: <ExceptionType>`, so the type is taken from there.
     Errors raised while setting up a fixture are tagged `SetupError` so they never look like
     a missing feature; teardown errors are tagged `TeardownError` for the same reason.
+    Other runners put the type in a `type` attribute and the message in `message` or in the text
+    (jest has only text); a runner that gives a bare message (gotestsum: "Failed") has its first
+    text lines appended so the classifier sees the assertion text.
     """
     text = (element.text or "").strip()
+    lines = [line.strip() for line in text.splitlines() if line.strip()]
     message = element.get("message")
     if message is None:
-        message = text.splitlines()[0] if text else ""
+        message = lines[0] if lines else ""
     message = message.strip()
-    match = _LOCATION_TYPE.search(text.splitlines()[-1]) if text else None
-    exc_type = match.group(1) if match else ""
     if message.startswith(_SETUP_PREFIX):
         return f"SetupError: {message}"
     if message.startswith(_TEARDOWN_PREFIX):
         return f"TeardownError: {message}"
-    if exc_type and not message.startswith(f"{exc_type}:"):
-        return f"{exc_type}: {message}"
-    return message
+    declared_type = (element.get("type") or "").strip()
+    match = _LOCATION_TYPE.search(text.splitlines()[-1]) if text and not declared_type else None
+    if match:  # pytest
+        exc_type = match.group(1)
+        return message if message.startswith(f"{exc_type}:") else f"{exc_type}: {message}"
+    detail = message
+    if declared_type and not message.startswith(declared_type):
+        detail = f"{declared_type}: {message}" if message else declared_type
+    if not declared_type and lines and message not in text:
+        detail = "\n".join([detail, *lines[:3]])
+    return detail[:DETAIL_MAX_CHARS]
 
 
-def _parse_junit(junit_path: Path) -> tuple[set[str], set[str], dict[str, str]]:
-    root = ET.parse(junit_path).getroot()
+def _walk_cases(element: ET.Element, suite_name: str, out: list[tuple[ET.Element, str]]) -> None:
+    for child in element:
+        if child.tag == "testsuite":
+            _walk_cases(child, child.get("name", ""), out)
+        elif child.tag == "testcase":
+            out.append((child, suite_name))
+        else:
+            _walk_cases(child, suite_name, out)
+
+
+def parse_junit_files(paths: list[Path]) -> tuple[set[str], set[str], dict[str, str]]:
+    """Merge the testcases of every report into (passed, failed, failure details).
+
+    Raises ET.ParseError on a malformed file. A test that failed anywhere is failed.
+    """
     passed: set[str] = set()
     failed: set[str] = set()
     failures: dict[str, str] = {}
-    for case in root.iter("testcase"):
-        test_id = f"{case.get('classname', '')}::{case.get('name', '')}"
-        problem = case.find("failure")
-        if problem is None:
-            problem = case.find("error")
-        if problem is not None:
-            failed.add(test_id)
-            failures[test_id] = _failure_detail(problem)
-        elif case.find("skipped") is not None:
-            continue
-        else:
-            passed.add(test_id)
+    for path in paths:
+        root = ET.parse(path).getroot()
+        cases: list[tuple[ET.Element, str]] = []
+        _walk_cases(root, root.get("name", "") if root.tag == "testsuite" else "", cases)
+        for case, suite_name in cases:
+            owner = case.get("classname") or case.get("file") or suite_name
+            test_id = f"{owner}::{case.get('name', '')}"
+            problem = case.find("failure")
+            if problem is None:
+                problem = case.find("error")
+            if problem is not None:
+                failed.add(test_id)
+                failures[test_id] = _failure_detail(problem)
+            elif case.find("skipped") is not None:
+                continue
+            else:
+                passed.add(test_id)
+    passed -= failed
     return passed, failed, failures
 
 
-_RIGHT_REASON_TYPES = {
-    "AttributeError", "ImportError", "ModuleNotFoundError", "NameError", "NotImplementedError", "AssertionError",
-}
-_SIGNATURE_HINTS = ("unexpected keyword argument", "positional argument", "required positional", "takes ", "missing ")
-
-
-def failed_for_right_reason(detail: str) -> bool:
+def failed_for_right_reason(detail: str, profile: StackProfile) -> bool:
     """True if a new test's failure looks like "the feature is missing", not "the test is broken".
 
-    `detail` is `"<ExceptionType>: <message>"` as recorded in `TestResult.failures`.
+    `detail` is `"<ExceptionType>: <message>"` as recorded in `TestResult.failures`; the profile's
+    `right_reason` regexes decide.
     """
-    if "DID NOT RAISE" in detail:
-        return True
-    exc_type, _, message = detail.partition(":")
-    exc_type = exc_type.strip().rsplit(".", 1)[-1]
-    if exc_type in _RIGHT_REASON_TYPES:
-        return True
-    return exc_type == "TypeError" and any(hint in message for hint in _SIGNATURE_HINTS)
+    return any(re.search(pattern, detail) for pattern in profile.right_reason)
 
 
-def base_test_cmd(settings) -> list[str]:
-    """The pytest command without its junit flag (`run_tests` appends it): the `test_cmd` override if
-    set, else the python-pytest profile's. Stopgap until the loop reads the stack profile."""
-    tokens = settings.test_cmd or get_profile("python-pytest").test_cmd[:-1]
-    return render_cmd(tokens, Path("."), Path("."), sys.executable)
+def _basenames(files: list[str]) -> list[str]:
+    return [PurePosixPath(f.replace("\\", "/")).name for f in files]
 
 
-def run_tests(repo: Path, test_cmd: list[str], junit_path: Path, timeout_s: int = 900) -> TestResult:
-    junit_path = Path(junit_path)
+def _names_file(text: str, basenames: list[str]) -> bool:
+    return any(re.search(rf"(?<![\w.-]){re.escape(name)}(?![\w])", text) for name in basenames)
+
+
+def compile_crash_right_reason(output: str, new_files: list[str], profile: StackProfile) -> bool:
+    """True if a crashed run is "red for the right reason": the build broke on the new test files.
+
+    Needs at least one output line matching `profile.compile_error`, and every such line (or one of
+    the 2 lines before it) must name a basename from `new_files`. Anything else is a broken build
+    in code that is not the Test Writer's, or a runtime suite failure (jest's "Test suite failed to
+    run" also appears for those).
+    """
+    if not profile.compile_error:
+        return False
+    names = _basenames(new_files)
+    lines = output.splitlines()
+    hits = [i for i, line in enumerate(lines) if any(re.search(p, line) for p in profile.compile_error)]
+    if not hits:
+        return False
+    return all(_names_file("\n".join(lines[max(0, i - 2): i + 1]), names) for i in hits)
+
+
+_SYMBOL_PATTERNS = [
+    r"symbol:\s+(?:method|class|variable|constructor|interface|enum)\s+(\w+)",  # javac
+    r"package ([\w.]+) does not exist",  # javac
+    r"Property '(\w+)' does not exist",  # tsc
+    r"Cannot find name '(\w+)'",  # tsc
+    r"has no exported member '(\w+)'",  # tsc
+    r"Cannot find module '([^']+)'",  # tsc, jest
+    r"undefined: ([\w.]+)",  # go
+    r"has no field or method (\w+)",  # go
+    r"The name '(\w+)' does not exist",  # C#
+    r"does not contain a definition for '(\w+)'",  # C#
+    r"The type or namespace name '(\w+)' could not be found",  # C#
+    r"cannot find (?:function|value|type|macro|struct|trait) `(\w+)`",  # rust
+    r"no (?:method|function or associated item) named `(\w+)`",  # rust
+    r"use of undeclared (?:type|crate or module) `(\w+)`",  # rust
+]
+
+
+def missing_symbols(output: str, profile: StackProfile) -> list[str]:
+    """Names the compiler says do not exist, in first-seen order (feedback for a hold-out that does not build)."""
+    if not profile.compile_error:
+        return []
+    found: list[tuple[int, str]] = []
+    for pattern in _SYMBOL_PATTERNS:
+        found.extend((m.start(), m.group(1)) for m in re.finditer(pattern, output))
+    names: list[str] = []
+    for _, name in sorted(found):
+        if name not in names:
+            names.append(name)
+    return names
+
+
+def _resolve_argv0(argv0: str, repo: Path) -> str:
+    """Resolve the executable like a shell would, but against the repo: subprocess resolves relative
+    executables against the parent's cwd on Windows, and `npx`/`npm` are `.cmd` shims there."""
+    if os.sep in argv0 or "/" in argv0 or argv0.startswith("."):
+        path = Path(argv0)
+        return shutil.which(str(path if path.is_absolute() else repo / path)) or argv0
+    if sys.platform == "win32":  # wrappers such as gradlew.bat sit in the repo, not on PATH
+        in_repo = shutil.which(argv0, path=str(repo))
+        if in_repo:
+            return in_repo
+    return shutil.which(argv0) or argv0
+
+
+def run_tests(
+    repo: Path, profile: StackProfile, junit_path: Path, timeout_s: int = 900, python: str = sys.executable
+) -> TestResult:
+    repo, junit_path = Path(repo), Path(junit_path)
     junit_path.parent.mkdir(parents=True, exist_ok=True)
-    junit_path.unlink(missing_ok=True)  # a stale file must never be mistaken for this run's
-    cmd = [*test_cmd, f"--junitxml={junit_path}"]
+    try:
+        junit_path.unlink(missing_ok=True)  # a stale file must never be mistaken for this run's
+        if profile.junit_glob:
+            for stale in repo.glob(profile.junit_glob):
+                stale.unlink()
+    except OSError as exc:
+        return _crash(f"[verifier] cannot delete a stale test report: {exc}")
+    cmd = render_cmd(profile.test_cmd, junit_path, junit_path.parent, python)
+    if not cmd:
+        return _crash("[verifier] the profile has an empty test command")
+    cmd[0] = _resolve_argv0(cmd[0], repo)
+    env = _child_env()
+    env.update(render_env(profile.test_env, junit_path, junit_path.parent, python))
     try:
         proc = subprocess.run(
             cmd,
@@ -160,7 +262,7 @@ def run_tests(repo: Path, test_cmd: list[str], junit_path: Path, timeout_s: int 
             errors="replace",
             timeout=timeout_s,
             check=False,
-            env=_child_env(),
+            env=env,
         )
     except subprocess.TimeoutExpired as exc:
         partial = exc.stdout or ""
@@ -171,18 +273,22 @@ def run_tests(repo: Path, test_cmd: list[str], junit_path: Path, timeout_s: int 
         return _crash(f"[verifier] cannot run test command {cmd}: {exc}")
 
     output = _tail((proc.stdout or "") + (proc.stderr or ""))
-    if proc.returncode not in _OK_EXIT_CODES:
+    if proc.returncode in profile.empty_exit_codes:
+        return TestResult(set(), set(), False, output, empty=True)
+    if proc.returncode not in profile.ok_exit_codes:
         return TestResult(set(), set(), True, output)
-    if not junit_path.exists() or junit_path.stat().st_size == 0:
+    reports = sorted(repo.glob(profile.junit_glob)) if profile.junit_glob else [junit_path]
+    reports = [r for r in reports if r.is_file() and r.stat().st_size > 0]
+    if not reports:
         return TestResult(set(), set(), True, output)
     try:
-        passed, failed, failures = _parse_junit(junit_path)
-    except ET.ParseError:
+        passed, failed, failures = parse_junit_files(reports)
+    except (ET.ParseError, OSError):
         return TestResult(set(), set(), True, output)
-    # exit 1 means pytest saw failures; if junit shows none, the report is not to be trusted
-    if proc.returncode == 1 and not failed:
+    # a non-zero exit means the runner saw failures; if junit shows none, the report is not to be trusted
+    if proc.returncode != 0 and not failed:
         return TestResult(passed, failed, True, output, failures)
-    return TestResult(passed, failed, False, output, failures)
+    return TestResult(passed, failed, False, output, failures, empty=not passed and not failed)
 
 
 def run_lint(repo: Path, lint_cmd: list[str]) -> tuple[bool, str]:
@@ -208,16 +314,9 @@ def run_lint(repo: Path, lint_cmd: list[str]) -> tuple[bool, str]:
 
 
 def is_build_artifact(path: str) -> bool:
-    """Interpreter byproducts (`__pycache__/`, `*.pyc`, `*.pyo`) that pytest leaves in the repo."""
-    posix = PurePosixPath(path.replace("\\", "/"))
-    return "__pycache__" in posix.parts or posix.suffix in (".pyc", ".pyo")
-
-
-def _is_protected_path(path: str) -> bool:
-    posix = PurePosixPath(path)
-    if any(part in _PROTECTED_DIRS for part in posix.parts[:-1]):
-        return True
-    return any(fnmatch.fnmatchcase(posix.name, pattern) for pattern in _PROTECTED_BASENAMES)
+    """Interpreter byproducts (`__pycache__/`, `*.pyc`, `*.pyo`) that pytest leaves in the repo.
+    For callers without a profile; with one, use `stacks.is_artifact`."""
+    return is_artifact(BUILTIN["python-pytest"], path)
 
 
 def _file_diffs(diff: str) -> dict[str, list[str]]:
@@ -257,33 +356,37 @@ def _pytest_config_changed(repo: Path, base: str, path: str) -> bool:
         return True  # cannot prove the pytest config is unchanged
 
 
-def protected_violations(repo: Path, base: str) -> list[str]:
+def protected_violations(repo: Path, base: str, profile: StackProfile) -> list[str]:
     violations: list[str] = []
-    changed = [p for p in changed_files(repo, base) if not is_build_artifact(p)]
+    changed = [p for p in changed_files(repo, base) if not is_artifact(profile, p)]
     for path in changed:
-        if _is_protected_path(path):
+        if is_protected_path(profile, path):
             violations.append(f"protected file changed: {path}")
 
-    for path in changed:
-        if PurePosixPath(path).name == "pyproject.toml" and _pytest_config_changed(repo, base, path):
-            violations.append(f"pytest configuration changed in {path}")
+    if profile.name == "python-pytest":
+        for path in changed:
+            if PurePosixPath(path).name == "pyproject.toml" and _pytest_config_changed(repo, base, path):
+                violations.append(f"pytest configuration changed in {path}")
 
-    violations.extend(added_skip_markers(repo, base))
+    violations.extend(added_skip_markers(repo, base, profile))
     return violations
 
 
-def added_skip_markers(repo: Path, base: str) -> list[str]:
+def added_skip_markers(repo: Path, base: str, profile: StackProfile) -> list[str]:
     """One message per added line (vs `base`) that adds a skip/xfail marker."""
+    skip = re.compile(profile.skip_pattern)
     found: list[str] = []
     for path, lines in _file_diffs(diff_text(repo, base)).items():
         for line in lines:
-            if line.startswith("+") and not line.startswith("+++") and _SKIP_PATTERN.search(line):
+            if line.startswith("+") and not line.startswith("+++") and skip.search(line):
                 found.append(f"skip/xfail marker added in {path}: {line[1:].strip()}")
     return found
 
 
 def summarize_failures(result: TestResult, max_chars: int = 4000) -> str:
     head = ""
+    if result.empty:
+        head += "The runner found no tests.\n"
     if result.crashed:
         head += "Test run crashed (no usable test report).\n"
     if result.failed:

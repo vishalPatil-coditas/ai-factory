@@ -1,21 +1,27 @@
+import shutil
 import subprocess
 import sys
 from pathlib import Path
 
-from factory import workspace
+from factory import verifier, workspace
 import pytest
 
+from factory.stacks import BUILTIN, with_test_cmd
 from factory.verifier import (
     TestResult,
+    added_skip_markers,
+    compile_crash_right_reason,
     failed_for_right_reason,
     is_build_artifact,
+    missing_symbols,
+    parse_junit_files,
     protected_violations,
     run_lint,
     run_tests,
     summarize_failures,
 )
 
-PYTEST = [sys.executable, "-m", "pytest", "-q", "-p", "no:cacheprovider"]
+PYTEST = BUILTIN["python-pytest"]
 
 
 def _run(repo: Path, tmp_path: Path) -> TestResult:
@@ -52,15 +58,19 @@ def test_run_tests_conftest_crash_is_red(mini_repo, tmp_path):
     assert not result.all_green
 
 
-def test_run_tests_no_tests_collected_is_crashed(mini_repo, tmp_path):
+def test_run_tests_no_tests_collected_is_empty(mini_repo, tmp_path):
+    # v2 (spec 5.2.3): pytest exit 5 ("no tests") is an empty baseline, not a crash
     (mini_repo / "tests" / "test_calc.py").unlink()
     result = _run(mini_repo, tmp_path)
-    assert result.crashed
-    assert not result.all_green
+    assert result.empty
+    assert not result.crashed
+    assert result.ids == set()
 
 
 def test_run_tests_missing_command_is_crashed(mini_repo, tmp_path):
-    result = run_tests(mini_repo, ["definitely-not-a-real-command-xyz"], tmp_path / "junit.xml")
+    result = run_tests(
+        mini_repo, with_test_cmd(PYTEST, ["definitely-not-a-real-command-xyz"]), tmp_path / "junit.xml"
+    )
     assert result.crashed
     assert not result.all_green
 
@@ -105,7 +115,7 @@ def test_run_tests_keeps_only_output_tail(mini_repo, tmp_path):
     (mini_repo / "tests" / "test_calc.py").write_text(
         "def test_noisy():\n    print('x' * 20000)\n    assert False\n", encoding="utf-8"
     )
-    result = run_tests(mini_repo, [*PYTEST, "-s"], tmp_path / "junit.xml")
+    result = run_tests(mini_repo, with_test_cmd(PYTEST, [*PYTEST.test_cmd, "-s"]), tmp_path / "junit.xml")
     assert len(result.output) <= 8000
     assert not result.all_green
 
@@ -124,7 +134,7 @@ def test_protected_edit_existing_test(mini_repo):
     base = workspace.head(mini_repo)
     path = mini_repo / "tests" / "test_calc.py"
     path.write_text(path.read_text(encoding="utf-8") + "\n# edit\n", encoding="utf-8")
-    violations = protected_violations(mini_repo, base)
+    violations = protected_violations(mini_repo, base, PYTEST)
     assert any("tests/test_calc.py" in v for v in violations)
 
 
@@ -132,7 +142,7 @@ def test_protected_new_test_file_anywhere(mini_repo):
     base = workspace.head(mini_repo)
     (mini_repo / "pkg").mkdir()
     (mini_repo / "pkg" / "test_x.py").write_text("def test_x(): pass\n", encoding="utf-8")
-    assert any("pkg/test_x.py" in v for v in protected_violations(mini_repo, base))
+    assert any("pkg/test_x.py" in v for v in protected_violations(mini_repo, base, PYTEST))
 
 
 def test_protected_other_test_file_shapes(mini_repo):
@@ -143,7 +153,7 @@ def test_protected_other_test_file_shapes(mini_repo):
     (mini_repo / "tests" / "helper.py").write_text("y = 1\n", encoding="utf-8")
     (mini_repo / "tox.ini").write_text("[tox]\n", encoding="utf-8")
     (mini_repo / "setup.cfg").write_text("[metadata]\n", encoding="utf-8")
-    joined = "\n".join(protected_violations(mini_repo, base))
+    joined = "\n".join(protected_violations(mini_repo, base, PYTEST))
     for name in ("x_test.py", "pkg/conftest.py", "tests/helper.py", "tox.ini", "setup.cfg"):
         assert name in joined
 
@@ -153,14 +163,14 @@ def test_protected_pytest_ini_change(mini_repo):
     (mini_repo / "pytest.ini").write_text(
         "[pytest]\npythonpath = .\naddopts = -k nothing\n", encoding="utf-8", newline="\n"
     )
-    assert any("pytest.ini" in v for v in protected_violations(mini_repo, base))
+    assert any("pytest.ini" in v for v in protected_violations(mini_repo, base, PYTEST))
 
 
 def test_protected_rename_of_test_file(mini_repo):
     base = workspace.head(mini_repo)
     (mini_repo / "tests" / "test_calc.py").rename(mini_repo / "calc_extra.py")
     subprocess.run(["git", "add", "-A"], cwd=mini_repo, check=True)
-    violations = protected_violations(mini_repo, base)
+    violations = protected_violations(mini_repo, base, PYTEST)
     assert any("tests/test_calc.py" in v for v in violations)
 
 
@@ -172,11 +182,11 @@ def test_protected_pyproject_pytest_section(mini_repo):
     pyproject.write_text(
         "[project]\nname = 'y'\n\n[tool.pytest.ini_options]\nx = 1\n", encoding="utf-8"
     )
-    assert protected_violations(mini_repo, base) == []  # unrelated change is fine
+    assert protected_violations(mini_repo, base, PYTEST) == []  # unrelated change is fine
     pyproject.write_text(
         "[project]\nname = 'y'\n\n[tool.pytest.ini_options]\nx = 2\n", encoding="utf-8"
     )
-    assert any("pyproject.toml" in v for v in protected_violations(mini_repo, base))
+    assert any("pyproject.toml" in v for v in protected_violations(mini_repo, base, PYTEST))
 
 
 def test_protected_pyproject_new_pytest_section(mini_repo):
@@ -184,7 +194,7 @@ def test_protected_pyproject_new_pytest_section(mini_repo):
     (mini_repo / "pyproject.toml").write_text(
         "[tool.pytest.ini_options]\naddopts = '-k nothing'\n", encoding="utf-8"
     )
-    assert any("pyproject.toml" in v for v in protected_violations(mini_repo, base))
+    assert any("pyproject.toml" in v for v in protected_violations(mini_repo, base, PYTEST))
 
 
 def test_protected_skip_marker(mini_repo):
@@ -192,7 +202,7 @@ def test_protected_skip_marker(mini_repo):
     (mini_repo / "calc.py").write_text(
         "import pytest\n\n\n@pytest.mark.skip\ndef add(a, b): return a + b\n", encoding="utf-8"
     )
-    assert protected_violations(mini_repo, base)
+    assert protected_violations(mini_repo, base, PYTEST)
 
 
 def test_protected_other_skip_forms(mini_repo):
@@ -201,7 +211,7 @@ def test_protected_other_skip_forms(mini_repo):
         ["@pytest.mark.xfail", "pytest.skip('x')", "@unittest.skip('x')"]
     ):
         (mini_repo / f"m{i}.py").write_text(f"{line}\n", encoding="utf-8")
-    assert len(protected_violations(mini_repo, base)) >= 3
+    assert len(protected_violations(mini_repo, base, PYTEST)) >= 3
 
 
 def test_protected_removed_skip_marker_is_not_a_violation(mini_repo):
@@ -211,13 +221,13 @@ def test_protected_removed_skip_marker_is_not_a_violation(mini_repo):
     workspace.commit_all(mini_repo, "has marker")
     base = workspace.head(mini_repo)
     (mini_repo / "calc.py").write_text("def add(a, b): return a + b\n", encoding="utf-8")
-    assert protected_violations(mini_repo, base) == []
+    assert protected_violations(mini_repo, base, PYTEST) == []
 
 
 def test_protected_clean_change(mini_repo):
     base = workspace.head(mini_repo)
     (mini_repo / "calc.py").write_text("def add(a, b):\n    return b + a\n", encoding="utf-8")
-    assert protected_violations(mini_repo, base) == []
+    assert protected_violations(mini_repo, base, PYTEST) == []
 
 
 def test_protected_ignores_pycache_and_pyc(mini_repo, tmp_path):
@@ -226,7 +236,7 @@ def test_protected_ignores_pycache_and_pyc(mini_repo, tmp_path):
     assert result.all_green
     assert any("__pycache__" in p for p in workspace.changed_files(mini_repo, base))
     (mini_repo / "stray.pyc").write_bytes(b"\x00")
-    assert protected_violations(mini_repo, base) == []
+    assert protected_violations(mini_repo, base, PYTEST) == []
 
 
 def test_is_build_artifact():
@@ -279,7 +289,7 @@ def test_run_tests_marks_fixture_errors(mini_repo, tmp_path):
     )
     result = _run(mini_repo, tmp_path)
     (detail,) = result.failures.values()
-    assert not failed_for_right_reason(detail)
+    assert not failed_for_right_reason(detail, PYTEST)
 
 
 def test_run_tests_marks_teardown_errors(mini_repo, tmp_path):
@@ -291,7 +301,7 @@ def test_run_tests_marks_teardown_errors(mini_repo, tmp_path):
     result = _run(mini_repo, tmp_path)
     (detail,) = result.failures.values()
     assert detail.startswith("TeardownError")
-    assert not failed_for_right_reason(detail)
+    assert not failed_for_right_reason(detail, PYTEST)
 
 
 def test_protected_test_and_testing_directories(mini_repo):
@@ -301,7 +311,7 @@ def test_protected_test_and_testing_directories(mini_repo):
         (mini_repo / d / "helper.py").write_text("y = 1\n", encoding="utf-8")
     (mini_repo / "contest").mkdir()
     (mini_repo / "contest" / "helper.py").write_text("y = 1\n", encoding="utf-8")
-    joined = "\n".join(protected_violations(mini_repo, base))
+    joined = "\n".join(protected_violations(mini_repo, base, PYTEST))
     for name in ("test/helper.py", "testing/helper.py", "pkg/test/helper.py"):
         assert f"protected file changed: {name}" in joined
     assert "contest" not in joined
@@ -331,4 +341,357 @@ def test_protected_test_and_testing_directories(mini_repo):
     ],
 )
 def test_failed_for_right_reason(detail, expected):
-    assert failed_for_right_reason(detail) is expected
+    assert failed_for_right_reason(detail, PYTEST) is expected
+
+
+# --- v2: profile-driven verifier ------------------------------------------------------------
+
+FIXTURES = Path(__file__).parent / "fixtures" / "junit"
+JEST = BUILTIN["node-jest"]
+JAVA = BUILTIN["java-maven"]
+
+
+def _fake_profile(*cmd: str, **update):
+    return PYTEST.model_copy(update={"test_cmd": list(cmd), "test_env": {}, **update})
+
+
+def test_parse_jest_junit():
+    passed, failed, failures = parse_junit_files([FIXTURES / "jest.xml"])
+    assert passed == {"Cart adds an item::Cart adds an item"}
+    assert failed == {"Cart totals the prices::Cart totals the prices"}
+    assert failures["Cart totals the prices::Cart totals the prices"] == (
+        "Error: expect(received).toBe(expected) // Object.is equality"
+    )
+
+
+def test_parse_vitest_junit():
+    passed, failed, failures = parse_junit_files([FIXTURES / "vitest.xml"])
+    assert passed == {"src/cart.test.ts::Cart > adds an item"}
+    assert failed == {"src/cart.test.ts::Cart > totals the prices"}
+    assert failures["src/cart.test.ts::Cart > totals the prices"] == (
+        "AssertionError: expected 4 to be 3 // Object.is equality"
+    )
+
+
+def test_parse_surefire_dir_merges_files(tmp_path):
+    shutil.copy(FIXTURES / "surefire" / "TEST-com.example.CalcTest.xml", tmp_path)
+    (tmp_path / "TEST-com.example.CartTest.xml").write_text(
+        '<testsuite name="com.example.CartTest" tests="2" failures="1">'
+        '<testcase name="addsItem" classname="com.example.CartTest"/>'
+        '<testcase name="totals" classname="com.example.CartTest"><error message="boom" type="java.lang.IllegalStateException"/></testcase>'
+        "</testsuite>",
+        encoding="utf-8",
+    )
+    passed, failed, failures = parse_junit_files(sorted(tmp_path.glob("TEST-*.xml")))
+    assert passed == {"com.example.CalcTest::addsTwoNumbers", "com.example.CartTest::addsItem"}
+    assert failed == {"com.example.CalcTest::multipliesTwoNumbers", "com.example.CartTest::totals"}
+    assert failures["com.example.CalcTest::multipliesTwoNumbers"] == (
+        "org.opentest4j.AssertionFailedError: expected: <6> but was: <5>"
+    )
+    assert failures["com.example.CartTest::totals"] == "java.lang.IllegalStateException: boom"
+
+
+def test_parse_gotestsum():
+    passed, failed, failures = parse_junit_files([FIXTURES / "gotestsum.xml"])
+    assert passed == {"example.com/calc::TestAdd"}
+    assert failed == {"example.com/calc::TestMul"}
+    assert "expected 6, got 5" in failures["example.com/calc::TestMul"]  # message is just "Failed"
+
+
+def test_parse_dotnet():
+    passed, failed, failures = parse_junit_files([FIXTURES / "dotnet.xml"])
+    assert passed == {"Calc.Tests.CalcTests::Add_ReturnsSum"}
+    assert failed == {"Calc.Tests.CalcTests::Mul_ReturnsProduct"}
+    assert failures["Calc.Tests.CalcTests::Mul_ReturnsProduct"] == (
+        "Xunit.Sdk.EqualException: Assert.Equal() Failure: Values differ"
+    )
+
+
+def test_parse_nextest():
+    passed, failed, failures = parse_junit_files([FIXTURES / "nextest.xml"])
+    assert passed == {"calc::tests::add_works"}
+    assert failed == {"calc::tests::mul_works"}
+    assert failures["calc::tests::mul_works"].startswith("test failure: assertion `left == right` failed")
+
+
+def test_parse_rspec():
+    passed, failed, failures = parse_junit_files([FIXTURES / "rspec.xml"])
+    assert passed == {"spec.calc_spec::Calc adds two numbers"}
+    assert failed == {"spec.calc_spec::Calc multiplies two numbers"}
+    assert failures["spec.calc_spec::Calc multiplies two numbers"].startswith(
+        "RSpec::Expectations::ExpectationNotMetError: expected: 6"
+    )
+
+
+def test_parse_testcase_without_classname_uses_file_then_suite_name(tmp_path):
+    xml = tmp_path / "r.xml"
+    xml.write_text(
+        '<testsuites><testsuite name="suiteA"><testcase name="one" file="a.rb"/>'
+        '<testcase name="two"/><testsuite name="inner"><testcase name="three"/></testsuite></testsuite></testsuites>',
+        encoding="utf-8",
+    )
+    passed, failed, _ = parse_junit_files([xml])
+    assert passed == {"a.rb::one", "suiteA::two", "inner::three"}
+    assert failed == set()
+
+
+def test_parse_failed_wins_over_passed_for_same_id(tmp_path):
+    a, b = tmp_path / "a.xml", tmp_path / "b.xml"
+    a.write_text('<testsuite><testcase classname="C" name="t"/></testsuite>', encoding="utf-8")
+    b.write_text('<testsuite><testcase classname="C" name="t"><failure message="no"/></testcase></testsuite>',
+                 encoding="utf-8")
+    passed, failed, _ = parse_junit_files([a, b])
+    assert passed == set() and failed == {"C::t"}
+
+
+_FAKE_RUNNER = (
+    "import os, sys\n"
+    "path = os.environ['FAKE_JUNIT']\n"
+    "assert sys.argv[1] == path, (sys.argv, path)\n"
+    "open(path, 'w').write('<testsuite><testcase classname=\"C\" name=\"ok\"/>"
+    "<testcase classname=\"C\" name=\"bad\"><failure message=\"AssertionError: x\"/></testcase></testsuite>')\n"
+    "raise SystemExit(1)\n"
+)
+
+
+def test_run_tests_uses_profile_cmd_and_env(tmp_path):
+    script = tmp_path / "fake runner.py"
+    script.write_text(_FAKE_RUNNER, encoding="utf-8")
+    profile = _fake_profile("{python}", str(script), "{junit}", test_env={"FAKE_JUNIT": "{junit}"})
+    result = run_tests(tmp_path, profile, tmp_path / "out dir" / "junit.xml", 60)
+    assert not result.crashed
+    assert result.passed == {"C::ok"} and result.failed == {"C::bad"}
+    assert result.ids == {"C::ok", "C::bad"}
+    assert result.failures["C::bad"] == "AssertionError: x"
+
+
+def test_run_tests_resolves_argv0_with_which(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_which(cmd, *args, **kwargs):
+        seen.setdefault("which", []).append(cmd)
+        return "C:/fake/bin/npx.CMD"
+
+    def fake_run(cmd, **kwargs):
+        seen["cmd"], seen["cwd"] = cmd, kwargs.get("cwd")
+        return subprocess.CompletedProcess(cmd, 0, "", "")
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(verifier.subprocess, "run", fake_run)
+    result = run_tests(tmp_path, JEST, tmp_path / "junit.xml", 60)
+    assert seen["cmd"][0] == "C:/fake/bin/npx.CMD"
+    assert seen["cmd"][1:3] == ["jest", "--ci"]
+    assert seen["cwd"] == tmp_path
+    assert result.crashed  # no report was written
+
+
+def test_run_tests_resolves_relative_argv0_against_repo(tmp_path, monkeypatch):
+    seen = {}
+
+    def fake_which(cmd, *args, **kwargs):
+        seen["which"] = cmd
+        return cmd
+
+    monkeypatch.setattr(shutil, "which", fake_which)
+    monkeypatch.setattr(verifier.subprocess, "run", lambda cmd, **kw: seen.update(cmd=cmd)
+                        or subprocess.CompletedProcess(cmd, 0, "", ""))
+    run_tests(tmp_path, _fake_profile("./bin/tool", "test"), tmp_path / "junit.xml", 60)
+    assert Path(seen["which"]) == tmp_path / "bin" / "tool"
+    assert Path(seen["cmd"][0]) == tmp_path / "bin" / "tool"
+
+
+@pytest.mark.skipif(sys.platform != "win32", reason="gradlew.bat is the Windows wrapper")
+def test_run_tests_finds_gradlew_bat_in_repo_on_windows(tmp_path, monkeypatch):
+    (tmp_path / "gradlew.bat").write_text("@exit /b 0\r\n", encoding="utf-8")
+    seen = {}
+    monkeypatch.setattr(verifier.subprocess, "run", lambda cmd, **kw: seen.update(cmd=cmd)
+                        or subprocess.CompletedProcess(cmd, 0, "", ""))
+    run_tests(tmp_path, BUILTIN["java-gradle"], tmp_path / "junit.xml", 60)  # tokens: gradlew.bat cleanTest test
+    assert Path(seen["cmd"][0]) == tmp_path / "gradlew.bat"
+
+
+def test_run_tests_unresolvable_argv0_falls_back_to_raw_token(tmp_path):
+    result = run_tests(tmp_path, _fake_profile("definitely-not-a-real-command-xyz"), tmp_path / "j.xml", 60)
+    assert result.crashed and "definitely-not-a-real-command-xyz" in result.output
+
+
+def test_empty_exit_code_is_empty_not_crash(tmp_path):
+    profile = _fake_profile("{python}", "-c", "raise SystemExit(5)", empty_exit_codes=[5])
+    result = run_tests(tmp_path, profile, tmp_path / "junit.xml", 60)
+    assert result.empty and not result.crashed
+    assert result.ids == set()
+
+
+def test_unknown_exit_code_is_crash(tmp_path):
+    profile = _fake_profile("{python}", "-c", "raise SystemExit(2)", empty_exit_codes=[5])
+    result = run_tests(tmp_path, profile, tmp_path / "junit.xml", 60)
+    assert result.crashed and not result.empty
+    assert not result.all_green
+
+
+def test_failing_exit_with_no_failures_in_report_is_crash(tmp_path):
+    script = tmp_path / "r.py"
+    script.write_text(
+        "import sys\nopen(sys.argv[1], 'w').write('<testsuite><testcase classname=\"C\" name=\"ok\"/></testsuite>')\n"
+        "raise SystemExit(1)\n", encoding="utf-8")
+    result = run_tests(tmp_path, _fake_profile("{python}", str(script), "{junit}"), tmp_path / "j.xml", 60)
+    assert result.crashed
+
+
+def test_zero_testcases_report_is_empty(tmp_path):
+    script = tmp_path / "r.py"
+    script.write_text("import sys\nopen(sys.argv[1], 'w').write('<testsuites></testsuites>')\n", encoding="utf-8")
+    result = run_tests(tmp_path, _fake_profile("{python}", str(script), "{junit}"), tmp_path / "j.xml", 60)
+    assert result.empty and not result.crashed
+
+
+def test_junit_glob_stale_files_deleted(tmp_path):
+    reports = tmp_path / "target" / "surefire-reports"
+    reports.mkdir(parents=True)
+    (reports / "TEST-stale.xml").write_text(
+        '<testsuite><testcase classname="Old" name="stale"/></testsuite>', encoding="utf-8")
+    script = tmp_path / "r.py"
+    script.write_text(
+        "import pathlib\np = pathlib.Path('target/surefire-reports/TEST-new.xml')\n"
+        "p.write_text('<testsuite><testcase classname=\"New\" name=\"fresh\"/></testsuite>')\n", encoding="utf-8")
+    profile = _fake_profile("{python}", str(script), junit_glob="target/surefire-reports/TEST-*.xml")
+    result = run_tests(tmp_path, profile, tmp_path / "unused.xml", 60)
+    assert result.passed == {"New::fresh"}
+    assert not (reports / "TEST-stale.xml").exists()
+
+
+def test_junit_glob_without_report_is_crash(tmp_path):
+    profile = _fake_profile("{python}", "-c", "pass", junit_glob="target/surefire-reports/TEST-*.xml")
+    assert run_tests(tmp_path, profile, tmp_path / "unused.xml", 60).crashed
+
+
+def test_green_except_known_failing():
+    result = TestResult(passed={"a"}, failed={"b", "c"}, crashed=False, output="")
+    assert result.green_except({"b", "c", "d"})
+    assert not result.green_except({"b"})
+    assert not TestResult(set(), set(), True, "").green_except(set())
+
+
+def test_protected_violations_node_profile(mini_repo):
+    base = workspace.head(mini_repo)
+    (mini_repo / "src").mkdir()
+    (mini_repo / "src" / "a.test.ts").write_text("it('x', () => {});\n", encoding="utf-8")
+    (mini_repo / "jest.config.js").write_text("module.exports = {};\n", encoding="utf-8")
+    (mini_repo / "node_modules" / "x").mkdir(parents=True)
+    (mini_repo / "node_modules" / "x" / "x.js").write_text("module.exports = 1;\n", encoding="utf-8")
+    (mini_repo / "src" / "a.ts").write_text("export const a = 1;\n", encoding="utf-8")
+    joined = "\n".join(protected_violations(mini_repo, base, JEST))
+    assert "protected file changed: src/a.test.ts" in joined
+    assert "protected file changed: jest.config.js" in joined
+    assert "node_modules" not in joined
+    assert "src/a.ts" not in joined
+
+
+def test_pyproject_pytest_table_only_checked_for_python_profile(mini_repo):
+    (mini_repo / "pyproject.toml").write_text("[tool.other]\nx = 1\n", encoding="utf-8")
+    workspace.commit_all(mini_repo, "pyproject")
+    base = workspace.head(mini_repo)
+    (mini_repo / "pyproject.toml").write_text(
+        "[tool.other]\nx = 1\n[tool.pytest.ini_options]\naddopts = '-x'\n", encoding="utf-8")
+    assert any("pyproject.toml" in v for v in protected_violations(mini_repo, base, PYTEST))
+    assert protected_violations(mini_repo, base, JEST) == []
+
+
+def test_skip_markers_jest(mini_repo):
+    base = workspace.head(mini_repo)
+    (mini_repo / "cart.test.ts").write_text(
+        "it.skip('a', () => {});\nxit('b', () => {});\nit('c', () => {});\n", encoding="utf-8")
+    found = added_skip_markers(mini_repo, base, JEST)
+    assert len(found) == 2
+    assert any("it.skip(" in f for f in found) and any("xit(" in f for f in found)
+    assert added_skip_markers(mini_repo, base, PYTEST) == []  # a pytest repo does not care about it.skip
+
+
+@pytest.mark.parametrize(
+    "detail, profile, expected",
+    [
+        ("TypeError: x is not a function", JEST, True),
+        ("ReferenceError: setup is not defined", JEST, True),  # left to the regex (may be a broken beforeEach)
+        ("Error: Cannot find module './pluck' from 'src/pluck.test.ts'", JEST, True),
+        ("SyntaxError: Unexpected token ')'", JEST, False),
+        ("TypeError: Cannot read properties of undefined (reading 'x')", JEST, False),
+        ("org.opentest4j.AssertionFailedError: expected: <6> but was: <5>", JAVA, True),
+        ("java.lang.NullPointerException", JAVA, False),
+        ("AttributeError: x", JEST, False),  # python names mean nothing to a jest profile
+        ("", JEST, False),
+    ],
+)
+def test_right_reason_per_profile(detail, profile, expected):
+    assert failed_for_right_reason(detail, profile) is expected
+
+
+JAVAC_NEW = (
+    "[ERROR] COMPILATION ERROR :\n"
+    "[ERROR] /w/src/test/java/com/x/FactoryCartTest.java:[12,9] cannot find symbol\n"
+    "[ERROR]   symbol:   method pluck(java.util.List<java.lang.String>)\n"
+    "[ERROR]   location: class com.x.Cart\n"
+)
+JAVAC_OLD = JAVAC_NEW.replace("FactoryCartTest.java", "Cart.java")
+
+
+def test_compile_crash_right_reason_only_new_files():
+    assert compile_crash_right_reason(JAVAC_NEW, ["src/test/java/com/x/FactoryCartTest.java"], JAVA)
+    assert not compile_crash_right_reason(JAVAC_OLD, ["src/test/java/com/x/FactoryCartTest.java"], JAVA)
+    assert not compile_crash_right_reason("BUILD FAILURE\nsomething else\n", ["FactoryCartTest.java"], JAVA)
+    mixed = JAVAC_NEW + JAVAC_OLD
+    assert not compile_crash_right_reason(mixed, ["FactoryCartTest.java"], JAVA)
+    assert not compile_crash_right_reason(JAVAC_NEW, ["FactoryCartTest.java"], PYTEST)  # no compile_error regexes
+
+
+def test_compile_crash_basename_is_not_a_substring_match():
+    out = "[ERROR] /w/src/main/java/OldFactoryCartTest.java:[1,1] cannot find symbol\n"
+    assert not compile_crash_right_reason(out, ["FactoryCartTest.java"], JAVA)
+
+
+def test_compile_crash_jest_suite_failed_to_run_names_non_new_file():
+    new_suite = (
+        "FAIL src/factory_cart.test.ts\n"
+        "  \u25cf Test suite failed to run\n\n"
+        "    src/factory_cart.test.ts:3:10 - error TS2305: Module './cart' has no exported member 'pluck'.\n"
+    )
+    other_suite = (
+        "FAIL src/other.test.ts\n"
+        "  \u25cf Test suite failed to run\n\n"
+        "    Cannot find module './gone' from 'src/other.test.ts'\n"
+    )
+    new_files = ["src/factory_cart.test.ts"]
+    assert compile_crash_right_reason(new_suite, new_files, JEST)
+    assert not compile_crash_right_reason(other_suite, new_files, JEST)
+    assert not compile_crash_right_reason(new_suite + "\n" + other_suite, new_files, JEST)
+
+
+def test_compile_crash_windows_paths_use_basenames():
+    out = "[ERROR] C:\\w\\src\\test\\java\\FactoryCartTest.java:[1,1] cannot find symbol\n"
+    assert compile_crash_right_reason(out, ["src\\test\\java\\FactoryCartTest.java"], JAVA)
+
+
+def test_missing_symbols_tsc_and_javac():
+    tsc = (
+        "src/factory_cart.test.ts:3:10 - error TS2305: Module '\"./cart\"' has no exported member 'pluck'.\n"
+        "src/factory_cart.test.ts:9:14 - error TS2339: Property 'total' does not exist on type 'Cart'.\n"
+        "src/factory_cart.test.ts:12:3 - error TS2304: Cannot find name 'Basket'.\n"
+    )
+    assert missing_symbols(tsc, JEST) == ["pluck", "total", "Basket"]
+    assert missing_symbols(JAVAC_NEW, JAVA) == ["pluck"]
+    both = JAVAC_NEW + "[ERROR]   symbol:   class Basket\n" + JAVAC_NEW
+    assert missing_symbols(both, JAVA) == ["pluck", "Basket"]  # deduplicated, in order
+    assert missing_symbols("all fine", JAVA) == []
+    assert missing_symbols(tsc, PYTEST) == []
+
+
+def test_missing_symbols_go_csharp_rust():
+    assert missing_symbols("./factory_x_test.go:10:5: undefined: Pluck\n", BUILTIN["go"]) == ["Pluck"]
+    assert missing_symbols("error CS0103: The name 'Pluck' does not exist in the current context",
+                           BUILTIN["dotnet"]) == ["Pluck"]
+    assert missing_symbols("error[E0425]: cannot find function `pluck` in this scope",
+                           BUILTIN["rust-cargo"]) == ["pluck"]
+
+
+def test_is_build_artifact_default_is_python():
+    assert is_build_artifact("a/__pycache__/x.pyc")
+    assert not is_build_artifact("node_modules/x.js")  # no profile: python rules only

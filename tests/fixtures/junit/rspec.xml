@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite name="rspec" tests="2" skipped="0" failures="1" errors="0" time="0.011" timestamp="2026-12-10T10:00:00+00:00" hostname="build">
+  <properties/>
+  <testcase classname="spec.calc_spec" name="Calc adds two numbers" file="./spec/calc_spec.rb" time="0.001"/>
+  <testcase classname="spec.calc_spec" name="Calc multiplies two numbers" file="./spec/calc_spec.rb" time="0.002">
+    <failure message="expected: 6&#10;     got: 5&#10;&#10;(compared using ==)&#10;" type="RSpec::Expectations::ExpectationNotMetError">Failure/Error: expect(Calc.mul(2, 3)).to eq(6)
+
+       expected: 6
+            got: 5
+     # ./spec/calc_spec.rb:9:in `block (2 levels) in &lt;top (required)&gt;'</failure>
+  </testcase>
+</testsuite>

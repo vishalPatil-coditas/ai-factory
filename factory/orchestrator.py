@@ -24,10 +24,10 @@ from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.reporter import write_report, write_status
+from factory.stacks import BUILTIN, StackProfile, with_test_cmd
 from factory.verifier import (
     TestResult,
     added_skip_markers,
-    base_test_cmd,
     failed_for_right_reason,
     is_build_artifact,
     protected_violations,
@@ -87,6 +87,18 @@ def _wrong_reason_feedback(wrong: dict[str, str]) -> str:
         "Before the feature exists every test must fail only with AttributeError, ImportError, a "
         "wrong-signature TypeError or a failed assert.\n" + lines
     )
+
+
+def _stopgap_profile(settings: Settings) -> StackProfile:
+    """The python-pytest profile, or with `settings.test_cmd` as its command (a `--junitxml={junit}` flag is
+    appended when the override names no `{junit}`). Replaced by the stack resolver in a later task."""
+    profile = BUILTIN["python-pytest"]
+    if not settings.test_cmd:
+        return profile
+    cmd = list(settings.test_cmd)
+    if not any("{junit}" in token for token in cmd):
+        cmd.append("--junitxml={junit}")
+    return with_test_cmd(profile, cmd)
 
 
 def _changed_since(repo: Path, sha: str) -> list[str]:
@@ -202,6 +214,7 @@ def _execute(
     pristine_before: tuple[str, str],
 ) -> RunOutcome:
     repo = paths.repo
+    profile = _stopgap_profile(settings)
     started = _now()
     log.log(AGENT, "run_start", run_id=run_id, request=str(request_path), target_repo=str(settings.target_repo),
             pristine_sha=pristine_before[0])
@@ -215,10 +228,10 @@ def _execute(
     paths.context.write_text(context, encoding="utf-8", newline="\n")
     log.log(AGENT, "context", chars=len(context))
 
-    baseline = run_tests(repo, base_test_cmd(settings), paths.run_dir / "junit-baseline.xml", settings.test_timeout_s)
+    baseline = run_tests(repo, profile, paths.run_dir / "junit-baseline.xml", settings.test_timeout_s)
     log.log(AGENT, "baseline", passed=len(baseline.passed), failed=len(baseline.failed),
             crashed=baseline.crashed, all_green=baseline.all_green)
-    if not baseline.all_green:
+    if not baseline.all_green or baseline.empty:  # a zero-test baseline proceeds only from the v2 resolver on
         return outcome("baseline_red", 0, 0, 0, None)
 
     base_sha = head(repo)
@@ -233,7 +246,7 @@ def _execute(
     r: TestResult | None = None
     for attempt in range(1, 2 + settings.test_writer_repairs):
         files = write_tests(plan, context, repo, llm, feedback, settings.json_retries)
-        r = run_tests(repo, base_test_cmd(settings), paths.run_dir / f"junit-tests-{attempt}.xml",
+        r = run_tests(repo, profile, paths.run_dir / f"junit-tests-{attempt}.xml",
                       settings.test_timeout_s)
         modules = _modules(repo, files)
         new_ids = _new_ids(r.passed | r.failed, modules)
@@ -243,7 +256,7 @@ def _execute(
         wrong = {
             test_id: r.failures.get(test_id, "")
             for test_id in sorted(new_ids & r.failed)
-            if not failed_for_right_reason(r.failures.get(test_id, ""))
+            if not failed_for_right_reason(r.failures.get(test_id, ""), profile)
         } if collected else {}
         if wrong:
             log.log(AGENT, "tests_wrong_reason", attempt=attempt, tests=wrong)
@@ -285,7 +298,7 @@ def _execute(
             reset_hard(repo, checkpoint_sha)
             log.log(AGENT, "tests_revision_rejected", loop=loop, reason=f"{type(exc).__name__}: {exc}"[:500])
             return None
-        rr = run_tests(repo, base_test_cmd(settings), paths.run_dir / f"junit-revision-{loop}.xml", settings.test_timeout_s)
+        rr = run_tests(repo, profile, paths.run_dir / f"junit-revision-{loop}.xml", settings.test_timeout_s)
         revised_ids = _new_ids(rr.passed | rr.failed, modules)
         if rr.crashed or not revised_ids:
             reason = "revised tests do not collect"
@@ -293,7 +306,7 @@ def _execute(
             reason = "pre-existing tests no longer pass"
         elif len(revised_ids) < new_total:
             reason = f"revision has fewer new tests ({len(revised_ids)}) than the original ({new_total})"
-        elif skips := added_skip_markers(repo, checkpoint_sha):
+        elif skips := added_skip_markers(repo, checkpoint_sha, profile):
             reason = "revision adds skip/xfail markers: " + "; ".join(skips)[:300]
         else:
             new_ids, new_total = revised_ids, len(revised_ids)
@@ -330,7 +343,7 @@ def _execute(
             if budget_hit:  # half-applied work is discarded by the reset to the last checkpoint below
                 break
 
-            violations = protected_violations(repo, tests_sha)
+            violations = protected_violations(repo, tests_sha, profile)
             if violations:
                 reset_hard(repo, checkpoint_sha)
                 feedback = "Protected files changed: " + "; ".join(violations)
@@ -338,7 +351,7 @@ def _execute(
                         to_sha=checkpoint_sha)
                 continue
 
-            r = run_tests(repo, base_test_cmd(settings), paths.run_dir / f"junit-loop-{loop}.xml", settings.test_timeout_s)
+            r = run_tests(repo, profile, paths.run_dir / f"junit-loop-{loop}.xml", settings.test_timeout_s)
             lint_ok, lint_out = run_lint(repo, settings.lint_cmd)
             now_new = new_passed(r)
             log.log(AGENT, "verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,

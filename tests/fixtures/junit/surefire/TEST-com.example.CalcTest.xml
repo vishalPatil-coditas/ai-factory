@@ -1,0 +1,10 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<testsuite xmlns:xsi="http://www.w3.org/2001/XMLSchema-instance" xsi:noNamespaceSchemaLocation="https://maven.apache.org/surefire/maven-surefire-plugin/xsd/surefire-test-report.xsd" version="3.0.5" name="com.example.CalcTest" time="0.045" tests="2" errors="0" skipped="0" failures="1">
+  <testcase name="addsTwoNumbers" classname="com.example.CalcTest" time="0.012"/>
+  <testcase name="multipliesTwoNumbers" classname="com.example.CalcTest" time="0.008">
+    <failure message="expected: &lt;6&gt; but was: &lt;5&gt;" type="org.opentest4j.AssertionFailedError"><![CDATA[org.opentest4j.AssertionFailedError: expected: <6> but was: <5>
+	at org.junit.jupiter.api.AssertionFailureBuilder.build(AssertionFailureBuilder.java:151)
+	at com.example.CalcTest.multipliesTwoNumbers(CalcTest.java:17)
+]]></failure>
+  </testcase>
+</testsuite>

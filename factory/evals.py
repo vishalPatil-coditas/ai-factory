@@ -12,9 +12,9 @@ from pathlib import Path
 
 from factory.config import Settings
 from factory.events import RunLog
-from factory.orchestrator import RunOutcome, _error_outcome, run_pipeline
+from factory.orchestrator import RunOutcome, _error_outcome, _stopgap_profile, run_pipeline
 from factory.usage import is_rate_limited, parse_aider_tokens  # noqa: F401 (parse_aider_tokens re-exported)
-from factory.verifier import base_test_cmd, run_tests
+from factory.verifier import run_tests
 from factory.workspace import RunPaths, new_run_id
 
 EVALS_DIR = Path(__file__).resolve().parent.parent / "evals"
@@ -84,7 +84,7 @@ def score_run(outcome: RunOutcome, hidden_dir: Path, settings: Settings, request
     dest.mkdir(parents=True, exist_ok=True)
     for f in Path(hidden_dir).glob("*.py"):
         shutil.copy2(f, dest / f.name)
-    result = run_tests(repo, base_test_cmd(settings), outcome.paths.run_dir / "junit-eval.xml", settings.test_timeout_s)
+    result = run_tests(repo, _stopgap_profile(settings), outcome.paths.run_dir / "junit-eval.xml", settings.test_timeout_s)
 
     def is_hidden(test_id: str) -> bool:
         return test_id.split("::", 1)[0].startswith(HIDDEN_PREFIX)

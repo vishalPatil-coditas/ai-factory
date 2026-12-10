@@ -15,7 +15,7 @@ from factory.coders.base import child_env
 from factory.config import load_settings
 from factory.errors import FactoryError
 from factory.orchestrator import run_pipeline
-from factory.verifier import base_test_cmd
+from factory.stacks import BUILTIN, render_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
 TINYDB_URL = "https://github.com/msiemens/tinydb"
@@ -57,6 +57,12 @@ def find_litellm() -> str | None:
     return shutil.which("litellm")
 
 
+def _setup_test_cmd(settings) -> list[str]:
+    """The pytest command for the setup check: the `test_cmd` override, else the profile's without its junit flag."""
+    tokens = settings.test_cmd or BUILTIN["python-pytest"].test_cmd[:-1]
+    return render_cmd(tokens, Path("."), Path("."), sys.executable)
+
+
 def cmd_setup(args: argparse.Namespace) -> int:
     settings = load_settings(ROOT / "factory.toml")
     repo = settings.target_repo
@@ -66,7 +72,7 @@ def cmd_setup(args: argparse.Namespace) -> int:
         subprocess.run(["git", "-C", str(repo), "checkout", TINYDB_TAG], check=True)
     try:
         result = subprocess.run(
-            base_test_cmd(settings), check=False, cwd=repo, capture_output=True, text=True, env=child_env(settings, {}),
+            _setup_test_cmd(settings), check=False, cwd=repo, capture_output=True, text=True, env=child_env(settings, {}),
             timeout=settings.test_timeout_s,
         )
     except subprocess.TimeoutExpired:

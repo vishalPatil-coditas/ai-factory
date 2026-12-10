@@ -1,0 +1,11 @@
+<?xml version="1.0" encoding="utf-8"?>
+<testsuites>
+  <testsuite name="Calc.Tests.CalcTests" tests="2" skipped="0" failures="1" errors="0" time="0.052" timestamp="2026-12-10T10:00:00" hostname="build">
+    <testcase classname="Calc.Tests.CalcTests" name="Add_ReturnsSum" time="0.003" />
+    <testcase classname="Calc.Tests.CalcTests" name="Mul_ReturnsProduct" time="0.004">
+      <failure message="Assert.Equal() Failure: Values differ" type="Xunit.Sdk.EqualException">Expected: 6
+Actual:   5
+   at Calc.Tests.CalcTests.Mul_ReturnsProduct() in /src/Calc.Tests/CalcTests.cs:line 14</failure>
+    </testcase>
+  </testsuite>
+</testsuites>
