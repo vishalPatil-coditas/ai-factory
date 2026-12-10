@@ -62,7 +62,7 @@ def test_review_handles_braces_in_diff():
 
 def test_checklist_covers_standards():
     text = CHECKLIST.lower()
-    for word in ("type hint", "docstring", "print", "test", "style"):
+    for word in ("type hint", "docstring", "print", "test", "style", "potato", "sunset"):
         assert word in text
 
 

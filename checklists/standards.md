@@ -10,5 +10,6 @@ General:
 
 - Follow existing style: naming, formatting, imports and structure match the surrounding code.
 - Types: new or changed function signatures carry the types the language and the repo use (type hints, TypeScript types).
+- Docstrings or doc comments: every new public function, class and module has a short docstring (or the language's doc comment).
 - No stray debug output: no leftover `print()`/`console.log` in library code; use the repo's logging.
 - Tests for new behaviour: every new behaviour or bug fix is covered by at least one test.

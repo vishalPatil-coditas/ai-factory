@@ -38,7 +38,7 @@ Build log (every review result, every ruling and every deferred finding): [docs/
 | 17 | End-to-end runs on free models | done, reduced (TS eval 11: full_green 7/7; problem 05 from the control screen: split, Stop and Resume worked, feature 1 partial when the free quota ran out). Results in `NOTES-for-saturday.md` |
 | - | Final whole-branch review and fix wave (TS compile tests, a failing feature no longer ends the run, Stop on macOS, secret env scrub, partial feature drops its failing tests, 2-minute question timeout, Human input line) | merged |
 
-Full suite on the finished branch: 691 tests pass (688 in the final full run, plus the 3 revision tests fixed and re-run after it).
+Full suite: 783 tests pass, including the Coditas standards check (Potato login, Sunset UI).
 
 ## How to continue
 

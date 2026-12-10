@@ -24,6 +24,7 @@ The factory delivers in three places and exports the status as a file, because w
 3. **What are the free-model sources?** Endpoint, model names, keys, context sizes, rate limits, per team or shared. Needed to fill `litellm.yaml` (four aliases: `coder`, `planner`, `reviewer`, `cheap`). Answer: _the organisers provide the keys on the day._ Still ask: the coder model's **context size** (Aider sends 10-15k tokens per request, up to ~36k) and the **daily request limit** per team (one 3-feature run used most of OpenRouter's 50/day).
 4. **Is changing a setting after the reveal "operating" or "editing code"?** (Budgets, a model name in `litellm.yaml`, the test command on a restart.) Answer: _open_.
 5. **Do hidden tests need a running server** (HTTP checks, a browser)? The factory only runs the repo's own test command. Answer: _open_.
+6. **Is the repo public or private, and may we push to it?** The factory clones with the Mac's own git; a private repo needs our GitHub account to have read access, and Push needs write access. If we may not push, how do they want the `factory/<run id>` branch handed over? Answer: _open_.
 
 ## v2 end-to-end results
 
