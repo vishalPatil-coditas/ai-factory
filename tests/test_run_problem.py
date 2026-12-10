@@ -453,7 +453,7 @@ def test_push_failure_is_not_fatal(mini_repo, settings, problem, monkeypatch):
     out = go(problem, mini_repo.as_uri(), settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [done()]})))
     assert out.verdict == "full_green"
     pushes = events_of(out, "push")
-    assert len(pushes) == 2 and all(e["ok"] is False and "remote rejected" in e["error"] for e in pushes)
+    assert len(pushes) == 3 and all(e["ok"] is False and "remote rejected" in e["error"] for e in pushes)  # 2 + the retry
 
 
 def test_pristine_head_change_is_error(mini_repo, settings, problem):
@@ -704,3 +704,121 @@ def test_missing_problem_file_fails_before_any_run_dir(mini_repo, settings, tmp_
 def test_stages_are_reached_through_hooks_only():
     # the stack resolver, Analyst and run_feature are imported lazily by _default_hooks, never at module level
     assert not any(hasattr(runner, name) for name in ("resolve_stack", "run_feature", "build_context", "make_features"))
+
+
+# ---- integration carry items ----
+
+def test_overrides_are_saved_and_reapplied_on_resume(mini_repo, settings, problem):
+    overrides = {"coder": "aider", "stack": "python-pytest", "test_cmd": ["pytest", "-q"], "push": True,
+                 "ask_questions": False, "team_name": "team-z", "run_budget_s": 1}  # last one is not an override key
+    first = ScriptedFeatures({"f1": [done()], "f2": [raising(KeyboardInterrupt())]})
+    with pytest.raises(KeyboardInterrupt):
+        runner.run_problem(problem, str(mini_repo), settings, llm=FakeLLM({"manager": [manager_json(2)]}),
+                           coder=FakeCoder([]), run_id="r1", start_reporter=False, hooks=make_hooks(first),
+                           overrides=overrides)
+    saved = load_state(settings.runs_root / "r1").overrides
+    assert saved == {k: v for k, v in overrides.items() if k != "run_budget_s"}
+
+    fresh = settings.model_copy()  # what `factory resume r1` loads: none of the flags
+    assert fresh.push is False and fresh.team_name == "ai-factory" and fresh.coder == "openhands"
+    second = ScriptedFeatures({"f2": [done()]})
+    runner.resume_run("r1", fresh, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                      hooks=make_hooks(second))
+    seen = second.contexts[0].settings
+    assert (seen.coder, seen.stack, seen.test_cmd, seen.push, seen.ask_questions, seen.team_name) == (
+        "aider", "python-pytest", ["pytest", "-q"], True, False, "team-z")
+    assert seen.run_budget_s == 1000  # not an override key
+
+
+def test_partial_that_stays_partial_on_retry_ends_at_head(mini_repo, settings, problem):
+    def partial(fc, request, feedback):
+        start = head(fc.repo)
+        (fc.repo / "p.txt").write_text("p\n", encoding="utf-8", newline="\n")
+        end = commit_all(fc.repo, "factory: f1 green after loop 1")
+        return _outcome("f1", "partial", start, end, new=(1, 2), approved=None, summary="1 of 2")
+
+    def retry_adds_nothing(fc, request, feedback):
+        return _outcome("f1", "failed", "", "", new=(0, 2), approved=None, summary="no luck")  # no usable shas
+
+    feats = ScriptedFeatures({"f1": [partial, retry_adds_nothing]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    fs = out.features[0]
+    tip = git(out.paths.repo, "rev-parse", "HEAD")
+    assert fs.status == "partial" and fs.summary == "no luck"
+    assert fs.end_sha == tip and load_state(out.paths.run_dir).last_green_sha == tip
+    assert git(mini_repo, "rev-parse", "factory/r1") == tip
+
+
+def test_last_push_is_retried_once(mini_repo, settings, problem, monkeypatch):
+    calls = []
+
+    def flaky(run_repo, url, branch):
+        calls.append(branch)
+        if len(calls) < 3:  # f1's push and f2's push fail; the end-of-run retry succeeds
+            raise FactoryError("network down")
+
+    monkeypatch.setattr(runner, "push_branch", flaky)
+    settings.push = True
+    out = go(problem, mini_repo.as_uri(), settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [done()]})))
+    pushes = events_of(out, "push")
+    assert [e["ok"] for e in pushes] == [False, False, True]
+    assert [bool(e.get("retry")) for e in pushes] == [False, False, True]
+    assert out.verdict == "full_green"
+
+
+def test_last_push_retry_is_only_once_and_never_fatal(mini_repo, settings, problem, monkeypatch):
+    def boom(run_repo, url, branch):
+        raise FactoryError("remote rejected")
+
+    monkeypatch.setattr(runner, "push_branch", boom)
+    settings.push = True
+    out = go(problem, mini_repo.as_uri(), settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert len(events_of(out, "push")) == 2 and out.verdict == "full_green"  # the push and one retry
+    assert "Push: FAILED" in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_no_push_retry_when_the_last_push_succeeded(mini_repo, settings, problem):
+    settings.push = True
+    out = go(problem, mini_repo.as_uri(), settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert [e["ok"] for e in events_of(out, "push")] == [True]
+
+
+def test_report_says_code_is_in_run_copy_when_delivery_fails(mini_repo, settings, problem, monkeypatch):
+    def boom(*a, **kw):
+        raise FactoryError("cannot fetch")
+
+    monkeypatch.setattr(runner, "deliver_branch", boom)
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert "nothing was delivered" not in report
+    assert "NOT created" in report and f"the code is in the run copy: {out.paths.repo}" in report
+
+
+def test_report_says_nothing_to_deliver_when_no_feature_went_green(mini_repo, settings, problem):
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [failed(), failed()]})), n=1)
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert "no feature went green" in report and "NOT created" not in report
+
+
+def test_report_shows_per_feature_plan_summaries(mini_repo, settings, problem):
+    def f1(fc, request, feedback):
+        plans = fc.run_dir / "plans"
+        plans.mkdir()
+        (plans / "f1.json").write_text(json.dumps({"summary": "Add the cart\nmodel"}), encoding="utf-8")
+        return done()(fc, request, feedback)
+
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [f1], "f2": [done()]})))
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert not (out.paths.run_dir / "plan.json").exists()  # run_feature writes plans/<id>.json only
+    assert "Plan f1: Add the cart model" in report and "Plan f2" not in report
+
+
+def test_events_of_a_running_feature_carry_its_id(mini_repo, settings, problem):
+    def f1(fc, request, feedback):
+        fc.log.log("coder", "coder_call", tokens=5)  # as the coder and the llm client do: no feature field
+        return done()(fc, request, feedback)
+
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [f1], "f2": [done()]})))
+    assert [e.get("feature") for e in events_of(out, "coder_call")] == ["f1"]
+    assert all("feature" not in e for e in events_of(out, "run_start") + events_of(out, "run_end"))
+    assert RunLog(out.paths.events).feature is None

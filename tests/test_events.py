@@ -45,3 +45,16 @@ def test_runlog_read_still_raises_on_corrupt_middle_line(tmp_path):
     path.write_text('{"kind": "a"}\nnot json\n{"kind": "b"}\n', encoding="utf-8")
     with pytest.raises(ValueError):
         RunLog(path).read()
+
+
+def test_current_feature_is_added_to_events_without_one(tmp_path):
+    from factory.events import RunLog
+
+    log = RunLog(tmp_path / "events.jsonl")
+    log.log("llm", "llm_call")
+    log.feature = "f2"
+    log.log("coder", "coder_call")
+    log.log("orchestrator", "verify", feature="f9")  # an explicit field wins
+    log.feature = None
+    log.log("llm", "llm_call")
+    assert [e.get("feature") for e in log.read()] == [None, "f2", "f9", None]

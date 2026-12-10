@@ -18,9 +18,12 @@ def _scrub(value):
 class RunLog:
     def __init__(self, path: Path):
         self.path = Path(path)
+        self.feature: str | None = None  # while set, events without a `feature` field get it (llm and coder events)
 
     def log(self, agent: str, kind: str, **fields) -> None:
         event = {"ts": time.time(), "agent": agent, "kind": kind}
+        if self.feature and "feature" not in fields:
+            event["feature"] = self.feature
         event.update({k: _scrub(v) for k, v in fields.items()})
         self.path.parent.mkdir(parents=True, exist_ok=True)
         with self.path.open("a", encoding="utf-8") as f:

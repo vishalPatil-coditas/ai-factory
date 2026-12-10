@@ -35,7 +35,15 @@ AGENT = "orchestrator"
 _now = time.monotonic  # patched in tests
 
 Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error"]
+OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "ask_questions", "team_name")  # settable per run from the CLI
 ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
+
+
+def apply_overrides(settings: Settings, overrides: dict[str, Any]) -> None:
+    """Apply per-run settings overrides (this run only; factory.toml is untouched). Unknown keys are ignored."""
+    for key in OVERRIDE_KEYS:
+        if key in overrides:
+            setattr(settings, key, overrides[key])
 
 
 @dataclass
@@ -102,6 +110,7 @@ class _Session:
     context: str = ""
     rules: str = ""
     delivered_sha: str = ""
+    pushed_sha: str = ""
     resumed_with_feedback: set[str] = field(default_factory=set)
 
 
@@ -117,7 +126,9 @@ def run_problem(
     run_id: str | None = None,
     start_reporter: bool = True,
     hooks: RunHooks | None = None,
+    overrides: dict[str, Any] | None = None,
 ) -> RunOutcome:
+    """`overrides` are the CLI flags already applied to `settings`; they are saved so `resume_run` re-applies them."""
     problem_path = Path(problem_path)
     if llm is None or coder is None:
         preflight(settings)  # fail fast, before any run directory exists
@@ -137,6 +148,7 @@ def run_problem(
     state = RunState(
         run_id=run_id, problem_path=str(problem_path), repo_source=repo_source, pristine=str(pristine.path),
         url=pristine.url, ref=ref, start_sha=start_sha, last_green_sha=start_sha,
+        overrides={k: v for k, v in (overrides or {}).items() if k in OVERRIDE_KEYS},
     )
     log.log(AGENT, "run_start", run_id=run_id, problem=str(problem_path), repo_source=repo_source,
             pristine_sha=start_sha, team=settings.team_name)
@@ -162,6 +174,7 @@ def resume_run(
     state = load_state(run_dir)
     if not state.features or not paths.features.exists():
         raise FactoryError(f"run {run_id} stopped before the Manager split the problem; start a new run instead")
+    apply_overrides(settings, state.overrides)  # --push, --coder, ... given when the run started
     if llm is None or coder is None:
         preflight(settings)
     hooks = hooks or _default_hooks()
@@ -302,10 +315,15 @@ def _run_features(s: _Session) -> None:
         save_state(s.paths.run_dir, state)
         # An exception leaves the feature `running` and last_green_sha at the feature's start: run_feature has
         # already put the tree back on a checkpoint, and resume resets to the sha recorded here.
-        out = s.hooks.run_feature(fc, request, fs.id, index, total, s.deadline, retry_feedback)
+        log.feature = fs.id  # every llm / coder event of this feature carries it
+        try:
+            out = s.hooks.run_feature(fc, request, fs.id, index, total, s.deadline, retry_feedback)
+        finally:
+            log.feature = None
         if before == "partial" and out.status == "failed":
             # the retry added nothing, but the earlier partial work is still in the tree: it stays `partial`
             fs.status, fs.summary = "partial", out.summary
+            fs.end_sha = out.end_sha = head(s.paths.repo)
         else:
             fs.status = out.status
             fs.start_sha, fs.end_sha = out.start_sha, out.end_sha
@@ -346,6 +364,7 @@ def _run_features(s: _Session) -> None:
 
     # a resumed run may have crashed between a feature's state save and its delivery
     _deliver(s)
+    _retry_push(s)
 
 
 def _deliver(s: _Session) -> None:
@@ -366,13 +385,28 @@ def _deliver(s: _Session) -> None:
         state.delivery_branch = branch
         save_state(s.paths.run_dir, state)
         log.log(AGENT, "delivery", branch=branch, ok=True, sha=sha)
-    if s.settings.push and state.url:
-        try:
-            push_branch(s.paths.repo, state.url, branch)
-        except Exception as exc:
-            log.log(AGENT, "push", branch=branch, ok=False, error=f"{type(exc).__name__}: {exc}"[:500])
-        else:
-            log.log(AGENT, "push", branch=branch, ok=True)
+    _push(s, branch, sha)
+
+
+def _push(s: _Session, branch: str, sha: str, retry: bool = False) -> None:
+    if not (s.settings.push and s.state.url):
+        return
+    try:
+        push_branch(s.paths.repo, s.state.url, branch)
+    except Exception as exc:
+        s.log.log(AGENT, "push", branch=branch, ok=False, retry=retry, error=f"{type(exc).__name__}: {exc}"[:500])
+    else:
+        s.pushed_sha = sha
+        s.log.log(AGENT, "push", branch=branch, ok=True, retry=retry)
+
+
+def _retry_push(s: _Session) -> None:
+    """The run's last push is tried once more: a transient failure there would otherwise leave the branch behind."""
+    if not (s.settings.push and s.state.url) or not any(f.status in ("done", "partial") for f in s.state.features):
+        return
+    sha = head(s.paths.repo)
+    if sha != s.pushed_sha:
+        _push(s, delivery_branch(s.state.run_id), sha, retry=True)
 
 
 def _verdict(features: list[FeatureState]) -> Verdict:
@@ -443,10 +477,18 @@ def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: 
     status = build_status(events, datetime.now(timezone.utc))
     branch = outcome.delivery_branch
     lines = [f"# Run report: {outcome.run_id}", "", f"Verdict: {outcome.verdict}"]
+    built = any(f.status in ("done", "partial") for f in state.features)
     if branch:
         lines += [f"Delivery branch: {branch}", f"Check it out: git -C {state.pristine} checkout {branch}"]
+    elif built:
+        lines += [f"Delivery branch: NOT created. Delivering the branch to the pristine repository failed (see the "
+                  f"delivery event in events.jsonl); the code is in the run copy: {paths.repo}"]
     else:
-        lines.append("Delivery branch: none (nothing was delivered)")
+        lines.append("Delivery branch: none (no feature went green, so there was nothing to deliver)")
+    pushes = [e for e in events if e.get("kind") == "push"]
+    if pushes and not pushes[-1].get("ok"):
+        lines.append(f"Push: FAILED ({pushes[-1].get('error', 'unknown error')}); the code is on the local branch "
+                     f"and in the run copy: {paths.repo}")
     lines += [f"Final commit: {outcome.final_sha or 'n/a'}", f"Run copy: {paths.repo}", ""]
     end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
     if end and end.get("error"):
@@ -481,6 +523,9 @@ def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: 
             warnings.append(f"WARNING: {f.id} is green but the reviewer did not approve")
         if f.status in ("failed", "partial") and f.summary:
             warnings.append(f"{f.id} {f.status}: {f.summary}")
+        plan = _plan_summary(paths, f.id)
+        if plan:
+            warnings.append(f"Plan {f.id}: {plan}")
     lines += [*warnings, *([""] if warnings else [])]
 
     lines += _questions_section(paths)
@@ -491,6 +536,15 @@ def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: 
               f"Rate limited (429): {status['rate_limited']}", f"Wall time: {_duration(status['elapsed_s'])}", ""]
     lines += _quality_section(state, events)
     write_atomic(paths.report, "\n".join(lines))
+
+
+def _plan_summary(paths: RunPaths, feature_id: str) -> str:
+    """The Planner's summary for a feature (`run_dir/plans/<id>.json`, written by run_feature); "" when absent."""
+    try:
+        data = json.loads((paths.run_dir / "plans" / f"{feature_id}.json").read_text(encoding="utf-8"))
+        return " ".join(str(data["summary"]).split())
+    except (OSError, ValueError, KeyError, TypeError):
+        return ""
 
 
 def _questions_section(paths: RunPaths) -> list[str]:

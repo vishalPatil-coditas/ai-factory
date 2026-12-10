@@ -1,5 +1,8 @@
 import subprocess
 from pathlib import Path
+from types import SimpleNamespace
+
+import pytest
 
 from factory import cli
 from factory.cli import parse_env_file
@@ -79,7 +82,7 @@ def test_cmd_proxy_missing_openrouter_key_warns(monkeypatch, tmp_path, capsys):
 def _outcome(tmp_path, verdict, branch="factory/r1"):
     from types import SimpleNamespace
 
-    paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md")
+    paths = SimpleNamespace(run_dir=tmp_path / "run", report=tmp_path / "run" / "report.md", repo=tmp_path / "run" / "repo")
     return SimpleNamespace(verdict=verdict, paths=paths, delivery_branch=branch)
 
 
@@ -119,7 +122,9 @@ def test_run_flags_reach_run_problem(monkeypatch, tmp_path):
     ]) == 0
     s = seen["settings"]
     assert seen["problem"] == Path("p.md") and seen["repo"] == url  # a URL is passed through untouched
-    assert seen["kw"] == {"ref": "v2", "run_id": "mine"}
+    assert seen["kw"] == {"ref": "v2", "run_id": "mine", "overrides": {
+        "coder": "aider", "stack": "node-jest", "test_cmd": ["npm", "test", "--", "--reporters", "jest-junit"],
+        "push": True, "ask_questions": False, "team_name": "team-z"}}  # saved so `factory resume` re-applies them
     assert s.stack == "node-jest" and s.test_cmd == ["npm", "test", "--", "--reporters", "jest-junit"]
     assert s.coder == "aider" and s.push is True and s.ask_questions is False and s.team_name == "team-z"
 
@@ -131,7 +136,7 @@ def test_run_defaults_leave_settings_alone(monkeypatch, tmp_path):
     assert cli.main(["run", "--request", "req.md"]) == 0  # --request is an alias of --problem
     s = seen["settings"]
     assert s.push is False and s.ask_questions is True and s.stack == "auto" and s.test_cmd == []
-    assert seen["kw"] == {"ref": None, "run_id": None}
+    assert seen["kw"] == {"ref": None, "run_id": None, "overrides": {}}
 
 
 def test_resume_command(monkeypatch, tmp_path, capsys):
@@ -210,3 +215,30 @@ def test_setup_runs_tests_with_test_timeout(monkeypatch, tmp_path):
     assert seen["timeout"] == 77
 
 
+def test_failed_branch_delivery_names_the_run_copy(monkeypatch, tmp_path, capsys):
+    monkeypatch.setattr(cli, "run_problem", lambda *a, **kw: _outcome(tmp_path, "full_green", branch=""))
+    assert cli.main(["run", "--problem", "req.md"]) == 0
+    captured = capsys.readouterr()
+    assert "delivery branch" not in captured.out
+    assert "branch delivery failed" in captured.err and str(tmp_path / "run" / "repo") in captured.err
+    assert "nothing was delivered" not in captured.err
+
+
+@pytest.mark.parametrize("windows, text, expected", [
+    (False, 'npm test -- --reporters "jest-junit"', ["npm", "test", "--", "--reporters", "jest-junit"]),
+    (False, "py -m pytest 'a b'", ["py", "-m", "pytest", "a b"]),
+    (False, r"C:\py\python.exe -m pytest", ["C:pypython.exe", "-m", "pytest"]),  # what POSIX splitting does to it
+    (True, r"C:\py\python.exe -m pytest", ["C:\\py\\python.exe", "-m", "pytest"]),
+    (True, r'"C:\Program Files\py\python.exe" -m pytest --junitxml={junit}',
+     ["C:\\Program Files\\py\\python.exe", "-m", "pytest", "--junitxml={junit}"]),
+    (True, 'npm test -- --reporters "jest-junit"', ["npm", "test", "--", "--reporters", "jest-junit"]),
+])
+def test_split_command_both_platforms(windows, text, expected):
+    assert cli.split_command(text, windows=windows) == expected
+
+
+def test_split_command_defaults_to_the_host_os(monkeypatch):
+    monkeypatch.setattr(cli, "os", SimpleNamespace(name="nt"))  # not os.name itself: pathlib reads it
+    assert cli.split_command(r"C:\a\b.exe x") == ["C:\\a\\b.exe", "x"]
+    monkeypatch.setattr(cli, "os", SimpleNamespace(name="posix"))
+    assert cli.split_command("a 'b c'") == ["a", "b c"]

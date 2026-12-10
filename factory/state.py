@@ -1,7 +1,7 @@
 """Run state (`run_dir/state.json`): what `factory resume` needs to continue a run."""
 
 from pathlib import Path
-from typing import Literal
+from typing import Any, Literal
 
 from pydantic import BaseModel, ValidationError
 
@@ -40,6 +40,7 @@ class RunState(BaseModel):
     delivery_branch: str = ""
     features: list[FeatureState] = []
     verdict: str | None = None
+    overrides: dict[str, Any] = {}  # CLI flags (--push, --coder, ...) re-applied by `factory resume`
 
 
 def load_state(run_dir: Path) -> RunState:

@@ -14,7 +14,7 @@ from factory.coders.base import child_env
 from factory.config import load_settings
 from factory.errors import FactoryError
 from factory.intake import is_url
-from factory.runner import resume_run, run_problem
+from factory.runner import apply_overrides, resume_run, run_problem
 from factory.stacks import BUILTIN, render_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -136,12 +136,25 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         return 0
 
 
+def split_command(text: str, windows: bool | None = None) -> list[str]:
+    """Split a `--test-cmd` string into tokens. POSIX `shlex` treats a backslash as an escape and would eat the
+    separators of a Windows path, so on Windows the split is non-POSIX and surrounding quotes are stripped."""
+    windows = os.name == "nt" if windows is None else windows
+    if not windows:
+        return shlex.split(text)
+    tokens = shlex.split(text, posix=False)
+    return [t[1:-1] if len(t) >= 2 and t[0] == t[-1] and t[0] in "\"'" else t for t in tokens]
+
+
 def _print_outcome(outcome) -> int:
     print(f"verdict: {outcome.verdict}")
     print(f"run dir: {outcome.paths.run_dir}")
     print(f"report: {outcome.paths.report}")
     if outcome.delivery_branch:
         print(f"delivery branch: {outcome.delivery_branch}")
+    elif outcome.verdict in ("full_green", "partial"):
+        repo = getattr(outcome.paths, "repo", "the run copy")
+        print(f"warning: the branch delivery failed; the code is in the run copy: {repo}", file=sys.stderr)
     if outcome.verdict == "no_progress":
         print("warning: no_progress: the coder made no verified progress; nothing was delivered", file=sys.stderr)
         return 2
@@ -164,22 +177,25 @@ def _guarded(fn) -> int:
 
 def cmd_run(args: argparse.Namespace) -> int:
     settings = load_settings(ROOT / "factory.toml")
+    overrides: dict = {}  # this run only (factory.toml is untouched); saved in state.json for `factory resume`
     if args.coder:
-        settings.coder = args.coder  # this run only; factory.toml is untouched
+        overrides["coder"] = args.coder
     if args.stack:
-        settings.stack = args.stack
+        overrides["stack"] = args.stack
     if args.test_cmd:
-        settings.test_cmd = shlex.split(args.test_cmd)
+        overrides["test_cmd"] = split_command(args.test_cmd)
     if args.push:
-        settings.push = True
+        overrides["push"] = True
     if args.no_questions:
-        settings.ask_questions = False
+        overrides["ask_questions"] = False
     if args.team:
-        settings.team_name = args.team
+        overrides["team_name"] = args.team
+    apply_overrides(settings, overrides)
     source = args.repo or str(settings.target_repo)
     if not is_url(source):
         source = str(Path(source).resolve())  # a relative path means the cwd
-    return _guarded(lambda: run_problem(Path(args.problem), source, settings, ref=args.ref, run_id=args.run_id))
+    return _guarded(lambda: run_problem(Path(args.problem), source, settings, ref=args.ref, run_id=args.run_id,
+                                       overrides=overrides))
 
 
 def cmd_resume(args: argparse.Namespace) -> int:

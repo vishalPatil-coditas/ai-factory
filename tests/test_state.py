@@ -75,3 +75,13 @@ def test_state_file_is_utf8_lf(tmp_path):
     raw = (tmp_path / "state.json").read_bytes()
     assert b"\r\n" not in raw
     assert "Café" in raw.decode("utf-8")
+
+
+def test_overrides_round_trip_and_default_empty(tmp_path):
+    from factory.state import RunState, load_state, save_state
+
+    old = RunState(run_id="r", problem_path="p", repo_source="s", pristine="x", url=None, ref=None)
+    assert old.overrides == {}
+    old.overrides = {"push": True, "test_cmd": ["npm", "test"]}
+    save_state(tmp_path, old)
+    assert load_state(tmp_path).overrides == {"push": True, "test_cmd": ["npm", "test"]}
