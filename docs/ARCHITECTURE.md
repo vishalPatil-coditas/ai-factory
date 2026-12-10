@@ -202,7 +202,7 @@ The Jest profile installs `jest-junit` with `npm install --no-save`, so it never
 ## 6. How it runs alone
 
 - **Run loop** (`factory/runner.py`, `run_problem`). Intake, run copy, stack, context and rules, Manager, questions, then features in order, a retry pass, the verdict, a check that the pristine repo is unchanged, the report. Before anything is created, a **proxy check** (`preflight` in `factory/llm.py`) fails fast if the LiteLLM proxy is not up.
-- **State** (`factory/state.py`). `<run dir>/state.json` is rewritten after every step. It holds the stack profile, each feature's status and shas, the last green sha, the delivery branch, and the overrides the run was started with (`--push`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, `--team`).
+- **State** (`factory/state.py`). `<run dir>/state.json` is rewritten after every step. It holds the stack profile, each feature's status and shas, the last green sha, the delivery branch, and the pull request number and url, and the overrides the run was started with (`--push`, `--merge`, `--deploy`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, `--team`).
 - **Resume** (`resume_run`). `factory resume <run id>` resets the run copy to the last green sha, re-applies the saved overrides and continues from the first feature that is not `done`. It starts a **fresh, full** `run_budget_s`. It refuses a run that stopped before the Manager finished.
 - **Retry pass.** After the last feature, each `failed` or `partial` feature gets one more attempt, with its earlier failure summary as feedback, if budget remains (`retry_failed_features`).
 - **Questions** (`factory/questions.py`). Only the Manager asks (and the stack resolver, for a test command). Questions are written to `questions.json`. Only `blocking` questions pause the run, for at most `question_timeout_s` (120 s). The run polls `answers.json` every 2 seconds. An unanswered question uses its default assumption, and `report.md` says which answers were assumed. With `--no-questions` the run never waits.
@@ -219,7 +219,18 @@ The factory delivers in three places, because we do not yet know how the organis
 2. **A local branch** `factory/<run id>` in the pristine repo (the clone in `workspace/`, or the path you gave). It is updated by a `git fetch` into that ref after each `done` or `partial` feature, so the branch you have checked out and its files are never touched (`deliver_branch` in `factory/intake.py`).
 3. **A pushed branch** `factory/<run id>` on the original URL, only if the repo was a URL and push is on (`--push` or the box on the screen). A failed push is logged and shown. The last push is retried once at the end of the run.
 
-`report.md` and the screen show the final sha, the branch name, and the checkout command. If the organisers want something else (a merge into `main`, a zip), that is a small step to add on the day.
+`report.md` and the screen show the final sha, the branch name, and the checkout command.
+
+### Delivery end: build, pull request, merge, deploy
+
+After the last push, `_conclude` in `factory/runner.py` runs the delivery end, before `run_end`; none of it can change the verdict, and an aborted run skips it.
+
+1. **Build check** (`build_command` in `factory/stacks.py`, `run_build` in `factory/verifier.py`). The finished code is built once in the run copy with the same scrubbed environment as the test runs: `npm run build` (or `npx tsc --noEmit`), `compileall` for Python, `gradlew build -x test`, `mvn -q -DskipTests package`. Event `build_check`. It runs whether or not push is on.
+2. **Pull request** (`factory/ship.py`, through the `gh` CLI, only when push worked for the final head and the URL is on github.com). Opens a PR from `factory/<run id>` (draft unless `full_green` and the build passed), or updates the open one after a resume, with `report.md` minus local paths as the body (`render_report(for_pr=True)`). Then it posts a comment review (GitHub does not let an account approve its own PR) with each feature's reviewer verdict, required changes and standards hits, and the build result. Events `pr`, `pr_review`.
+3. **Merge**, off by default (`--merge`). `merge_blockers` refuses unless the verdict is `full_green`, every feature has `reviewer_approved`, the build did not fail, and there was no `standards_waived` or `secrets_found` event. Then it polls `gh pr checks` (a repo without CI is treated as "no checks" after 60 s) and runs `gh pr merge --squash --match-head-commit <pushed sha>`; never `--admin`, `--auto` or `--delete-branch`. A repo that requires an approving review is reported as "a person must approve and merge". Events `pr_checks`, `merge`.
+4. **Deploy**, off by default (`--deploy`, needs merge). Finds the deploy workflow (`deploy_workflow`, else an active one named like "deploy"), watches the run the merge started or triggers it with `workflow_dispatch`, and waits for its conclusion. Event `deploy`.
+
+`gh` needs `gh auth login` with the `repo` and `workflow` scopes (or `GH_TOKEN`). All of it is shown in `report.md` (*Delivery* section), in `status.json` (`delivery`) and on the run page; `status.md` keeps its fixed slide format.
 
 ## 8. The trail it leaves
 
@@ -262,13 +273,13 @@ Every field is computed from the event log and git, never typed by a person:
 - `cost`: tokens priced with `prices_per_mtok`; see section 10.
 - `stuck on`: `waiting for answers (q1), 2m left`, `rate limited by the model provider` (a 429 in the last 5 minutes), `feature fN failed: ...` (in the last 10 minutes), `error: ...`, or `nothing`.
 
-**Final report** (`report.md`, from `write_report` in `factory/runner.py`): verdict, delivery branch and checkout command, push failure if any, final commit, stack and test command, a table of features (status, attempts, new tests, hold-out, reviewer), warnings (done with no new tests, green but not approved by the reviewer, failed or partial reasons), the Planner's summaries, questions with answered or assumed, known-failing baseline tests, secrets findings, usage (tokens, calls, 429s, wall time) and test-quality notes.
+**Final report** (`report.md`, from `write_report` in `factory/runner.py`): verdict, delivery branch and checkout command, push failure if any, final commit, stack and test command, a table of features (status, attempts, new tests, hold-out, reviewer), warnings (done with no new tests, green but not approved by the reviewer, failed or partial reasons), the Planner's summaries, questions with answered or assumed, a Delivery section (build, PR, review comment, checks, merge, deploy), known-failing baseline tests, secrets findings, usage (tokens, calls, 429s, wall time) and test-quality notes.
 
 ## 9. Control screen
 
 `uv run factory ui` serves a local web page (`factory/ui_server.py`, static files in `ui/`). It uses the Python standard library only, with plain HTML, CSS and JavaScript, polling every 2 seconds. It loads no external files, so it works on event wifi.
 
-**What it shows.** *New run*: problem statement (typed, or loaded from a `.md` or `.txt` file), repo URL or path, ref, stack, test command, coder, a push box (off by default), team name, a "skip questions" box. *Run page*: the status block as text, the feature list with a state per feature, the current station, tests passing, commits, tokens, elapsed time and budget left, the questions with an answer box each and the countdown, a live tail of events, the delivery branch with a copy button, and the buttons **Stop** (asks to confirm), **Resume** and **Open report**. *Runs*: past runs, newest first.
+**What it shows.** *New run*: problem statement (typed, or loaded from a `.md` or `.txt` file), repo URL or path, ref, stack, test command, coder, a push box (off by default), "Merge when checks pass" (needs push) and "Deploy after merge" (needs merge) boxes, team name, a "skip questions" box. *Run page*: the status block as text, the feature list with a state per feature, the current station, tests passing, commits, tokens, elapsed time and budget left, the questions with an answer box each and the countdown, a live tail of events, the delivery branch with a copy button, the delivery lines (build, PR link, checks, merge, deploy), and the buttons **Stop** (asks to confirm), **Resume** and **Open report**. *Runs*: past runs, newest first.
 
 A run is a **separate process** (`python -m factory.cli run ...`). `<runs folder>/active.json` records its id and process id. So a run keeps going if the browser closes or the screen server is restarted. Only one run at a time (a second start gets HTTP 409).
 

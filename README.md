@@ -66,7 +66,7 @@ uv run factory run --problem problem.md --repo ../some-local-repo --ref main --n
 uv run factory resume <run id>
 ```
 
-`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. For a run started on the screen it is the start time plus a slug of the problem's first line, and it is shown at the top of the run page. `resume` continues a stopped run from its last green commit. It keeps that run's overrides (`--push`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, and the matching fields on the New run page), which are saved in `state.json` and re-applied. It starts a **fresh, full `run_budget_s`**, so near the freeze lower `run_budget_s` in `factory.toml` before resuming. A run that stopped before the Manager produced its features cannot be resumed; start a new run.
+`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. For a run started on the screen it is the start time plus a slug of the problem's first line, and it is shown at the top of the run page. `resume` continues a stopped run from its last green commit. It keeps that run's overrides (`--push`, `--merge`, `--deploy`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, and the matching fields on the New run page), which are saved in `state.json` and re-applied. It starts a **fresh, full `run_budget_s`**, so near the freeze lower `run_budget_s` in `factory.toml` before resuming. A run that stopped before the Manager produced its features cannot be resumed; start a new run.
 
 ## Commands
 
@@ -76,7 +76,7 @@ uv run factory proxy
 uv run factory ui [--port 8765] [--host 127.0.0.1]
 uv run factory run --problem FILE [--repo URL_OR_PATH] [--ref REF] [--stack NAME]
                    [--test-cmd "CMD"] [--coder openhands|aider] [--push]
-                   [--no-questions] [--run-id NAME] [--team NAME]
+                   [--merge] [--deploy] [--no-questions] [--run-id NAME] [--team NAME]
 uv run factory resume RUN_ID
 uv run factory eval [--only STEM ...]
 ```
@@ -88,11 +88,13 @@ uv run factory eval [--only STEM ...]
 | `run` | Runs the whole flow on a problem statement. `--request` is an alias of `--problem`. Without `--repo` it uses `target_repo` from `factory.toml` (TinyDB). |
 | `--test-cmd` | Overrides the stack's test command. Put `{junit}` where the JUnit report path goes, for example `--test-cmd "npx vitest run --reporter=junit --outputFile={junit}"`. |
 | `--push` | Also push the result to the repo's URL (off by default). Works only when `--repo` is a URL; with a local path nothing is pushed. |
+| `--merge` | Squash-merge the pull request when every gate and the repo's checks pass (off by default). Needs `--push`. |
+| `--deploy` | Run the repo's deploy workflow after the merge (off by default). Needs `--merge`. |
 | `--no-questions` | Do not wait for answers; use the Manager's assumptions. |
 | `--team` | Team name in the status report (default: `team_name` in `factory.toml`). |
 | `eval` | Runs the requests in `evals/requests/` and scores them with the hidden tests. Stems: `01-pluck`, `02-between-query`, `03-search-limit`, `04-read-only`, `05-multi-feature`, `11-ts-shipping`, `12-ts-cart-merge`. |
 
-`--coder`, `--stack`, `--test-cmd`, `--push`, `--no-questions` and `--team` apply to that run only; `factory.toml` is not changed.
+`--coder`, `--stack`, `--test-cmd`, `--push`, `--merge`, `--deploy`, `--no-questions` and `--team` apply to that run only; `factory.toml` is not changed.
 
 Exit codes of `run` and `resume`: `0` for `full_green` or `partial`, `2` for `no_progress` (nothing was delivered), `1` for anything else, `130` when you press Ctrl+C (the run stays resumable).
 
@@ -103,6 +105,8 @@ Three places, so that any way the organisers collect the code finds it:
 1. **The run copy**: `<runs folder>/<run id>/repo`, at the last green commit, with the full commit trail. Commit messages start with `factory:` and name the feature (`f3/7 done: <title>`).
 2. **A local branch `factory/<run id>`** in the pristine repo (the clone in `workspace/`, or the local path you gave). It is updated after each finished feature. The branch you have checked out and its files are never touched. Check it out with `git -C <repo> checkout factory/<run id>`.
 3. **Pushed** to branch `factory/<run id>` on the original URL, only if the repo was given as a URL and you passed `--push` or ticked the push box. With a local path, `--push` or the box pushes nothing. A failed push is logged and shown, never fatal.
+
+**Delivery after the push** (needs the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`, scopes `repo` and `workflow`). At the end of a run the factory builds the code once (the build check: `npm run build` or `tsc --noEmit`, `compileall` for Python, Gradle or Maven without tests; it never changes the verdict). When the repo is a GitHub URL and the push worked, it then opens a pull request from `factory/<run id>` with the run report as its body (a draft unless the verdict is `full_green` and the build passed), updates that pull request on a resume, and posts the factory's review (reviewer verdict, required changes, standards hits, build result) as a comment. **Merging is off by default.** With `--merge` it waits for the repo's checks and squash-merges only if the verdict is `full_green`, the Reviewer approved every feature, the build passed, and no secrets or waived standards hit was recorded; it never uses `--admin` or `--auto`, and a repo that requires a human approval is left for a person. With `--deploy` it then runs the repo's deploy workflow (`deploy_workflow` in `factory.toml`, else any active workflow with "deploy" in its name) and waits for it. Every step is shown in the report's *Delivery* section and on the run page; a failed step is logged, never fatal.
 
 The runs folder is `../factory-runs` next to this repo (override with the environment variable `FACTORY_RUNS_ROOT`). A run folder holds:
 
@@ -146,6 +150,12 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `question_timeout_s` | 120 | How long to wait for answers |
 | `ask_questions` | true | false = never wait |
 | `push` | false | Push `factory/<run id>` to the repo URL |
+| `build_check` | true | Build the finished code once at the end (a failed build never changes the verdict) |
+| `pr` / `pr_review` | true / true | With push: open a pull request / post the factory's review comment on it |
+| `merge` / `deploy` | false / false | Merge the pull request when all gates and checks pass / run the deploy workflow after it (`--merge`, `--deploy`) |
+| `deploy_workflow` | empty | Workflow file or name to run for a deploy; empty = auto-detect |
+| `pr_base` | empty | Base branch of the pull request; empty = the `--ref` branch, else the default branch |
+| `build_timeout_s` / `checks_timeout_s` / `deploy_timeout_s` | 600 / 900 / 900 | Limits for the build, for waiting on the repo's checks, and for the deploy run |
 | `rules_dir` | `rules` | Folder of organiser rules, see [rules/README.md](rules/README.md) |
 | `stack` | `auto` | A profile name, or `auto` |
 | `test_cmd` | `[]` | Test command override, as a list of arguments |
