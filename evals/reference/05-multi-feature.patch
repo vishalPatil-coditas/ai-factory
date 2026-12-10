@@ -1,0 +1,85 @@
+diff --git a/tinydb/database.py b/tinydb/database.py
+index 0cd2b7e..6082c59 100644
+--- a/tinydb/database.py
++++ b/tinydb/database.py
+@@ -248,6 +248,21 @@ class TinyDB(TableBase):
+         if self._opened:
+             self.close()
+ 
++    def first(self, cond=None):
++        """
++        Get the first document of the default table, or ``None``.
++
++        If ``cond`` is given, get the first document matching it instead.
++
++        >>> db.first()
++        >>> db.first(Query().f1 == 42)
++
++        :param cond: an optional query
++        """
++        table = self.table(self.default_table_name)
++        documents = table.all() if cond is None else table.search(cond)
++        return documents[0] if documents else None
++
+     def __getattr__(self, name):
+         """
+         Forward all unknown attribute calls to the default table instance.
+diff --git a/tinydb/queries.py b/tinydb/queries.py
+index cdab9fb..28d5e35 100644
+--- a/tinydb/queries.py
++++ b/tinydb/queries.py
+@@ -326,6 +326,27 @@ class Query(QueryInstance):
+             ('>=', self._path, rhs)
+         )
+ 
++    def length_between(self, low: int, high: int) -> QueryInstance:
++        """
++        Test that the length of a dict value (string, list, tuple, dict...)
++        is between ``low`` and ``high``, both bounds inclusive.
++
++        >>> Query().f1.length_between(3, 8)
++
++        :param low: The smallest accepted length
++        :param high: The largest accepted length
++        """
++        def test(value):
++            try:
++                return low <= len(value) <= high
++            except TypeError:
++                return False
++
++        return self._generate_test(
++            test,
++            ('length_between', self._path, low, high)
++        )
++
+     def exists(self) -> QueryInstance:
+         """
+         Test for a dict where a provided key exists.
+diff --git a/tinydb/table.py b/tinydb/table.py
+index bffd7ea..3f7e58b 100644
+--- a/tinydb/table.py
++++ b/tinydb/table.py
+@@ -706,6 +706,22 @@ class Table:
+ 
+         return len(self._read_table())
+ 
++    def count_where(self, **fields) -> int:
++        """
++        Count the documents in which every given field equals the given value.
++
++        Called without arguments, all documents are counted. A document that
++        lacks one of the fields does not match.
++
++        >>> table.count_where(role='admin', active=True)
++
++        :param fields: the field names and the values they must be equal to
++        """
++        return sum(
++            1 for doc in self
++            if all(key in doc and doc[key] == value for key, value in fields.items())
++        )
++
+     def __iter__(self) -> Iterator[Document]:
+         """
+         Iterate over all documents stored in the table.

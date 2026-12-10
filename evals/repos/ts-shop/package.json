@@ -1,0 +1,17 @@
+{
+  "name": "ts-shop",
+  "version": "1.0.0",
+  "description": "Small shopping-cart library used as a TypeScript practice repo",
+  "license": "MIT",
+  "private": true,
+  "main": "src/index.ts",
+  "scripts": {
+    "test": "jest"
+  },
+  "devDependencies": {
+    "@types/jest": "^29.5.12",
+    "jest": "^29.7.0",
+    "ts-jest": "^29.2.5",
+    "typescript": "^5.5.4"
+  }
+}

@@ -1,0 +1,26 @@
+diff --git a/src/cart.ts b/src/cart.ts
+index 69a7b42..05c1840 100644
+--- a/src/cart.ts
++++ b/src/cart.ts
+@@ -24,6 +24,21 @@ export class Cart {
+     }
+   }
+ 
++  /**
++   * Add everything in `other` to this cart and return this cart. Quantities of SKUs
++   * already here are summed (keeping this cart's product details); new SKUs are
++   * appended in the order of `other`. `other` is not changed.
++   */
++  mergeFrom(other: Cart): this {
++    if (other === this) {
++      return this;
++    }
++    for (const line of other.items()) {
++      this.addItem(line.product, line.quantity);
++    }
++    return this;
++  }
++
+   /** Remove a SKU from the cart. Returns true if it was there. */
+   removeItem(sku: string): boolean {
+     return this.lines.delete(sku);

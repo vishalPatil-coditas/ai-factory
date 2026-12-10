@@ -1,0 +1,2 @@
+repo = "workspace/ts-shop"
+hidden_dest = "tests/hidden"

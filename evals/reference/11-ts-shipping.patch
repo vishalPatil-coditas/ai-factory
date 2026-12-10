@@ -1,0 +1,21 @@
+diff --git a/src/money.ts b/src/money.ts
+index e8cf00c..55ec0aa 100644
+--- a/src/money.ts
++++ b/src/money.ts
+@@ -41,3 +41,16 @@ export function sumCents(values: number[]): number {
+     return total + value;
+   }, 0);
+ }
++
++/**
++ * Shipping cost in cents: 499 for standard shipping, free from 5000 cents,
++ * plus 1000 for express. An empty order (0 cents) costs nothing.
++ */
++export function calculateShipping(subtotalCents: number, options: { express?: boolean } = {}): number {
++  assertCents(subtotalCents);
++  if (subtotalCents === 0) {
++    return 0;
++  }
++  const standard = subtotalCents >= 5000 ? 0 : 499;
++  return options.express ? standard + 1000 : standard;
++}

@@ -1,0 +1,4 @@
+# eval assets must keep LF so reference patches apply on Windows checkouts
+evals/repos/** text eol=lf
+evals/reference/*.patch text eol=lf
+evals/hidden_tests/** text eol=lf
