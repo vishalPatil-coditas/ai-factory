@@ -51,6 +51,7 @@ class TestFiles(BaseModel):
     __test__ = False
 
     files: list[TestFile] = Field(min_length=1)
+    holdout_files: list[TestFile] = []
 
 
 class Feature(BaseModel):

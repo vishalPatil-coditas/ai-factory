@@ -1,14 +1,36 @@
-"""Codebase analyst: tree + symbol index, plus one cheap summary call, cached by HEAD sha."""
+"""Codebase analyst: tree + symbol index, plus one cheap summary call, cached by HEAD sha and stack.
+
+Also collects the rules files a repo (and the factory's own rules/ folder) hands to the agents, and
+picks one existing test file as a style example for the Test Writer.
+"""
 
 import ast
+import re
 import subprocess
 from pathlib import Path, PurePosixPath
 
 from factory import prompts
 from factory.llm import LLMClient
+from factory.stacks import StackProfile, count_test_decls, is_test_path
 from factory.workspace import head
 
 MAX_INDEX_LINES = 300
+MAX_SOURCE_BYTES = 500_000  # larger files are skipped by the symbol index
+RULES_CAP_CHARS = 12_000
+RULES_PATTERNS = [
+    "AGENTS.md",
+    "CLAUDE.md",
+    ".cursorrules",
+    ".cursor/rules/**",
+    ".github/copilot-instructions.md",
+    "CONTRIBUTING.md",
+    "**/SKILL.md",
+    "skills/**",
+    "docs/**/*standard*",
+    "docs/**/*guideline*",
+]
+_RULES_TRUNCATED = "[rules truncated]"
+_SKIP_DIRS = {".git", "node_modules", "target", "build", "dist", "__pycache__", ".venv", "venv", ".gradle", "bin", "obj"}
 
 
 def _git_files(repo: Path) -> list[str]:
@@ -24,9 +46,21 @@ def _git_files(repo: Path) -> list[str]:
     return sorted(f for f in out.split("\0") if f)
 
 
-def _is_test_file(rel: str) -> bool:
-    p = PurePosixPath(rel)
-    return "tests" in p.parts[:-1] or p.name.startswith("test_") or p.name.endswith("_test.py")
+def _walk_files(repo: Path) -> list[str]:
+    """Fallback for a directory that is not a git repo: every file, minus build and vendor folders."""
+    found: list[str] = []
+    for path in repo.rglob("*"):
+        rel = path.relative_to(repo)
+        if path.is_file() and not _SKIP_DIRS.intersection(rel.parts[:-1]):
+            found.append(rel.as_posix())
+    return sorted(found)
+
+
+def _repo_files(repo: Path) -> list[str]:
+    try:
+        return _git_files(repo)
+    except (subprocess.CalledProcessError, OSError):
+        return _walk_files(repo) if repo.is_dir() else []
 
 
 def _signature(node: ast.FunctionDef | ast.AsyncFunctionDef) -> str:
@@ -55,19 +89,37 @@ def _file_symbols(tree: ast.Module) -> list[str]:
     return lines
 
 
-def _symbol_index(repo: Path, files: list[str]) -> tuple[list[str], list[str]]:
+def _regex_symbols(source: str, patterns: list[re.Pattern[str]]) -> list[str]:
+    """Lines of `source` that a symbol pattern matches (group 1, whitespace-collapsed); first pattern wins."""
+    lines: list[str] = []
+    for line in source.splitlines():
+        for pattern in patterns:
+            match = pattern.search(line)
+            if match:
+                lines.append("  " + " ".join(match.group(1).split()))
+                break
+    return lines
+
+
+def _symbol_index(repo: Path, files: list[str], profile: StackProfile) -> tuple[list[str], list[str]]:
     index: list[str] = []
     skipped: list[str] = []
+    use_ast = profile.source_exts == [".py"]
+    patterns = [] if use_ast else [re.compile(p) for p in profile.symbol_patterns]
+    if not use_ast and not patterns:
+        return index, skipped
+    exts = tuple(profile.source_exts)
     for rel in files:
-        if not rel.endswith(".py") or _is_test_file(rel):
+        if not rel.endswith(exts) or is_test_path(profile, rel):
             continue
         try:
+            if (repo / rel).stat().st_size > MAX_SOURCE_BYTES:
+                continue
             source = (repo / rel).read_text(encoding="utf-8", errors="replace")
-            tree = ast.parse(source)
+            symbols = _file_symbols(ast.parse(source)) if use_ast else _regex_symbols(source, patterns)
         except (SyntaxError, ValueError, OSError):
             skipped.append(rel)
             continue
-        symbols = _file_symbols(tree)
         if symbols:
             index.append(f"{rel}:")
             index.extend(symbols)
@@ -76,16 +128,99 @@ def _symbol_index(repo: Path, files: list[str]) -> tuple[list[str], list[str]]:
     return index, skipped
 
 
-def build_context(repo: Path, llm: LLMClient, cache_dir: Path) -> str:
-    cache_file = cache_dir / f"{head(repo)}.md"
+def _glob_regex(pattern: str) -> re.Pattern[str]:
+    """Glob to regex: `**/` is any directories (or none), `**` anything, `*` and `?` stay inside a segment."""
+    out, i = [], 0
+    while i < len(pattern):
+        if pattern.startswith("**/", i):
+            out.append("(?:.*/)?")
+            i += 3
+        elif pattern.startswith("**", i):
+            out.append(".*")
+            i += 2
+        elif pattern[i] == "*":
+            out.append("[^/]*")
+            i += 1
+        elif pattern[i] == "?":
+            out.append("[^/]")
+            i += 1
+        else:
+            out.append(re.escape(pattern[i]))
+            i += 1
+    return re.compile("".join(out) + r"\Z", re.IGNORECASE)
+
+
+def _read_text(path: Path) -> str | None:
+    try:
+        return path.read_text(encoding="utf-8").strip()
+    except (OSError, UnicodeDecodeError):
+        return None
+
+
+def collect_rules(repo: Path, rules_dir: Path | None) -> str:
+    """Rules text for the agents: the factory's rules_dir files first, then the repo's rules files."""
+    blocks: list[tuple[str, str]] = []
+    if rules_dir is not None and Path(rules_dir).is_dir():
+        for path in sorted(Path(rules_dir).rglob("*")):
+            text = _read_text(path) if path.is_file() else None
+            if text:
+                blocks.append((f"{Path(rules_dir).name}/{path.relative_to(rules_dir).as_posix()}", text))
+    files = _repo_files(Path(repo))
+    seen: set[str] = set()
+    for pattern in RULES_PATTERNS:
+        regex = _glob_regex(pattern)
+        for rel in files:
+            if rel in seen or not regex.match(rel):
+                continue
+            seen.add(rel)
+            text = _read_text(Path(repo) / rel)
+            if text:
+                blocks.append((rel, text))
+    out = ""
+    for rel, text in blocks:
+        block = f"### {rel}\n{text}\n\n"
+        if len(out) + len(block) > RULES_CAP_CHARS:
+            room = max(RULES_CAP_CHARS - len(out), 0)
+            return (out + block[:room]).rstrip() + f"\n{_RULES_TRUNCATED}\n"
+        out += block
+    return out.rstrip()
+
+
+def example_test(repo: Path, profile: StackProfile, max_lines: int = 60) -> str:
+    """Path and first lines of the smallest existing test file that declares tests; "" if there is none."""
+    exts = tuple(profile.source_exts)
+    candidates: list[tuple[int, str, str]] = []
+    for rel in _repo_files(Path(repo)):
+        if not rel.endswith(exts) or not is_test_path(profile, rel):
+            continue
+        try:
+            size = (Path(repo) / rel).stat().st_size
+        except OSError:
+            continue
+        text = _read_text(Path(repo) / rel) if size <= MAX_SOURCE_BYTES else None
+        if text:
+            candidates.append((size, rel, text))
+    if not candidates:
+        return ""
+    declaring = [c for c in candidates if count_test_decls(profile, c[2]) > 0]
+    _, rel, text = min(declaring or candidates)
+    return rel + "\n" + "\n".join(text.splitlines()[:max_lines])
+
+
+def build_context(repo: Path, llm: LLMClient, cache_dir: Path, profile: StackProfile) -> str:
+    cache_file = cache_dir / f"{head(repo)}-{profile.name}.md"
     if cache_file.is_file():
         return cache_file.read_text(encoding="utf-8")
 
     files = _git_files(repo)
-    index, skipped = _symbol_index(repo, files)
+    index, skipped = _symbol_index(repo, files, profile)
+    example = example_test(repo, profile)
     parts = ["## Files", *files, "", "## Symbols (public, non-test)", *index]
     if skipped:
         parts += ["", "## Could not parse (skipped)", *skipped]
+    parts += ["", "## Stack", f"{profile.name}; test command: {' '.join(profile.test_cmd)}"]
+    if example:
+        parts += ["", "## Example test file", example]
     deterministic = "\n".join(parts)
 
     summary = llm.complete(

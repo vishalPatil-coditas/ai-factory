@@ -13,7 +13,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Literal
 
-from factory.agents.analyst import build_context
+from factory.agents.analyst import build_context, example_test
 from factory.agents.planner import make_plan
 from factory.agents.reviewer import review
 from factory.agents.test_writer import remove_tests, revise_tests, write_tests
@@ -224,7 +224,7 @@ def _execute(
                 approved: bool | None) -> RunOutcome:
         return RunOutcome(run_id, verdict, head(repo), loops, new_passed, new_total, approved, paths)
 
-    context = build_context(repo, llm, settings.runs_root / ".context-cache")
+    context = build_context(repo, llm, settings.runs_root / ".context-cache", profile)
     paths.context.write_text(context, encoding="utf-8", newline="\n")
     log.log(AGENT, "context", chars=len(context))
 
@@ -245,7 +245,10 @@ def _execute(
     new_ids: set[str] = set()
     r: TestResult | None = None
     for attempt in range(1, 2 + settings.test_writer_repairs):
-        files = write_tests(plan, context, repo, llm, feedback, settings.json_retries)
+        written = write_tests(plan, context, repo, llm, feedback, settings.json_retries, profile,
+                              example_test(repo, profile))
+        remove_tests(written.holdout)  # hold-out handling arrives with the v2 feature loop
+        files = written.visible
         r = run_tests(repo, profile, paths.run_dir / f"junit-tests-{attempt}.xml",
                       settings.test_timeout_s)
         modules = _modules(repo, files)
@@ -293,7 +296,8 @@ def _execute(
         failures = summarize_failures(r) + "\n\nFailure details of your new tests:\n" + details
         reset_hard(repo, checkpoint_sha)
         try:
-            revise_tests(plan, context, repo, llm, files, failures, diff_text(repo, tests_sha), settings.json_retries)
+            revise_tests(plan, context, repo, llm, files, failures, diff_text(repo, tests_sha), settings.json_retries,
+                         profile)
         except Exception as exc:  # FactoryError or a transient LLM/provider error: the revision is optional
             reset_hard(repo, checkpoint_sha)
             log.log(AGENT, "tests_revision_rejected", loop=loop, reason=f"{type(exc).__name__}: {exc}"[:500])

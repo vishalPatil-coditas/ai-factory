@@ -1,18 +1,27 @@
-"""Test Writer agent: plan -> new test files written into the repo."""
+"""Test Writer agent: plan -> new test files (visible and hold-out) written into the repo."""
 
 import json
-from pathlib import Path
+from dataclasses import dataclass
+from pathlib import Path, PurePosixPath
 
 from pydantic import Field, field_validator, model_validator
 
 from factory import prompts
 from factory.llm import LLMClient
 from factory.schemas import Plan, TestFile, TestFiles
+from factory.stacks import StackProfile, is_test_path
 
-TESTS_DIR = "tests"
+NAME_MARKER = "factory"
+HOLDOUT_MARKER = "holdout"
 
 
-def _check_path(raw: str, repo: Path) -> str:
+@dataclass
+class WrittenTests:
+    visible: list[Path]
+    holdout: list[Path]
+
+
+def _check_path(raw: str, repo: Path, profile: StackProfile, marker: str | None = None) -> str:
     """Return the normalised path, or raise ValueError describing why it is not allowed."""
     path = raw.replace("\\", "/")
     parts = path.split("/")
@@ -20,33 +29,45 @@ def _check_path(raw: str, repo: Path) -> str:
         raise ValueError(f"test path must be relative to the repo: {raw!r}")
     if ".." in parts:
         raise ValueError(f"test path must not contain '..': {raw!r}")
-    if parts[0] != TESTS_DIR or len(parts) < 2:
-        raise ValueError(f"test files must live under {TESTS_DIR}/: {raw!r}")
-    name = parts[-1]
-    if not (name.startswith("test_factory_") and name.endswith(".py")):
-        raise ValueError(f"test file name must match test_factory_*.py: {raw!r}")
+    if not is_test_path(profile, path):
+        raise ValueError(
+            f"{raw!r} is not a test file path for {profile.name} "
+            f"(test file patterns: {', '.join(profile.test_globs)}; test folders: {', '.join(profile.test_dirs)})"
+        )
+    name = PurePosixPath(path).name
+    if NAME_MARKER not in name.lower():
+        raise ValueError(f"test file name must contain '{NAME_MARKER}': {raw!r}")
+    if marker and marker not in name.lower():
+        raise ValueError(f"hold-out test file name must contain '{marker}': {raw!r}")
     if (repo / path).exists():
         raise ValueError(f"test file already exists, choose a new name: {raw!r}")
     return path
 
 
-def _validating_models(repo: Path) -> type[TestFiles]:
-    """Build TestFiles subclasses that validate paths against this repo."""
+def _validating_models(repo: Path, profile: StackProfile) -> type[TestFiles]:
+    """Build TestFiles subclasses that validate paths against this repo and stack."""
 
     class _File(TestFile):
         @field_validator("path")
         @classmethod
         def _check(cls, value: str) -> str:
-            return _check_path(value, repo)
+            return _check_path(value, repo, profile)
+
+    class _HoldoutFile(TestFile):
+        @field_validator("path")
+        @classmethod
+        def _check(cls, value: str) -> str:
+            return _check_path(value, repo, profile, HOLDOUT_MARKER)
 
     class _Files(TestFiles):
         files: list[_File] = Field(min_length=1)
+        holdout_files: list[_HoldoutFile] = []
 
         @model_validator(mode="after")
         def _unique(self) -> "_Files":
-            paths = [f.path for f in self.files]
+            paths = [f.path.lower() for f in [*self.files, *self.holdout_files]]
             if len(paths) != len(set(paths)):
-                raise ValueError("test file paths must be unique within one reply")
+                raise ValueError("test file paths must be unique across files and holdout_files")
             return self
 
     return _Files
@@ -59,10 +80,16 @@ def write_tests(
     llm: LLMClient,
     feedback: str | None,
     retries: int,
-) -> list[Path]:
+    profile: StackProfile,
+    example: str,
+) -> WrittenTests:
     """Ask the model for new test files, validate them, write them, return absolute paths."""
     prompt = prompts.load(
         "test_writer",
+        stack=profile.name,
+        test_cmd=" ".join(profile.test_cmd),
+        hints=profile.test_writer_hints,
+        example=example or "(the repository has no test file yet)",
         plan=plan.model_dump_json(indent=2),
         context=context,
         feedback=(
@@ -75,17 +102,21 @@ def write_tests(
     result = llm.complete_json(
         "planner",
         [{"role": "user", "content": prompt}],
-        _validating_models(repo),
+        _validating_models(repo, profile),
         agent="test_writer",
         retries=retries,
     )
-    written: list[Path] = []
-    for file in result.files:
-        target = repo / file.path
-        target.parent.mkdir(parents=True, exist_ok=True)
-        target.write_text(file.content, encoding="utf-8", newline="\n")
-        written.append(target)
-    return written
+
+    def write(group: list[TestFile]) -> list[Path]:
+        written: list[Path] = []
+        for file in group:
+            target = repo / file.path
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_text(file.content, encoding="utf-8", newline="\n")
+            written.append(target)
+        return written
+
+    return WrittenTests(visible=write(result.files), holdout=write(result.holdout_files))
 
 
 def remove_tests(paths: list[Path]) -> None:
@@ -111,6 +142,7 @@ def _revising_models(owned: set[str]) -> type[TestFiles]:
 
     class _Files(TestFiles):
         files: list[_File] = Field(min_length=1)
+        holdout_files: list[TestFile] = Field(default=[], max_length=0)  # hold-out files are never revised
 
         @model_validator(mode="after")
         def _same_set(self) -> "_Files":
@@ -131,16 +163,20 @@ def revise_tests(
     failures: str,
     diff: str,
     retries: int,
+    profile: StackProfile,
 ) -> list[Path]:
     """Ask the model to rewrite its own test files once; only those files may be returned."""
     owned = {Path(f).relative_to(repo).as_posix() for f in files}
     current = "\n\n".join(
-        f"File: {rel}\n```python\n{(repo / rel).read_text(encoding='utf-8')}\n```" for rel in sorted(owned)
+        f"File: {rel}\n```\n{(repo / rel).read_text(encoding='utf-8')}\n```" for rel in sorted(owned)
     )
     if len(diff) > MAX_DIFF_CHARS:
         diff = diff[:MAX_DIFF_CHARS] + "\n[diff truncated]"
     prompt = prompts.load(
         "test_writer_revise",
+        stack=profile.name,
+        test_cmd=" ".join(profile.test_cmd),
+        hints=profile.test_writer_hints,
         plan=plan.model_dump_json(indent=2),
         context=context,
         tests=current,

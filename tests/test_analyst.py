@@ -1,7 +1,11 @@
 import subprocess
 
-from factory.agents.analyst import build_context
+from factory.agents.analyst import RULES_CAP_CHARS, build_context, collect_rules, example_test
+from factory.stacks import BUILTIN
 from tests.fakes import FakeLLM
+
+PY = BUILTIN["python-pytest"]
+NODE = BUILTIN["node-vitest"]
 
 
 def _commit(repo, message):
@@ -14,13 +18,14 @@ def _commit(repo, message):
 def test_build_context_indexes_symbols(mini_repo, tmp_path):
     llm = FakeLLM({"analyst": ["Conventions: plain functions. Test command: pytest", "unused"]})
     cache = tmp_path / "cache"
-    out = build_context(mini_repo, llm, cache)
+    out = build_context(mini_repo, llm, cache, PY)
     assert "def add(a, b)" in out
     assert "Conventions: plain functions" in out
-    assert "def test_add" not in out
+    symbols = out.split("## Symbols")[1].split("## Stack")[0]
+    assert "def test_add" not in symbols  # tests are not indexed (the example test file is a separate section)
     assert llm.calls == [("cheap", "analyst")]
 
-    again = build_context(mini_repo, llm, cache)
+    again = build_context(mini_repo, llm, cache, PY)
     assert again == out
     assert len(llm.calls) == 1
     assert len(list(cache.glob("*.md"))) == 1
@@ -37,7 +42,7 @@ def test_build_context_skips_tests_and_unparsable(mini_repo, tmp_path):
         encoding="utf-8",
     )
     _commit(mini_repo, "more")
-    out = build_context(mini_repo, FakeLLM({"analyst": ["summary"]}), tmp_path / "cache")
+    out = build_context(mini_repo, FakeLLM({"analyst": ["summary"]}), tmp_path / "cache", PY)
     assert "class Foo" in out
     assert "def run(self, x: int) -> int" in out
     assert "_hidden" not in out and "_private" not in out
@@ -51,6 +56,105 @@ def test_index_capped_at_300_lines(mini_repo, tmp_path):
         "".join(f"def f{i}(): ...\n" for i in range(500)), encoding="utf-8"
     )
     _commit(mini_repo, "big")
-    out = build_context(mini_repo, FakeLLM({"analyst": ["s"]}), tmp_path / "c")
+    out = build_context(mini_repo, FakeLLM({"analyst": ["s"]}), tmp_path / "c", PY)
     assert "def f0()" in out
     assert "def f499()" not in out
+
+
+def _node_repo(tmp_path):
+    repo = tmp_path / "node repo"
+    (repo / "src").mkdir(parents=True)
+    (repo / "src" / "cart.ts").write_text(
+        "export class Cart {\n  add(x: number): void {}\n}\n"
+        "export function add(a: number, b: number): number {\n  return a + b;\n}\n"
+        "function hidden() {}\n",
+        encoding="utf-8",
+    )
+    (repo / "src" / "cart.test.ts").write_text(
+        "import { add } from './cart';\ntest('adds', () => { expect(add(1, 2)).toBe(3); });\n",
+        encoding="utf-8",
+    )
+    (repo / "README.md").write_text("hello\n", encoding="utf-8")
+    subprocess.run(["git", "init"], cwd=repo, check=True, capture_output=True)
+    subprocess.run(["git", "config", "user.name", "t"], cwd=repo, check=True)
+    subprocess.run(["git", "config", "user.email", "t@example.com"], cwd=repo, check=True)
+    _commit(repo, "init")
+    return repo
+
+
+def test_symbol_index_typescript(tmp_path):
+    repo = _node_repo(tmp_path)
+    out = build_context(repo, FakeLLM({"analyst": ["sum"]}), tmp_path / "c", NODE)
+    symbols = out.split("## Symbols")[1].split("## Stack")[0]
+    assert "export function add(a: number, b: number): number" in symbols
+    assert "export class Cart" in symbols
+    assert "src/cart.ts:" in symbols
+    assert "src/cart.test.ts:" not in symbols
+    assert "## Stack" in out and NODE.name in out and "vitest" in out
+    assert "## Example test file" in out
+    assert "src/cart.test.ts" in out.split("## Example test file")[1]
+
+
+def test_context_cache_key_includes_profile(mini_repo, tmp_path):
+    cache = tmp_path / "cache"
+    llm = FakeLLM({"analyst": ["one", "two"]})
+    build_context(mini_repo, llm, cache, PY)
+    build_context(mini_repo, llm, cache, NODE)
+    assert len(llm.calls) == 2
+    names = sorted(p.name for p in cache.glob("*.md"))
+    assert len(names) == 2
+    assert names[0].endswith("-node-vitest.md") and names[1].endswith("-python-pytest.md")
+
+
+def test_analyst_prompt_is_stack_neutral():
+    from factory import prompts
+
+    text = prompts.load("analyst", deterministic="X")
+    assert "pytest" not in text.lower() and "Python" not in text
+
+
+def _write(repo, rel, text):
+    path = repo / rel
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(text, encoding="utf-8", newline="\n")
+
+
+def test_collect_rules_order_and_cap(mini_repo, tmp_path):
+    rules = tmp_path / "rules"
+    _write(rules, "potato.md", "login uses Potato")
+    _write(mini_repo, "CONTRIBUTING.md", "contrib text")
+    _write(mini_repo, "AGENTS.md", "agents text")
+    _write(mini_repo, ".cursor/rules/style.mdc", "cursor style")
+    _write(mini_repo, "docs/api/coding-standards.md", "standards text")
+    _write(mini_repo, "docs/unrelated.md", "NOT A RULE")
+    _commit(mini_repo, "rules")
+    out = collect_rules(mini_repo, rules)
+    order = [out.index(x) for x in ("login uses Potato", "agents text", "cursor style", "contrib text", "standards text")]
+    assert order == sorted(order)
+    assert "### AGENTS.md\nagents text" in out
+    assert "NOT A RULE" not in out
+    assert "[rules truncated]" not in out
+
+    _write(mini_repo, "AGENTS.md", "A" * (RULES_CAP_CHARS * 2))
+    _commit(mini_repo, "big")
+    big = collect_rules(mini_repo, rules)
+    assert big.rstrip().endswith("[rules truncated]")
+    assert len(big) <= RULES_CAP_CHARS + 100
+    assert "login uses Potato" in big  # factory rules come first and survive the cap
+
+
+def test_collect_rules_empty(mini_repo, tmp_path):
+    assert collect_rules(mini_repo, None) == ""
+    assert collect_rules(mini_repo, tmp_path / "missing") == ""
+    assert collect_rules(tmp_path / "not-a-repo", None) == ""
+
+
+def test_example_test_picks_existing_file(mini_repo, tmp_path):
+    out = example_test(mini_repo, PY)
+    assert out.startswith("tests/test_calc.py")
+    assert "def test_add()" in out
+    _write(mini_repo, "tests/test_big.py", "".join(f"def test_{i}():\n    pass\n" for i in range(200)))
+    _commit(mini_repo, "big test")
+    assert example_test(mini_repo, PY).startswith("tests/test_calc.py")  # smallest wins
+    assert len(example_test(mini_repo, PY, max_lines=3).splitlines()) <= 4
+    assert example_test(mini_repo, NODE) == ""
