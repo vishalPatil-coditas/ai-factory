@@ -12,7 +12,7 @@ from pathlib import Path
 
 from factory.config import Settings
 from factory.events import RunLog
-from factory.orchestrator import RunOutcome, _error_outcome, _stopgap_profile, run_pipeline
+from factory.orchestrator import RunOutcome, _error_outcome, _stopgap_profile
 from factory.usage import is_rate_limited, parse_aider_tokens  # noqa: F401 (parse_aider_tokens re-exported)
 from factory.verifier import run_tests
 from factory.workspace import RunPaths, new_run_id
@@ -22,6 +22,11 @@ HIDDEN_PREFIX = "tests.hidden."  # junit classname prefix of tests under tests/h
 
 # provider trouble visible in a coder's output tail (Aider hides the HTTP error behind its own messages)
 _CODER_INFRA = re.compile(r"rate[ _-]?limit|\b429\b|\b504\b|timeout|request too large|upstream", re.IGNORECASE)
+
+def run_pipeline(*args, **kwargs):
+    """Removed with the trial's single-request pipeline; the v2 run arrives in Task 15."""
+    raise NotImplementedError("run_pipeline was replaced by orchestrator.run_feature; the v2 run arrives in Task 15")
+
 
 TOKENS_NOTE = ("tokens = proxy LLM calls (analyst, planner, test writer, reviewer) plus coder tokens parsed "
                "from Aider's 'Tokens:' lines (logged as llm_call events by the Aider coder); OpenHands coder "

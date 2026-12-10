@@ -41,6 +41,22 @@ def test_make_plan_fails_after_retries():
 
 def test_prompts_load_is_cwd_independent(tmp_path, monkeypatch):
     monkeypatch.chdir(tmp_path)
-    text = load("planner", request="REQ", context="CTX", schema="{SCHEMA}")
+    text = load("planner", request="REQ", context="CTX", rules="RULES", schema="{SCHEMA}")
     assert "REQ" in text and "CTX" in text and "{SCHEMA}" in text
     assert "1-2 source files" in text
+
+
+def test_make_plan_passes_rules_and_checkable_rule_instruction():
+    llm = FakeLLM({"planner": [json.dumps(VALID)]})
+    seen = []
+    real = llm.complete
+
+    def spy(alias, messages, agent):
+        seen.append(messages[0]["content"])
+        return real(alias, messages, agent)
+
+    llm.complete = spy
+    make_plan("r", "c", llm, retries=3, rules="Login uses Potato.")
+    assert "Login uses Potato." in seen[0]
+    assert "acceptance criteria" in seen[0].lower() and "rule" in seen[0].lower()
+    make_plan("r", "c", FakeLLM({"planner": [json.dumps(VALID)]}), retries=3)  # rules are optional

@@ -12,12 +12,16 @@ from urllib.parse import urlparse
 from factory.coders.base import child_env
 from factory.config import load_settings
 from factory.errors import FactoryError
-from factory.orchestrator import run_pipeline
 from factory.stacks import BUILTIN, render_cmd
 
 ROOT = Path(__file__).resolve().parent.parent
 TINYDB_URL = "https://github.com/msiemens/tinydb"
 TINYDB_TAG = "v4.9.0"
+
+
+def run_pipeline(*args, **kwargs):
+    """Removed with the trial's single-request pipeline; the v2 run arrives in Task 11."""
+    raise NotImplementedError("run_pipeline was replaced by orchestrator.run_feature; the v2 run arrives in Task 11")
 
 
 def parse_env_file(path: Path) -> dict[str, str]:

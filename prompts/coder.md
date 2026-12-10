@@ -13,9 +13,10 @@ Files you should change:
 {files}
 
 Rules:
-- Do not modify test files, `conftest.py`, or pytest configuration (`pytest.ini`, `tox.ini`, `setup.cfg`, `pyproject.toml` pytest sections). Do not create new test files.
+- Do not modify test files or test configuration (the test runner's config files and settings). Do not create new test files, and do not skip or disable tests.
 - Keep the change minimal and match the existing code style.
 - Do not use git commit or git reset. Leave your changes in the working tree.
 - When you are done, run the existing tests once if it is cheap to do so, then stop and give a one-line summary.
 
+{rules}
 {feedback}

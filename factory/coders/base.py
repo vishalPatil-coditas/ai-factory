@@ -21,18 +21,28 @@ class CoderResult:
 
 
 class CoderAdapter(ABC):
+    # Extra read-only context such as the run's RULES.md (set by the run; Aider passes each as --read).
+    # Assign a new list to an instance; never mutate this shared default.
+    read_files: list[Path] = []
+
     @abstractmethod
     def run(self, task: Task, plan: Plan, repo: Path, feedback: str | None) -> CoderResult:
         """Implement `task` in `repo`; `feedback` carries failures from the previous attempt."""
 
 
-def coder_prompt(task: Task, plan: Plan, feedback: str | None) -> str:
+def coder_prompt(task: Task, plan: Plan, feedback: str | None, read_files: list[Path] | None = None) -> str:
+    rules = (
+        "Follow the repository and organiser rules in these read-only files:\n"
+        + "\n".join(f"- {p}" for p in read_files) + "\n"
+        if read_files else ""
+    )
     return load(
         "coder",
         description=task.description,
         summary=plan.summary,
         criteria="\n".join(f"- {c}" for c in plan.acceptance_criteria),
         files="\n".join(f"- {f}" for f in task.files),
+        rules=rules,
         feedback=f"Feedback from the previous attempt (fix these problems):\n{feedback}\n" if feedback else "",
     )
 

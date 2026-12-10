@@ -50,7 +50,7 @@ class AiderCoder(CoderAdapter):
         self.log = log
 
     def run(self, task: Task, plan: Plan, repo: Path, feedback: str | None) -> CoderResult:
-        prompt = coder_prompt(task, plan, feedback)
+        prompt = coder_prompt(task, plan, feedback, self.read_files)
         env = child_env(self.settings, {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
         _exclude_aider_files(repo)
         with tempfile.TemporaryDirectory(prefix="factory-coder-") as tmp:
@@ -80,6 +80,7 @@ class AiderCoder(CoderAdapter):
                 "diff",
                 "--message-file",
                 str(message_file),
+                *[arg for path in self.read_files for arg in ("--read", str(path))],
                 *task.files,
             ]
             outcome = run_with_timeout(cmd, env=env, timeout=self.settings.coder_timeout_s, cwd=repo)

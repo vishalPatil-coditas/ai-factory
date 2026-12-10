@@ -7,12 +7,17 @@ Rules:
 - Do not ask questions. If something is unclear, make a reasonable choice and record it in "assumptions".
 - "acceptance_criteria" must be concrete, checkable behaviours (at least one).
 - "test_plan" lists what the tests should verify.
+- Follow the repository and organiser rules below. Where a rule can be checked by a test (for example a required
+  library, name, format, status code or error message), add it to "acceptance_criteria" so the tests check it.
 
 Feature request:
 {request}
 
 Repository context:
 {context}
+
+Repository and organiser rules:
+{rules}
 
 Respond with JSON matching this schema:
 {schema}

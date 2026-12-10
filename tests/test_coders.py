@@ -63,6 +63,50 @@ def test_coder_prompt_without_feedback():
     assert "Feedback" not in coder_prompt(TASK, PLAN, None)
 
 
+def test_coder_prompt_is_language_neutral():
+    prompt = coder_prompt(TASK, PLAN, None)
+    assert "Do not modify test files or test configuration" in prompt
+    assert "pytest" not in prompt.lower() and "conftest" not in prompt
+
+
+def test_coder_prompt_names_read_only_rules_files(tmp_path):
+    rules = tmp_path / "RULES.md"
+    assert "RULES.md" not in coder_prompt(TASK, PLAN, None)
+    assert str(rules) in coder_prompt(TASK, PLAN, None, [rules])
+
+
+def test_coder_read_files_default_empty():
+    assert AiderCoder(Settings(), RunLog(Path("unused.jsonl"))).read_files == []
+
+
+def test_aider_passes_read_files(monkeypatch, tmp_path):
+    captured = {}
+    monkeypatch.setattr("factory.coders.aider_coder.run_with_timeout",
+                        _fake_run(captured, ProcessOutcome(returncode=0, output="", timed_out=False)))
+    coder = AiderCoder(Settings(), RunLog(tmp_path / "e.jsonl"))
+    rules = tmp_path / "run dir" / "RULES.md"
+    coder.read_files = [rules]
+    coder.run(TASK, PLAN, tmp_path, None)
+    cmd = captured["cmd"]
+    assert cmd[cmd.index("--read") + 1] == str(rules)
+    assert cmd[-1:] == TASK.files  # task files still come last
+
+
+def test_openhands_prompt_names_read_files(monkeypatch, tmp_path):
+    captured = {}
+
+    def run(cmd, env, timeout, cwd=None):
+        captured["prompt"] = Path(cmd[cmd.index("--prompt-file") + 1]).read_text(encoding="utf-8")
+        return ProcessOutcome(returncode=0, output="", timed_out=False)
+
+    monkeypatch.setattr("factory.coders.openhands_coder.run_with_timeout", run)
+    coder = OpenHandsCoder(Settings(), RunLog(tmp_path / "e.jsonl"))
+    rules = tmp_path / "RULES.md"
+    coder.read_files = [rules]
+    coder.run(TASK, PLAN, tmp_path, None)
+    assert str(rules) in captured["prompt"]
+
+
 def _fake_run(captured, outcome):
     def run(cmd, env, timeout, cwd=None):
         captured["cmd"] = cmd

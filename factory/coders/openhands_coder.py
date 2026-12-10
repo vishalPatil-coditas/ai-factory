@@ -25,7 +25,7 @@ class OpenHandsCoder(CoderAdapter):
         self.log = log
 
     def run(self, task: Task, plan: Plan, repo: Path, feedback: str | None) -> CoderResult:
-        prompt = coder_prompt(task, plan, feedback)
+        prompt = coder_prompt(task, plan, feedback, self.read_files)
         env = child_env(
             self.settings,
             {

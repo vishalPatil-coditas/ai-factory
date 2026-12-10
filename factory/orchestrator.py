@@ -1,35 +1,45 @@
-"""The orchestrator: runs the whole pipeline and owns checkpoint / revert-to-green.
+"""The orchestrator: runs one feature (`run_feature`) and owns checkpoint / revert-to-green.
 
-Trust model (spec, "What green means"): only the Verifier decides pass/fail. The
-working tree is only ever left at a checkpoint that was verified green for the old
-tests and at least as good as the previous checkpoint for the new tests; every
-other state is reverted with `reset_hard`.
+Trust model (spec, "What green means"): only the Verifier decides pass/fail. The working tree is
+only ever left at a checkpoint that was verified green for the tests that passed at the feature's
+baseline and at least as good as the previous checkpoint for the new tests; every other state is
+reverted with `reset_hard`. Tests that already failed at the baseline are "known failing" and
+ignored. Hold-out tests live outside the repo while the Coder runs and are copied in only to check
+them; the Coder hears their names, never their code.
 """
 
+import fnmatch
+import shutil
 import subprocess
 import sys
 import time
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
-from factory.agents.analyst import build_context, example_test
+from factory.agents.analyst import example_test
 from factory.agents.planner import make_plan
 from factory.agents.reviewer import review
 from factory.agents.test_writer import remove_tests, revise_tests, write_tests
-from factory.coders import get_coder
 from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
-from factory.errors import FactoryError
 from factory.events import RunLog
-from factory.llm import LLMClient, ProxyLLM, preflight
-from factory.reporter import write_report, write_status
-from factory.stacks import BUILTIN, StackProfile, with_test_cmd
+from factory.llm import LLMClient
+from factory.secrets import format_hits, scan
+from factory.stack_setup import install
+from factory.stacks import (
+    BUILTIN,
+    StackProfile,
+    count_test_decls,
+    is_artifact,
+    with_test_cmd,
+)
 from factory.verifier import (
     TestResult,
     added_skip_markers,
+    compile_crash_right_reason,
     failed_for_right_reason,
-    is_build_artifact,
+    missing_symbols,
     protected_violations,
     run_lint,
     run_tests,
@@ -39,12 +49,9 @@ from factory.workspace import (
     RunPaths,
     changed_files,
     commit_all,
-    create_run,
     diff_text,
     head,
-    new_run_id,
     reset_hard,
-    snapshot,
 )
 
 AGENT = "orchestrator"
@@ -52,10 +59,15 @@ _now = time.monotonic  # patched in tests
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 Verdict = Literal["full_green", "partial", "baseline_red", "no_progress", "error"]
+FeatureStatus = Literal["done", "partial", "failed"]
+SUMMARY_MAX_CHARS = 300
+FEEDBACK_INSTALL_CHARS = 3000
 
 
 @dataclass
 class RunOutcome:
+    """A whole run's outcome (read by the reporter and the evals)."""
+
     run_id: str
     verdict: Verdict
     final_sha: str
@@ -66,17 +78,33 @@ class RunOutcome:
     paths: RunPaths
 
 
-def _modules(repo: Path, files: list[Path]) -> set[str]:
-    """Dotted module names as they appear in junit classnames (`tests.test_factory_x`)."""
-    return {Path(f).relative_to(repo).with_suffix("").as_posix().replace("/", ".") for f in files}
+@dataclass
+class FeatureContext:
+    settings: Settings
+    llm: LLMClient
+    coder: CoderAdapter
+    repo: Path
+    run_dir: Path
+    log: RunLog
+    profile: StackProfile
+    context: str
+    rules: str
+    checklist: str  # checklists/standards.md text
 
 
-def _new_ids(ids: set[str], modules: set[str]) -> set[str]:
-    def belongs(test_id: str) -> bool:
-        classname = test_id.split("::", 1)[0]
-        return any(classname == m or classname.startswith(m + ".") for m in modules)
-
-    return {i for i in ids if belongs(i)}
+@dataclass
+class FeatureOutcome:
+    feature_id: str
+    status: FeatureStatus
+    start_sha: str
+    end_sha: str
+    loops: int
+    new_passed: int
+    new_total: int
+    holdout_passed: int
+    holdout_total: int
+    reviewer_approved: bool | None
+    summary: str  # one line, e.g. the last failure summary's head; used as retry feedback
 
 
 def _wrong_reason_feedback(wrong: dict[str, str]) -> str:
@@ -84,14 +112,14 @@ def _wrong_reason_feedback(wrong: dict[str, str]) -> str:
     return (
         "These new tests failed for the WRONG reason: the test code itself is broken (bad setup, wrong "
         "argument types, or a mistake unrelated to the missing feature). Fix the test code, not the feature. "
-        "Before the feature exists every test must fail only with AttributeError, ImportError, a "
-        "wrong-signature TypeError or a failed assert.\n" + lines
+        "Before the feature exists every test must fail only because the feature is missing (a missing "
+        "symbol, a wrong signature or a failed assertion).\n" + lines
     )
 
 
 def _stopgap_profile(settings: Settings) -> StackProfile:
     """The python-pytest profile, or with `settings.test_cmd` as its command (a `--junitxml={junit}` flag is
-    appended when the override names no `{junit}`). Replaced by the stack resolver in a later task."""
+    appended when the override names no `{junit}`). Used by the evals until they move to the v2 runner."""
     profile = BUILTIN["python-pytest"]
     if not settings.test_cmd:
         return profile
@@ -99,22 +127,6 @@ def _stopgap_profile(settings: Settings) -> StackProfile:
     if not any("{junit}" in token for token in cmd):
         cmd.append("--junitxml={junit}")
     return with_test_cmd(profile, cmd)
-
-
-def _changed_since(repo: Path, sha: str) -> list[str]:
-    return [p for p in changed_files(repo, sha) if not is_build_artifact(p)]
-
-
-def _end_fields(outcome: RunOutcome) -> dict:
-    return {
-        "run_id": outcome.run_id,
-        "verdict": outcome.verdict,
-        "final_sha": outcome.final_sha,
-        "loops": outcome.loops,
-        "new_tests_passed": outcome.new_tests_passed,
-        "new_tests_total": outcome.new_tests_total,
-        "reviewer_approved": outcome.reviewer_approved,
-    }
 
 
 def _best_effort(log: RunLog, what: str, fn, *args):
@@ -144,7 +156,7 @@ def _start_reporter(settings: Settings, run_dir: Path) -> subprocess.Popen:
 def _stop_reporter(proc: subprocess.Popen) -> None:
     """Kill the reporter's whole process tree (on Windows the venv launcher spawns a child python).
 
-    Nothing is lost: `run_pipeline` writes the final status snapshot itself before stopping it.
+    Nothing is lost: the run writes the final status snapshot itself before stopping it.
     """
     if proc.poll() is None:
         _kill_tree(proc)
@@ -161,189 +173,300 @@ def _error_outcome(run_id: str, paths: RunPaths, events: list[dict]) -> RunOutco
     return RunOutcome(run_id, "error", sha, loops, 0, total, None, paths)
 
 
-def run_pipeline(
-    request_path: Path,
-    settings: Settings,
-    llm: LLMClient | None = None,
-    coder: CoderAdapter | None = None,
-    run_id: str | None = None,
-    start_reporter: bool = True,
-) -> RunOutcome:
-    if llm is None or coder is None:
-        preflight(settings)  # fail fast, before any run directory exists
-    run_id = run_id or new_run_id(request_path)
-    pristine_before = snapshot(settings.target_repo)
-    paths = create_run(settings.target_repo, settings.runs_root, run_id)
-    log = RunLog(paths.events)
-    llm = llm or ProxyLLM(settings, log)
-    coder = coder or get_coder(settings, log)
-    reporter = _best_effort(log, "start", _start_reporter, settings, paths.run_dir) if start_reporter else None
-
-    try:
-        try:
-            outcome = _execute(request_path, settings, llm, coder, run_id, paths, log, pristine_before)
-        except Exception as exc:
-            log.log(AGENT, "run_end", run_id=run_id, verdict="error", error=f"{type(exc).__name__}: {exc}")
-            _best_effort(log, "report", lambda: write_report(paths, _error_outcome(run_id, paths, log.read()),
-                                                              log.read()))
-            raise
-        finally:
-            pristine_changed = snapshot(settings.target_repo) != pristine_before
-            if pristine_changed:
-                log.log(AGENT, "pristine_changed", target_repo=str(settings.target_repo))
-        if pristine_changed:
-            outcome.verdict = "error"
-        log.log(AGENT, "run_end", **_end_fields(outcome))
-        _best_effort(log, "report", lambda: write_report(paths, outcome, log.read()))
-        return outcome
-    finally:
-        # final snapshot, includes run_end
-        _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root)
-        if reporter is not None:
-            _best_effort(log, "stop", _stop_reporter, reporter)
+# --- run_feature helpers -------------------------------------------------------------------
 
 
-def _execute(
-    request_path: Path,
-    settings: Settings,
-    llm: LLMClient,
-    coder: CoderAdapter,
-    run_id: str,
-    paths: RunPaths,
-    log: RunLog,
-    pristine_before: tuple[str, str],
-) -> RunOutcome:
-    repo = paths.repo
-    profile = _stopgap_profile(settings)
+def _feature_title(request: str, feature_id: str) -> str:
+    """The first line of the request after `# Feature <id>: `, else the first line without leading #."""
+    lines = [line.strip() for line in request.strip().splitlines()]
+    first = lines[0] if lines else ""
+    prefix = f"# Feature {feature_id}: "
+    first = first.removeprefix(prefix)
+    return first.lstrip("#").strip() or feature_id
+
+
+def _one_line(text: str, limit: int = SUMMARY_MAX_CHARS) -> str:
+    return " ".join(text.split())[:limit]
+
+
+def _test_name(test_id: str) -> str:
+    """`classname::name` -> `name`: all the Coder may hear about a hidden check."""
+    return test_id.split("::", 1)[-1]
+
+
+def _changed(repo: Path, sha: str, profile: StackProfile) -> list[str]:
+    return [p for p in changed_files(repo, sha) if not is_artifact(profile, p)]
+
+
+def _manifests(paths: list[str], profile: StackProfile) -> list[str]:
+    """Changed files whose basename matches a marker in `profile.detect` (package.json, pom.xml, ...)."""
+    patterns = [PurePosixPath(p).name for p in profile.detect]
+    return [p for p in paths if any(fnmatch.fnmatchcase(PurePosixPath(p).name, pat) for pat in patterns)]
+
+
+def _rel(repo: Path, files: list[Path]) -> list[str]:
+    return [Path(f).relative_to(repo).as_posix() for f in files]
+
+
+def _copy_tree_files(src_root: Path, dst_root: Path, rels: list[str]) -> None:
+    for rel in rels:
+        target = dst_root / rel
+        target.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(src_root / rel, target)
+
+
+def _remove(repo: Path, rels: list[str]) -> None:
+    remove_tests([repo / rel for rel in rels])
+
+
+def _static_count(root: Path, rels: list[str], profile: StackProfile) -> int:
+    return sum(count_test_decls(profile, (root / rel).read_text(encoding="utf-8")) for rel in rels)
+
+
+@dataclass
+class _Check:
+    """The right-reason verdict on one run of freshly written tests."""
+
+    ok: bool
+    new_ids: set[str]  # empty when a compile crash was accepted
+    wrong: dict[str, str]
+    feedback: str
+
+
+def _check_new_tests(r: TestResult, baseline: TestResult, files: list[str], profile: StackProfile) -> _Check:
+    """New tests (set difference against the baseline) must exist and fail only because the feature is
+    missing; a build broken only by the new files counts too (spec 5.2.2, 5.2.5)."""
+    if r.crashed:
+        if compile_crash_right_reason(r.output, files, profile):
+            return _Check(True, set(), {}, "")
+        return _Check(False, set(), {}, summarize_failures(r))
+    new_ids = r.ids - baseline.ids
+    if not new_ids:
+        return _Check(False, set(), {}, summarize_failures(r))
+    wrong = {
+        test_id: r.failures.get(test_id, "")
+        for test_id in sorted(new_ids & r.failed)
+        if not failed_for_right_reason(r.failures.get(test_id, ""), profile)
+    }
+    return _Check(not wrong, new_ids, wrong, _wrong_reason_feedback(wrong) if wrong else "")
+
+
+def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, total: int,
+                deadline: float, retry_feedback: str | None = None) -> FeatureOutcome:
+    """Run one feature on top of the repo's HEAD: baseline, plan, tests (visible + hold-out), fix loop.
+
+    Ends `done` (visible and hold-out green; reviewed, review capped or reviewer unavailable; committed),
+    `partial` (a green checkpoint moved; the tree stays there) or `failed` (reset to the start).
+    `deadline` is a `_now()` value; the feature stops at it or at `feature_budget_s`, whichever is first.
+    An unexpected error resets the tree to the last checkpoint and propagates.
+    """
+    settings, profile, repo, llm = fc.settings, fc.profile, fc.repo, fc.llm
     started = _now()
-    log.log(AGENT, "run_start", run_id=run_id, request=str(request_path), target_repo=str(settings.target_repo),
-            pristine_sha=pristine_before[0])
-    request = Path(request_path).read_text(encoding="utf-8")
+    stop_at = min(started + settings.feature_budget_s, deadline)
+    tag = f"f{index}/{total}"
+    title = _feature_title(request, feature_id)
+    junit_dir = fc.run_dir / "junit" / feature_id
+    stash = fc.run_dir / "holdout" / feature_id
 
-    def outcome(verdict: Verdict, loops: int, new_passed: int, new_total: int,
-                approved: bool | None) -> RunOutcome:
-        return RunOutcome(run_id, verdict, head(repo), loops, new_passed, new_total, approved, paths)
+    def log(kind: str, **fields) -> None:
+        fc.log.log(AGENT, kind, feature=feature_id, **fields)
 
-    context = build_context(repo, llm, settings.runs_root / ".context-cache", profile)
-    paths.context.write_text(context, encoding="utf-8", newline="\n")
-    log.log(AGENT, "context", chars=len(context))
+    def tests(name: str) -> TestResult:
+        return run_tests(repo, profile, junit_dir / f"{name}.xml", settings.test_timeout_s)
 
-    baseline = run_tests(repo, profile, paths.run_dir / "junit-baseline.xml", settings.test_timeout_s)
-    log.log(AGENT, "baseline", passed=len(baseline.passed), failed=len(baseline.failed),
-            crashed=baseline.crashed, all_green=baseline.all_green)
-    if not baseline.all_green or baseline.empty:  # a zero-test baseline proceeds only from the v2 resolver on
-        return outcome("baseline_red", 0, 0, 0, None)
-
-    base_sha = head(repo)
-    plan = make_plan(request, context, llm, settings.json_retries)
-    paths.plan.write_text(plan.model_dump_json(indent=2), encoding="utf-8", newline="\n")
-    log.log(AGENT, "plan", summary=plan.summary, tasks=[t.id for t in plan.tasks])
-
-    # Test Writer: new tests must be collected (not crashed) before the loop starts.
-    feedback: str | None = None
-    files: list[Path] = []
-    new_ids: set[str] = set()
-    r: TestResult | None = None
-    for attempt in range(1, 2 + settings.test_writer_repairs):
-        written = write_tests(plan, context, repo, llm, feedback, settings.json_retries, profile,
-                              example_test(repo, profile))
-        remove_tests(written.holdout)  # hold-out handling arrives with the v2 feature loop
-        files = written.visible
-        r = run_tests(repo, profile, paths.run_dir / f"junit-tests-{attempt}.xml",
-                      settings.test_timeout_s)
-        modules = _modules(repo, files)
-        new_ids = _new_ids(r.passed | r.failed, modules)
-        collected = bool(new_ids) and not r.crashed
-        log.log(AGENT, "tests_written", attempt=attempt, files=[p.relative_to(repo).as_posix() for p in files],
-                collected=collected, crashed=r.crashed, new_tests=len(new_ids))
-        wrong = {
-            test_id: r.failures.get(test_id, "")
-            for test_id in sorted(new_ids & r.failed)
-            if not failed_for_right_reason(r.failures.get(test_id, ""), profile)
-        } if collected else {}
-        if wrong:
-            log.log(AGENT, "tests_wrong_reason", attempt=attempt, tests=wrong)
-        if collected and not wrong:
-            break
-        remove_tests(files)
-        feedback = _wrong_reason_feedback(wrong) if wrong else summarize_failures(r)
-    else:
-        log.log(AGENT, "no_valid_tests", attempts=1 + settings.test_writer_repairs)
-        files, new_ids = [], set()
-    new_total = len(new_ids)
-    if new_ids and r is not None and new_ids <= r.passed:
-        log.log(AGENT, "new_tests_already_pass", warning=True, count=new_total)
-
-    def new_passed(result: TestResult) -> int:
-        return len(new_ids & result.passed)
-
-    tests_sha = commit_all(repo, "factory: tests")
-    checkpoint_sha, checkpoint_new = tests_sha, (new_passed(r) if r is not None and new_ids else 0)
-    checklist = settings.checklist.read_text(encoding="utf-8")
-    log.log(AGENT, "loop_start", cap=settings.fix_loop_cap, tests_sha=tests_sha, new_tests_total=new_total)
-
-    feedback = None
-    verdict: Verdict | None = None
-    approved: bool | None = None
+    start_sha = head(repo)
+    checkpoint_sha = start_sha
     loops = 0
-    checkpoint_moved = False  # a loop produced a green checkpoint commit
-    revision_done = False  # the single mid-run test revision has been used (accepted or rejected)
+    new_ids: set[str] = set()
+    new_total = checkpoint_new = 0
+    holdout: list[str] = []  # repo-relative paths of the stashed hold-out files
+    holdout_passed = holdout_total = 0
+    approved: bool | None = None
 
-    def revise(loop: int, r: TestResult) -> TestResult | None:
-        """One mid-run test revision. Returns the new verify result if accepted, else None (tree reset)."""
-        nonlocal tests_sha, checkpoint_sha, checkpoint_new, new_ids, new_total
-        details = "\n".join(f"- {i}: {r.failures.get(i, '')}" for i in sorted(new_ids & r.failed))
-        failures = summarize_failures(r) + "\n\nFailure details of your new tests:\n" + details
-        reset_hard(repo, checkpoint_sha)
-        try:
-            revise_tests(plan, context, repo, llm, files, failures, diff_text(repo, tests_sha), settings.json_retries,
-                         profile)
-        except Exception as exc:  # FactoryError or a transient LLM/provider error: the revision is optional
-            reset_hard(repo, checkpoint_sha)
-            log.log(AGENT, "tests_revision_rejected", loop=loop, reason=f"{type(exc).__name__}: {exc}"[:500])
-            return None
-        rr = run_tests(repo, profile, paths.run_dir / f"junit-revision-{loop}.xml", settings.test_timeout_s)
-        revised_ids = _new_ids(rr.passed | rr.failed, modules)
-        if rr.crashed or not revised_ids:
-            reason = "revised tests do not collect"
-        elif not baseline.passed <= rr.passed:
-            reason = "pre-existing tests no longer pass"
-        elif len(revised_ids) < new_total:
-            reason = f"revision has fewer new tests ({len(revised_ids)}) than the original ({new_total})"
-        elif skips := added_skip_markers(repo, checkpoint_sha, profile):
-            reason = "revision adds skip/xfail markers: " + "; ".join(skips)[:300]
-        else:
-            new_ids, new_total = revised_ids, len(revised_ids)
-            tests_sha = checkpoint_sha = commit_all(repo, "factory: tests revised")
-            checkpoint_new = new_passed(rr)
-            log.log(AGENT, "tests_revised", loop=loop, tests=sorted(new_ids), new_passed=checkpoint_new,
-                    sha=tests_sha)
-            return rr
-        reset_hard(repo, checkpoint_sha)
-        log.log(AGENT, "tests_revision_rejected", loop=loop, reason=reason)
-        return None
+    def outcome(status: FeatureStatus, summary: str) -> FeatureOutcome:
+        return FeatureOutcome(feature_id, status, start_sha, head(repo), loops, checkpoint_new, new_total,
+                              holdout_passed, holdout_total, approved, _one_line(summary))
 
-    def over_budget(loop: int, where: str) -> bool:
-        elapsed = _now() - started
-        if elapsed <= settings.feature_budget_s:
-            return False
-        log.log(AGENT, "budget_exceeded", loop=loop, where=where, elapsed_s=round(elapsed),
-                budget_s=settings.feature_budget_s)
-        return True
+    if started > stop_at:  # no time left: do not spend model calls on a feature that cannot run
+        log("budget_exceeded", loop=0, where="before_feature", reason="deadline", elapsed_s=0,
+            budget_s=settings.feature_budget_s)
+        return outcome("failed", "no time left before the run deadline")
 
     try:
+        baseline = tests("baseline")
+        known_failing = baseline.failed
+        log("baseline", passed=len(baseline.passed), failed=len(baseline.failed), crashed=baseline.crashed,
+            empty=baseline.empty, known_failing=sorted(known_failing)[:50])
+        if baseline.crashed:
+            reset_hard(repo, start_sha)
+            return outcome("failed", "baseline crashed")
+
+        plan = make_plan(request, fc.context, llm, settings.json_retries, rules=fc.rules)
+        plans_dir = fc.run_dir / "plans"
+        plans_dir.mkdir(parents=True, exist_ok=True)
+        (plans_dir / f"{feature_id}.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8",
+                                                      newline="\n")
+        log("plan", summary=plan.summary, tasks=[t.id for t in plan.tasks])
+
+        # --- Test Writer: visible + hold-out files, right-reason checked together in the repo ---
+        shutil.rmtree(stash, ignore_errors=True)
+        visible: list[Path] = []
+        static = False  # new_total is a test_decl count until a verify compiles
+        r_vis: TestResult | None = None
+        tw_feedback: str | None = None
+        example = example_test(repo, profile)
+        for attempt in range(1, 2 + settings.test_writer_repairs):
+            written = write_tests(plan, fc.context, repo, llm, tw_feedback, settings.json_retries, profile, example)
+            visible, holdout = written.visible, _rel(repo, written.holdout)
+            visible_rel = _rel(repo, visible)
+            r = tests(f"tests-{attempt}")
+            check = _check_new_tests(r, baseline, visible_rel + holdout, profile)
+            r_vis = r
+            if check.ok and holdout:
+                # Hold-out out of the repo before anything else; the visible tests alone must still be
+                # red for the right reason (and give the visible ids).
+                _copy_tree_files(repo, stash, holdout)
+                _remove(repo, holdout)
+                log("holdout_stashed", attempt=attempt, files=holdout)
+                r_vis = tests(f"tests-{attempt}-visible")
+                if r.crashed or r_vis.crashed:
+                    holdout_total = _static_count(stash, holdout, profile)
+                else:
+                    holdout_total = len(r.ids - r_vis.ids)
+                check = _check_new_tests(r_vis, baseline, visible_rel, profile)
+            if check.new_ids:
+                count = len(check.new_ids)
+            else:
+                count = _static_count(repo, visible_rel, profile) if check.ok else 0
+            log("tests_written", attempt=attempt, files=visible_rel, holdout=holdout, collected=check.ok,
+                crashed=r.crashed, new_tests=count)
+            if check.wrong:
+                log("tests_wrong_reason", attempt=attempt, tests=check.wrong)
+            if check.ok:
+                new_ids, new_total, static = check.new_ids, count, not check.new_ids
+                break
+            remove_tests(visible)
+            _remove(repo, holdout)
+            shutil.rmtree(stash, ignore_errors=True)
+            holdout, holdout_total = [], 0
+            tw_feedback = check.feedback
+        else:
+            log("no_valid_tests", attempts=1 + settings.test_writer_repairs)
+            visible, holdout, new_ids, new_total, r_vis = [], [], set(), 0, None
+        no_valid_tests = not visible
+        if visible and not holdout:
+            log("no_holdout")
+        if new_ids and r_vis is not None and new_ids <= r_vis.passed:
+            log("new_tests_already_pass", warning=True, count=new_total)
+
+        def new_passed(result: TestResult) -> int:
+            return len(new_ids & result.passed)
+
+        tests_sha = checkpoint_sha = commit_all(repo, f"factory: {tag} tests: {title}")
+        checkpoint_new = new_passed(r_vis) if r_vis is not None and new_ids else 0
+        checklist = fc.checklist
+        if fc.rules.strip():
+            checklist += "\n\n## Repository and organiser rules\n" + fc.rules.strip()
+        log("loop_start", cap=settings.fix_loop_cap, tests_sha=tests_sha, new_tests_total=new_total,
+            holdout_total=holdout_total)
+
+        feedback = f"An earlier attempt at this feature failed: {retry_feedback}" if retry_feedback else None
+        status: FeatureStatus | None = None
+        end_reason = "cap"
+        unresolved: list[str] = []
+        checkpoint_moved = False  # a loop produced a green checkpoint commit
+        revision_done = False  # the single mid-run test revision has been used (accepted or rejected)
+        rejections = 0
+
+        def revise(loop: int, r: TestResult) -> TestResult | None:
+            """One mid-run test revision. Returns the new verify result if accepted, else None (tree reset)."""
+            nonlocal tests_sha, checkpoint_sha, checkpoint_new, new_ids, new_total
+            details = "\n".join(f"- {i}: {r.failures.get(i, '')}" for i in sorted(new_ids & r.failed))
+            failures = summarize_failures(r) + "\n\nFailure details of your new tests:\n" + details
+            reset_hard(repo, checkpoint_sha)
+            try:
+                revise_tests(plan, fc.context, repo, llm, visible, failures, diff_text(repo, tests_sha),
+                             settings.json_retries, profile)
+            except Exception as exc:  # FactoryError or a transient LLM/provider error: the revision is optional
+                reset_hard(repo, checkpoint_sha)
+                log("tests_revision_rejected", loop=loop, reason=f"{type(exc).__name__}: {exc}"[:500])
+                return None
+            rr = tests(f"revision-{loop}")
+            revised_ids = rr.ids - baseline.ids
+            if rr.crashed or not revised_ids:
+                reason = "revised tests do not collect"
+            elif not baseline.passed <= rr.passed:
+                reason = "pre-existing tests no longer pass"
+            elif len(revised_ids) < new_total:
+                reason = f"revision has fewer new tests ({len(revised_ids)}) than the original ({new_total})"
+            elif skips := added_skip_markers(repo, checkpoint_sha, profile):
+                reason = "revision adds skip/xfail markers: " + "; ".join(skips)[:300]
+            else:
+                new_ids, new_total = revised_ids, len(revised_ids)
+                tests_sha = checkpoint_sha = commit_all(repo, f"factory: {tag} tests revised")
+                checkpoint_new = new_passed(rr)
+                log("tests_revised", loop=loop, tests=sorted(new_ids), new_passed=checkpoint_new, sha=tests_sha)
+                return rr
+            reset_hard(repo, checkpoint_sha)
+            log("tests_revision_rejected", loop=loop, reason=reason)
+            return None
+
+        def over_budget(loop: int, where: str) -> bool:
+            nonlocal end_reason
+            now = _now()
+            if now <= stop_at:
+                return False
+            end_reason = "budget"
+            reason = "deadline" if deadline < started + settings.feature_budget_s else "feature_budget"
+            log("budget_exceeded", loop=loop, where=where, reason=reason, elapsed_s=round(now - started),
+                budget_s=settings.feature_budget_s)
+            return True
+
+        def visible_green(result: TestResult) -> bool:
+            # An empty or crashed run is never "new tests green": the new tests must exist and pass,
+            # unless the Test Writer explicitly produced no valid tests.
+            return (not static and result.green_except(known_failing) and new_ids <= result.passed
+                    and (bool(new_ids) or no_valid_tests))
+
+        def holdout_check(loop: int, r: TestResult) -> str | None:
+            """Copy the hold-out in, run the suite, remove it again. Coder feedback, or None when green."""
+            nonlocal holdout_passed, holdout_total
+            try:
+                _copy_tree_files(stash, repo, holdout)
+                hr = tests(f"holdout-{loop}")
+            finally:
+                _remove(repo, holdout)
+            h_ids = hr.ids - r.ids
+            failing = sorted(hr.failed - known_failing)
+            names = [_test_name(i) for i in failing]
+            if hr.crashed:
+                holdout_passed = 0
+            else:
+                holdout_total, holdout_passed = len(h_ids), len(h_ids & hr.passed)
+            log("holdout_check", loop=loop, passed=len(hr.passed), failed=len(hr.failed), crashed=hr.crashed,
+                failed_names=names, holdout_passed=holdout_passed, holdout_total=holdout_total)
+            if hr.crashed:
+                if compile_crash_right_reason(hr.output, holdout, profile):
+                    return "hidden checks do not compile: missing " + ", ".join(missing_symbols(hr.output, profile))
+                return "hidden checks crash the test run (no usable test report)"
+            if failing:
+                return f"{len(failing)} hidden checks fail: " + ", ".join(names)
+            if not h_ids:
+                return "hidden checks did not run"
+            return None
+
         for loop in range(1, settings.fix_loop_cap + 1):
             if over_budget(loop, "before_loop"):
                 break
             loops = loop
             budget_hit = False
-            for index, task in enumerate(plan.tasks):
-                if index and over_budget(loop, "between_tasks"):
+            for task_index, task in enumerate(plan.tasks):
+                if task_index and over_budget(loop, "between_tasks"):
                     budget_hit = True
                     break
-                res = coder.run(task, plan, repo, feedback)
-                log.log(AGENT, "coder", loop=loop, task=task.id, ok=res.ok, timed_out=res.timed_out,
-                        log_tail=res.log_tail[-500:])
+                res = fc.coder.run(task, plan, repo, feedback)
+                log("coder", loop=loop, task=task.id, ok=res.ok, timed_out=res.timed_out,
+                    log_tail=res.log_tail[-500:])
             if budget_hit:  # half-applied work is discarded by the reset to the last checkpoint below
                 break
 
@@ -351,61 +474,111 @@ def _execute(
             if violations:
                 reset_hard(repo, checkpoint_sha)
                 feedback = "Protected files changed: " + "; ".join(violations)
-                log.log(AGENT, "revert", loop=loop, reason="protected_violation", violations=violations,
-                        to_sha=checkpoint_sha)
+                log("revert", loop=loop, reason="protected_violation", violations=violations, to_sha=checkpoint_sha)
                 continue
 
-            r = run_tests(repo, profile, paths.run_dir / f"junit-loop-{loop}.xml", settings.test_timeout_s)
-            lint_ok, lint_out = run_lint(repo, settings.lint_cmd)
+            manifests = _manifests(_changed(repo, checkpoint_sha, profile), profile)
+            if manifests:
+                ok, install_out = install(repo, profile, settings.install_timeout_s)
+                log("reinstall", loop=loop, files=manifests, ok=ok)
+                if not ok:
+                    reset_hard(repo, checkpoint_sha)
+                    feedback = (f"Installing dependencies failed after your change to {', '.join(manifests)}:\n"
+                                + install_out[-FEEDBACK_INSTALL_CHARS:])
+                    log("revert", loop=loop, reason="install_failed", files=manifests, to_sha=checkpoint_sha)
+                    continue
+
+            r = tests(f"loop-{loop}")
+            lint_ok, lint_out = run_lint(repo, settings.lint_cmd or profile.lint_cmd)
+            if static and not r.crashed:  # it compiles now: switch to the set-difference count
+                new_ids = r.ids - baseline.ids
+                new_total, static = len(new_ids), False
             now_new = new_passed(r)
-            log.log(AGENT, "verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,
-                    lint_ok=lint_ok, new_passed=now_new, new_total=new_total, failed_ids=sorted(r.failed)[:30])
+            log("verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,
+                lint_ok=lint_ok, new_passed=now_new, new_total=new_total, failed_ids=sorted(r.failed)[:30])
 
             old_ok = not r.crashed and baseline.passed <= r.passed
-            if old_ok and lint_ok and now_new >= checkpoint_new:
-                if _changed_since(repo, checkpoint_sha):
-                    checkpoint_sha = commit_all(repo, f"factory: green after loop {loop}")
-                    checkpoint_moved = True
-                checkpoint_new = now_new
-                log.log(AGENT, "checkpoint", loop=loop, sha=checkpoint_sha, new_passed=now_new)
-                if (not r.all_green and not revision_done and loop >= settings.test_revision_after_loops
-                        and now_new == 0 and new_total > 0 and _changed_since(repo, tests_sha)):
-                    revision_done = True
-                    r = revise(loop, r) or r
-                if r.all_green:
-                    try:
-                        result = review(diff_text(repo, base_sha), checklist, plan, llm, settings.json_retries)
-                    except Exception as exc:  # a provider outage must not void a verified-green run
-                        log.log(AGENT, "review_unavailable", loop=loop, error=f"{type(exc).__name__}: {exc}"[:500])
-                        approved = None
-                        verdict = "full_green"
-                        break
-                    approved = result.approved
-                    log.log(AGENT, "review", loop=loop, approved=result.approved,
-                            required_changes=result.required_changes)
-                    if result.approved:
-                        verdict = "full_green"
-                        break
-                    feedback = "Reviewer requires: " + "; ".join(result.required_changes)
-                    continue
-                feedback = summarize_failures(r)
-            else:
+            if not (old_ok and lint_ok and now_new >= checkpoint_new):
                 feedback = summarize_failures(r)
                 if not lint_ok:
                     feedback += f"\nLint failed:\n{lint_out}"
                 reset_hard(repo, checkpoint_sha)
-                log.log(AGENT, "revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
-                        new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
+                log("revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
+                    new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
+                continue
 
+            if _changed(repo, checkpoint_sha, profile):
+                hits = scan(repo, checkpoint_sha)
+                if hits:  # a failed verify: back to the checkpoint, never committed
+                    reset_hard(repo, checkpoint_sha)
+                    feedback = ("Remove these secrets; read them from configuration or environment instead:\n"
+                                + format_hits(hits))
+                    log("secrets_found", loop=loop, hits=[f"{h.path}:{h.line} ({h.kind})" for h in hits])
+                    log("revert", loop=loop, reason="secrets", to_sha=checkpoint_sha)
+                    continue
+                checkpoint_sha = commit_all(repo, f"factory: {tag} green after loop {loop}")
+                checkpoint_moved = True
+            checkpoint_new = now_new
+            log("checkpoint", loop=loop, sha=checkpoint_sha, new_passed=now_new)
+
+            if (not visible_green(r) and not revision_done and loop >= settings.test_revision_after_loops
+                    and now_new == 0 and new_total > 0 and _changed(repo, tests_sha, profile)):
+                revision_done = True
+                r = revise(loop, r) or r
+            if not visible_green(r):
+                feedback = summarize_failures(r)
+                continue
+
+            if holdout:
+                hidden = holdout_check(loop, r)
+                if hidden is not None:  # the visible checkpoint stays; the loop goes on
+                    feedback = hidden
+                    continue
+
+            try:
+                result = review(diff_text(repo, start_sha), checklist, plan, llm, settings.json_retries)
+            except Exception as exc:  # a provider outage must not void a verified-green feature
+                log("review_unavailable", loop=loop, error=f"{type(exc).__name__}: {exc}"[:500])
+                approved, status = None, "done"
+                break
+            approved = result.approved
+            log("review", loop=loop, approved=result.approved, required_changes=result.required_changes)
+            if result.approved:
+                status = "done"
+                break
+            rejections += 1
+            if rejections >= settings.reviewer_max_rejections:
+                unresolved = result.required_changes
+                log("review_capped", loop=loop, rejections=rejections, required_changes=unresolved)
+                status = "done"
+                break
+            feedback = "Reviewer requires: " + "; ".join(result.required_changes)
+
+        reset_hard(repo, checkpoint_sha)  # discard anything after the last verified checkpoint
+        if status == "done":
+            if holdout:
+                _copy_tree_files(stash, repo, holdout)
+                checkpoint_sha = commit_all(repo, f"factory: {tag} hold-out tests")
+                log("holdout_committed", files=holdout)
+            checkpoint_sha = commit_all(repo, f"factory: {tag} done: {title}")
+            note = f"; unresolved review points: {'; '.join(unresolved)}" if unresolved else ""
+            return outcome("done", f"done after {loops} loop(s){note}")
+        if holdout:
+            log("holdout_not_committed", reason=end_reason, files=holdout)
+        summary = feedback or ("feature budget or deadline reached" if end_reason == "budget" else "no progress")
+        if checkpoint_moved:
+            return outcome("partial", summary)
+        reset_hard(repo, start_sha)
+        checkpoint_sha = start_sha
+        return outcome("failed", summary)
     except BaseException:
         # never leave a half-applied tree behind: restore the last verified checkpoint, then propagate
         # the ORIGINAL error (a failing reset must not mask it)
         try:
             reset_hard(repo, checkpoint_sha)
         except Exception as reset_exc:
-            log.log(AGENT, "reset_failed", to_sha=checkpoint_sha, error=f"{type(reset_exc).__name__}: {reset_exc}")
+            try:
+                log("reset_failed", to_sha=checkpoint_sha, error=f"{type(reset_exc).__name__}: {reset_exc}")
+            except Exception:
+                pass
         raise
-    reset_hard(repo, checkpoint_sha)
-    if verdict is None:
-        verdict = "partial" if checkpoint_moved else "no_progress"
-    return outcome(verdict, loops, checkpoint_new, new_total, approved)
