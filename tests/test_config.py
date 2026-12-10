@@ -54,6 +54,7 @@ def test_v2_defaults():
     assert s.workspace_root == Path("workspace")
     assert s.rules_dir == Path("rules")
     assert s.prices_per_mtok == {}
+    assert s.standards_check is True
 
 
 def test_reporter_interval_s_is_gone(tmp_path):

@@ -44,6 +44,7 @@ class Settings(BaseModel):
     push: bool = False
     workspace_root: Path = Path("workspace")
     rules_dir: Path = Path("rules")
+    standards_check: bool = True  # scan each green candidate for Coditas standards (Potato login, Sunset UI)
     prices_per_mtok: dict[str, float] = {}  # model alias -> USD per 1M tokens
 
 

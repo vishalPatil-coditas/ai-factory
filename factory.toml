@@ -17,3 +17,4 @@ stack = "auto"               # or a profile name: python-pytest, node-jest, node
 team_name = "ai-factory"
 lint_cmd = []
 checklist = "checklists/standards.md"
+standards_check = true       # Coditas standards scan (Potato login, Sunset UI) before each commit; false switches it off

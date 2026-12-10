@@ -10,6 +10,7 @@ them; the Coder hears their names, never their code.
 
 import fnmatch
 import os
+import re
 import shutil
 import subprocess
 import sys
@@ -26,8 +27,11 @@ from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
 from factory.events import RunLog
 from factory.llm import LLMClient
+from factory.schemas import Plan
 from factory.secrets import format_hits, scan
 from factory.stack_setup import install
+from factory.standards import format_hits as format_standards
+from factory.standards import scan as scan_standards
 from factory.stacks import (
     StackProfile,
     count_test_decls,
@@ -273,6 +277,33 @@ def _check_new_tests(r: TestResult, baseline: TestResult, files: list[str], prof
     return _Check(not wrong, new_ids, wrong, _wrong_reason_feedback(wrong) if wrong else "")
 
 
+SUNSET_DOCS = Path("node_modules") / "@coditas-ai" / "sunset-ui" / "agents" / "components"
+SUNSET_DOCS_MAX = 5
+
+
+def _without_sunset_docs(read_files: list[Path]) -> list[Path]:
+    """The Coder's read-only files minus component docs a previous feature added."""
+    return [p for p in read_files if SUNSET_DOCS.as_posix() not in Path(p).as_posix()]
+
+
+def sunset_docs(repo: Path, plan: Plan) -> list[Path]:
+    """Sunset component docs (installed with the package) whose component the plan mentions, at most 5."""
+    folder = repo / SUNSET_DOCS
+    if not folder.is_dir():
+        return []
+    text = "\n".join([plan.summary, *plan.acceptance_criteria, *plan.test_plan,
+                      *(f"{t.description} {' '.join(t.files)}" for t in plan.tasks)])
+    found: list[tuple[int, Path]] = []
+    for doc in sorted(folder.glob("*.md")):
+        words = [re.escape(w) for w in re.split(r"[-_\s]+", doc.stem) if w]
+        if not words:
+            continue
+        match = re.search(r"\b" + "[\\s_-]?".join(words) + r"s?\b", text, re.IGNORECASE)
+        if match:
+            found.append((match.start(), doc))
+    return [doc for _, doc in sorted(found, key=lambda f: (f[0], f[1].name))[:SUNSET_DOCS_MAX]]
+
+
 def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, total: int,
                 deadline: float, retry_feedback: str | None = None) -> FeatureOutcome:
     """Run one feature on top of the repo's HEAD: baseline, plan, tests (visible + hold-out), fix loop.
@@ -353,6 +384,10 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         (plans_dir / f"{feature_id}.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8",
                                                       newline="\n")
         log("plan", summary=plan.summary, tasks=[t.id for t in plan.tasks])
+        docs = sunset_docs(repo, plan)
+        fc.coder.read_files = [*_without_sunset_docs(fc.coder.read_files), *docs]
+        if docs:
+            log("sunset_docs", files=[p.name for p in docs])
 
         # --- Test Writer: visible + hold-out files, right-reason checked together in the repo ---
         shutil.rmtree(stash, ignore_errors=True)
@@ -604,6 +639,13 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                                 + format_hits(hits))
                     log("secrets_found", loop=loop, hits=[f"{h.path}:{h.line} ({h.kind})" for h in hits])
                     log("revert", loop=loop, reason="secrets", to_sha=checkpoint_sha)
+                    continue
+                standards = scan_standards(repo, checkpoint_sha) if settings.standards_check else []
+                if standards:  # same shape as the secrets scan: never committed, the Coder hears what to fix
+                    restore(checkpoint_sha, "standards")
+                    feedback = "Coditas standards (see rules/): fix these:\n" + format_standards(standards)
+                    log("standards_found", loop=loop, hits=[f"{h.path}:{h.line} ({h.rule})" for h in standards])
+                    log("revert", loop=loop, reason="standards", to_sha=checkpoint_sha)
                     continue
                 checkpoint_sha = commit_all(repo, f"factory: {tag} green after loop {loop}")
                 checkpoint_moved = True

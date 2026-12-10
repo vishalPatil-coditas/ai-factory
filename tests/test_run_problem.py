@@ -626,6 +626,7 @@ def test_run_budget_skips_retry_pass(mini_repo, settings, problem, monkeypatch):
 def test_report_has_feature_table_and_branch(mini_repo, settings, problem):
     def f1(fc, request, feedback):
         fc.log.log("orchestrator", "secrets_found", feature="f1", hits=["app/config.py:3 (aws-key)"])
+        fc.log.log("orchestrator", "standards_found", feature="f1", loop=1, hits=["src/App.jsx:1 (sunset-foreign-ui)"])
         fc.log.log("orchestrator", "tests_wrong_reason", feature="f1", attempt=1,
                    tests={"tests.test_x::test_a": "TypeError: bad setup"})
         return done(approved=False)(fc, request, feedback)
@@ -645,6 +646,7 @@ def test_report_has_feature_table_and_branch(mini_repo, settings, problem):
     assert "Which currency?" in report and "EUR" in report and "assumed" in report
     assert "tests.test_calc::test_legacy" in report  # known-failing baseline test
     assert "app/config.py:3" in report  # secrets finding (file and line only)
+    assert "Standards fixes: 1" in report and "src/App.jsx:1 (sunset-foreign-ui)" in report
     assert "TypeError: bad setup" in report  # test quality, per feature
     assert "## Usage" in report and "## Test quality" in report
 

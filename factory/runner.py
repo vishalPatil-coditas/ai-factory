@@ -568,6 +568,7 @@ def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: 
     known = (baseline or {}).get("known_failing") or []
     lines += ["## Known-failing baseline tests", "", *([f"- {t}" for t in known] or ["None."]), ""]
     lines += _secrets_section(events)
+    lines += _standards_section(events)
     lines += ["## Usage", "", f"Total tokens: {status['tokens']}", f"LLM calls: {status['llm_calls']}",
               f"Rate limited (429): {status['rate_limited']}", f"Wall time: {_duration(status['elapsed_s'])}", ""]
     lines += _quality_section(state, events)
@@ -604,6 +605,14 @@ def _secrets_section(events: list[dict]) -> list[str]:
         if e.get("kind") == "secrets_found":
             lines += [f"- {e.get('feature', '?')}: {hit}" for hit in e.get("hits") or []]  # file and line only
     return [*(lines if len(lines) > 2 else [*lines, "None."]), ""]
+
+
+def _standards_section(events: list[dict]) -> list[str]:
+    found = [e for e in events if e.get("kind") == "standards_found"]
+    lines = ["## Coditas standards", "", f"Standards fixes: {len(found)}", ""]
+    for e in found:
+        lines += [f"- {e.get('feature', '?')}: {hit}" for hit in e.get("hits") or []]
+    return [*lines, *([""] if found else [])]
 
 
 def _quality_section(state: RunState, events: list[dict]) -> list[str]:

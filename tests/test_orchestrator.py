@@ -481,6 +481,76 @@ def test_secret_in_green_state_reverted_with_feedback(mini_repo, tmp_path):
     assert "factory: f1/1 green after loop 1" not in subjects(fc.repo)
 
 
+def _react_repo(mini_repo: Path) -> None:
+    (mini_repo / "package.json").write_text('{"dependencies": {"react": "^19.0.0"}}\n', encoding="utf-8", newline="\n")
+    _git(mini_repo, "add", "-A")
+    _git(mini_repo, "commit", "--no-verify", "-m", "react app")
+
+
+def _mui_button(repo: Path) -> None:
+    add_mul(repo)
+    (repo / "src").mkdir()
+    (repo / "src" / "App.jsx").write_text(
+        'import Button from "@mui/material/Button"\nexport const App = () => <Button>Go</Button>\n',
+        encoding="utf-8", newline="\n",
+    )
+
+
+def test_standards_violation_reverted_with_feedback(mini_repo, tmp_path):
+    _react_repo(mini_repo)
+    coder = FakeCoder([_mui_button, add_mul])
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), coder)
+    assert out.status == "done"
+    assert out.loops == 2
+    feedback = coder.feedbacks[1] or ""
+    assert feedback.startswith("Coditas standards (see rules/): fix these:\n")
+    assert "src/App.jsx:1 [sunset-foreign-ui]" in feedback
+    [found] = [e for e in events(fc) if e["kind"] == "standards_found"]
+    assert found["hits"] == ["src/App.jsx:1 (sunset-foreign-ui)"]
+    [revert] = [e for e in events(fc) if e["kind"] == "revert"]
+    assert revert["reason"] == "standards"
+    assert "factory: f1/1 green after loop 1" not in subjects(fc.repo)
+    assert not (fc.repo / "src" / "App.jsx").exists()
+
+
+def test_standards_check_can_be_switched_off(mini_repo, tmp_path):
+    _react_repo(mini_repo)
+    settings = settings_for(mini_repo, tmp_path, standards_check=False)
+    coder = FakeCoder([_mui_button])
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), coder, settings=settings)
+    assert out.status == "done" and out.loops == 1
+    assert "standards_found" not in kinds(fc)
+
+
+def test_sunset_component_docs_go_to_the_coder_by_plan_words(mini_repo, tmp_path):
+    docs = mini_repo / "node_modules" / "@coditas-ai" / "sunset-ui" / "agents" / "components"
+    docs.mkdir(parents=True)
+    for name in ("button", "date-picker", "dialog", "card", "stack", "grid", "page", "table", "badge"):
+        (docs / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    _git(mini_repo, "add", "-A")  # the run works on a clone, so the installed package must be committed
+    _git(mini_repo, "commit", "--no-verify", "-m", "installed sunset")
+    plan = dict(PLAN, summary="A page with a Date Picker and a Button in a card inside a dialog, a grid, a table",
+                tasks=[{"id": "t1", "description": "add mul with a stack", "files": ["calc.py"]}])
+    llm = FakeLLM({"planner": [json.dumps(plan)], "test_writer": writer_reply(MUL_TEST), "reviewer": [APPROVED]})
+    coder = FakeCoder([add_mul])
+    coder.read_files = [tmp_path / "RULES.md"]
+    out, fc = run(mini_repo, tmp_path, llm, coder)
+    assert out.status == "done"
+    names = [p.name for p in coder.read_files]
+    assert names[0] == "RULES.md"
+    assert names[1:] == ["page.md", "date-picker.md", "button.md", "card.md", "dialog.md"]  # plan order, max 5
+    assert "badge.md" not in names
+    [logged] = [e for e in events(fc) if e["kind"] == "sunset_docs"]
+    assert logged["files"] == names[1:]
+
+
+def test_no_sunset_docs_leaves_read_files_alone(mini_repo, tmp_path):
+    coder = FakeCoder([add_mul])
+    coder.read_files = [tmp_path / "RULES.md"]
+    run(mini_repo, tmp_path, make_llm([APPROVED]), coder)
+    assert coder.read_files == [tmp_path / "RULES.md"]
+
+
 def _clock(monkeypatch):
     from factory import orchestrator
 
