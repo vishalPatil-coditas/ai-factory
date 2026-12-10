@@ -242,3 +242,27 @@ def test_system_prompt_shell_hint_by_platform():
         unix = system_prompt(platform)
         assert "bash" in unix and "grep" in unix
         assert "PowerShell" not in unix and "Select-String" not in unix
+
+
+def test_aider_logs_coder_token_usage_as_llm_call(monkeypatch, tmp_path):
+    output = "Applied edit\nTokens: 2.3k sent, 500 received.\nTokens: 1k sent, 100 received.\n"
+    monkeypatch.setattr(
+        "factory.coders.aider_coder.run_with_timeout",
+        lambda cmd, env, timeout, cwd=None: ProcessOutcome(returncode=0, output=output, timed_out=False),
+    )
+    log = RunLog(tmp_path / "events.jsonl")
+    AiderCoder(Settings(), log).run(TASK, PLAN, tmp_path, None)
+    usage, coder_event = log.read()
+    assert usage["kind"] == "llm_call" and usage["agent"] == "coder" and usage["alias"] == "coder"
+    assert (usage["prompt_tokens"], usage["completion_tokens"]) == (3300, 600)
+    assert coder_event["kind"] == "coder"
+
+
+def test_aider_without_token_lines_logs_no_llm_call(monkeypatch, tmp_path):
+    monkeypatch.setattr(
+        "factory.coders.aider_coder.run_with_timeout",
+        lambda cmd, env, timeout, cwd=None: ProcessOutcome(returncode=0, output="Applied edit", timed_out=False),
+    )
+    log = RunLog(tmp_path / "events.jsonl")
+    AiderCoder(Settings(), log).run(TASK, PLAN, tmp_path, None)
+    assert [e["kind"] for e in log.read()] == ["coder"]

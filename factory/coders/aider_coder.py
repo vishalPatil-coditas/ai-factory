@@ -16,6 +16,7 @@ from factory.coders.base import (
 from factory.config import Settings
 from factory.events import RunLog
 from factory.schemas import Plan, Task
+from factory.usage import parse_aider_tokens_split
 
 
 def find_aider() -> str:
@@ -87,6 +88,10 @@ class AiderCoder(CoderAdapter):
             timed_out=outcome.timed_out,
             log_tail=outcome.output[-LOG_TAIL_CHARS:],
         )
+        sent, received = parse_aider_tokens_split(outcome.output)  # full output, not just the logged tail
+        if sent or received:
+            self.log.log("coder", "llm_call", alias="coder", prompt_tokens=sent, completion_tokens=received,
+                         ok=result.ok, task=task.id, source="aider")
         self.log.log(
             "coder",
             "coder",

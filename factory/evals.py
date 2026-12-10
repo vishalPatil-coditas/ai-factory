@@ -13,19 +13,19 @@ from pathlib import Path
 from factory.config import Settings
 from factory.events import RunLog
 from factory.orchestrator import RunOutcome, _error_outcome, run_pipeline
+from factory.usage import is_rate_limited, parse_aider_tokens  # noqa: F401 (parse_aider_tokens re-exported)
 from factory.verifier import run_tests
 from factory.workspace import RunPaths, new_run_id
 
 EVALS_DIR = Path(__file__).resolve().parent.parent / "evals"
 HIDDEN_PREFIX = "tests.hidden."  # junit classname prefix of tests under tests/hidden/
 
-_AIDER_TOKENS = re.compile(r"Tokens:\s*([\d.,]+k?)\s+sent,\s*([\d.,]+k?)\s+received", re.IGNORECASE)
-_RATE_LIMITED = re.compile(r"\b429\b|rate[ _-]?limit", re.IGNORECASE)
 # provider trouble visible in a coder's output tail (Aider hides the HTTP error behind its own messages)
 _CODER_INFRA = re.compile(r"rate[ _-]?limit|\b429\b|\b504\b|timeout|request too large|upstream", re.IGNORECASE)
 
 TOKENS_NOTE = ("tokens = proxy LLM calls (analyst, planner, test writer, reviewer) plus coder tokens parsed "
-               "from Aider's 'Tokens:' lines; coder tokens that are not in the logged output tail are not counted")
+               "from Aider's 'Tokens:' lines (logged as llm_call events by the Aider coder); OpenHands coder "
+               "tokens are not counted")
 
 
 @dataclass
@@ -42,23 +42,18 @@ class EvalRow:
     notes: str = ""
 
 
-def _number(text: str) -> float:
-    text = text.replace(",", "")
-    return float(text[:-1]) * 1000 if text.lower().endswith("k") else float(text)
-
-
-def parse_aider_tokens(text: str) -> int:
-    """Sum every 'Tokens: N sent, M received' line in Aider output; N and M may carry a 'k' suffix (2.3k)."""
-    return round(sum(_number(sent) + _number(received) for sent, received in _AIDER_TOKENS.findall(text)))
-
-
 def _tokens(events: list[dict]) -> tuple[int, bool]:
-    """(total tokens, whether coder tokens were found for every coder call)."""
-    total = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)
-                for e in events if e.get("kind") == "llm_call")
-    coder_logs = [str(e.get("log_tail") or "") for e in events if e.get("agent") == "coder" and e.get("kind") == "coder"]
-    coder_tokens = [parse_aider_tokens(t) for t in coder_logs]
-    return total + sum(coder_tokens), all(coder_tokens)
+    """(total tokens, whether every coder call has token counts).
+
+    Proxy calls and Aider's own usage are both `llm_call` events (the AiderCoder logs one per coder call
+    from Aider's 'Tokens:' lines), so summing them counts each call once.
+    """
+    llm_calls = [e for e in events if e.get("kind") == "llm_call"]
+    total = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) for e in llm_calls)
+    coder_calls = sum(1 for e in events if e.get("agent") == "coder" and e.get("kind") == "coder")
+    counted = sum(1 for e in llm_calls if e.get("agent") == "coder"
+                  and (e.get("prompt_tokens") or e.get("completion_tokens")))
+    return total, counted >= coder_calls
 
 
 def _wall_s(events: list[dict]) -> float:
@@ -70,7 +65,7 @@ def _wall_s(events: list[dict]) -> float:
 def _rate_limited(events: list[dict]) -> bool:
     """Infra trouble: 429s / rate limits in errors, or coder calls that timed out or show provider errors."""
     return any(
-        _RATE_LIMITED.search(str(e.get("error") or ""))
+        is_rate_limited(str(e.get("error") or ""))
         or (e.get("kind") == "coder" and (e.get("timed_out") is True or _CODER_INFRA.search(str(e.get("log_tail") or ""))))
         for e in events
     )

@@ -15,6 +15,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from factory.events import RunLog
+from factory.usage import is_rate_limited
 
 if TYPE_CHECKING:
     from factory.orchestrator import RunOutcome
@@ -24,7 +25,7 @@ if TYPE_CHECKING:
 def build_status(events: list[dict], now: datetime) -> dict:
     llm_calls = [e for e in events if e.get("kind") == "llm_call"]
     tokens = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) for e in llm_calls)
-    rate_limited = sum(1 for e in events if "429" in str(e.get("error") or ""))
+    rate_limited = sum(1 for e in events if is_rate_limited(str(e.get("error") or "")))
     run_end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
     run_start = next((e for e in events if e.get("kind") == "run_start"), None)
     loops = [e["loop"] for e in events if isinstance(e.get("loop"), int)]

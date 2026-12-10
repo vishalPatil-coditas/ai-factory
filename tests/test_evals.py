@@ -56,10 +56,12 @@ def test_score_run_reads_usage_and_infra_from_events(mini_repo, tmp_path):
     log.log("orchestrator", "run_start", run_id="r1")
     log.log("planner", "llm_call", prompt_tokens=100, completion_tokens=20, ok=True)
     log.log("planner", "llm_call", ok=False, error="Error code: 429 - Too Many Requests")
+    log.log("coder", "llm_call", alias="coder", prompt_tokens=2300, completion_tokens=500, ok=True)
     log.log("coder", "coder", coder="aider", log_tail="Tokens: 2.3k sent, 500 received.\n")
     log.log("orchestrator", "run_end", verdict="no_progress")
     row = score_run(outcome, hidden_dir(tmp_path), settings)
-    assert row.tokens == 120 + 2300 + 500
+    assert row.tokens == 120 + 2300 + 500  # the coder's tokens are counted once, not again from its log tail
+    assert "coder tokens unavailable" not in row.notes
     assert row.infra is True
     assert row.wall_s >= 0
 
@@ -224,3 +226,10 @@ def test_score_run_uses_test_timeout(mini_repo, tmp_path, monkeypatch):
     settings.test_timeout_s, settings.coder_timeout_s = 321, 5
     score_run(outcome, hidden_dir(tmp_path), settings)
     assert seen == [321]
+
+
+def test_coder_call_without_token_counts_is_flagged(mini_repo, tmp_path):
+    outcome, settings = finished_run(mini_repo, tmp_path)
+    RunLog(outcome.paths.events).log("coder", "coder", coder="openhands", log_tail="done")
+    row = score_run(outcome, hidden_dir(tmp_path), settings)
+    assert row.tokens == 0 and "coder tokens unavailable" in row.notes

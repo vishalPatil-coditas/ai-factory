@@ -161,3 +161,13 @@ def test_reporter_main_exits_when_run_ended(tmp_path):
     )
     assert main([str(run_dir), "--interval", "60", "--runs-root", str(tmp_path / "runs")]) == 0
     assert json.loads((tmp_path / "runs" / "latest-status.json").read_text(encoding="utf-8"))["verdict"] == "full_green"
+
+
+def test_build_status_rate_limit_is_a_standalone_429_or_rate_limit_text():
+    events = [
+        llm(10),
+        ev("llm_call", "planner", 2, ok=False, error="failed after 14290 ms"),
+        ev("llm_call", "planner", 3, ok=False, error="litellm.RateLimitError: slow down"),
+        ev("llm_call", "planner", 4, ok=False, error="Error code: 429"),
+    ]
+    assert build_status(events, NOW)["rate_limited"] == 2
