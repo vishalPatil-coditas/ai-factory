@@ -10,6 +10,8 @@ Tick each line and write the result next to it.
 - [ ] Read "Saturday with v2" in [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUILD-GUIDE.md): the kickoff checklist, "At reveal" and "When stuck".
 - [ ] Mac: do the install steps and the **Mac check** in the section "Running on a Mac" of the same guide (about 30 minutes plus the dry runs). Write what you saw under "v2 end-to-end results" below, including any process left running after Stop or Ctrl+C.
 - [ ] Dry runs pass on the Mac: `01-pluck` (Python) and `11-ts-shipping` (TypeScript).
+- [ ] Sunset UI registry token on the Mac: sign in at https://npm.therixai.com with a Coditas account, copy the personal token into `~/.npmrc` (home folder, never the project) as `//npm.therixai.com/:_authToken=<token>`. It lasts 30 days. Without it a web-UI problem cannot install `@coditas-ai/sunset-ui` (401).
+- [ ] Coditas standards are in `rules/coditas-potato.md` and `rules/coditas-sunset-ui.md` (login with Potato, UI with Sunset UI); the automatic standards check is on by default (`standards_check` in `factory.toml`).
 - [ ] Open questions below sent to the organisers (list is also in section 7 of the guide).
 - [ ] Everyone who may operate the factory has started, stopped and resumed one run on the control screen.
 
