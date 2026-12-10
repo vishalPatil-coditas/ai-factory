@@ -61,7 +61,7 @@ def _post_image_path(header: str) -> str | None:
         return None
     if len(raw) >= 2 and raw[0] == '"' and raw[-1] == '"':
         raw = raw[1:-1]
-    return raw[2:] if raw.startswith("b/") else raw
+    return raw.removeprefix("b/")
 
 
 def scan_diff(diff: str) -> list[SecretHit]:
