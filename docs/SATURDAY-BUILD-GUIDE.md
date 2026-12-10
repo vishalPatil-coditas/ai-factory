@@ -125,14 +125,14 @@ uv run factory eval --only 01-pluck 11-ts-shipping
 
 `01-pluck` is the Python/pytest repo (TinyDB), `11-ts-shipping` the TypeScript/Jest one. **Pass:** both rows `full_green` and all hidden tests passing in the table `evals-<timestamp>.md` in the runs folder. Expect 10 to 25 minutes each on slow free models.
 
-If `eval` stops with `NotImplementedError` ("the v2 run arrives in Task 15"), your checkout predates the eval wiring (see [docs/V2-STATUS.md](V2-STATUS.md), task 15b). Use the factory itself instead. These do not score hidden tests, but `verdict: full_green` and exit code 0 prove the machine works:
+To check the factory without the eval scoring, run it directly. These do not score hidden tests, but `verdict: full_green` and exit code 0 prove the machine works:
 
 ```
 uv run factory run --problem evals/requests/01-pluck.md --repo workspace/tinydb --no-questions
 uv run factory run --problem evals/requests/11-ts-shipping.md --repo workspace/ts-shop --no-questions
 ```
 
-The second command needs `workspace/ts-shop`, which `factory setup` prepares once task 15b is merged.
+`factory setup` prepares both `workspace/tinydb` and `workspace/ts-shop` (the second needs `npm` on PATH).
 
 #### Mac check: about 30 minutes of hands-on time, on Friday
 

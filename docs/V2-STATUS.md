@@ -33,7 +33,7 @@ Build log (every review result, every ruling and every deferred finding): [docs/
 | 13 | Control screen API and job manager (`factory/ui_server.py`) | merged |
 | 14 | Control screen front end (`ui/`) | merged |
 | 15a | Eval assets: TypeScript practice repo `evals/repos/ts-shop`, TS requests 11/12, 3-feature TinyDB problem 05, validator | merged |
-| 15b | Eval scoring for any stack, `factory setup` for ts-shop | in progress; branch `v2-t15` |
+| 15b | Eval scoring for any stack, `factory setup` for ts-shop | merged (its review is part of the final review) |
 | 16 | Docs: README, Saturday guide, `rules/README.md` | merged |
 | 17 | End-to-end runs on free models | to do |
 
@@ -43,13 +43,14 @@ The latest full suite on the merged branch passed: 499 tests (before Tasks 14 an
 
 1. Run `git checkout feature/v2`, then `uv sync`. Running the tests needs `uv run pytest -q`, which takes about 12-20 minutes on Windows.
 2. The next task is the first one not marked merged above. Its full requirements are in the plan under "### Task N". The tests to write are named there.
-3. **Task 15b** (branch `v2-t15`): eval scoring by set difference for any stack, `EvalSpec`, `factory setup` for ts-shop, evals call `run_problem`.
+3. **Final whole-branch review** (in progress), then one fix wave, then Task 17 (reduced: TS eval 11 + problem 05 driven from the control screen with Stop/Resume). Architecture: [ARCHITECTURE.md](ARCHITECTURE.md). Mac setup and check: the Saturday guide, "Running on a Mac".
 4. Before merging to `main`, do a whole-branch review and a Task 17 run.
 
 ## Saturday-relevant follow-ups (from reviews; not yet done)
 
 - **Windows test command.** `--test-cmd` with a quote in the middle of a word (`--reporters="a b"`) splits wrongly on Windows; put such commands in the stack profile instead.
 - **Push after failed delivery.** If the delivery branch could not be created, the push is still attempted and fails noisily; the report names the real error.
+- **Mac Stop.** On macOS/Linux, Stop and Ctrl+C may leave the coder or a test run alive (each runs in its own session). Being fixed in the final fix wave; until then use the `pkill` workaround in the guide.
 - **Logo.** The control screen has a placeholder logo square because no logo file is in the repo.
 
 All the smaller deferred findings, per task, are in the build log (lines starting `Task N: minor (deferred)`).
