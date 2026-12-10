@@ -142,6 +142,72 @@ def human_input_line(info: dict) -> str:
     return f"Human input: {text}"
 
 
+_DELIVERY_KINDS = ("build_check", "pr", "pr_review", "pr_checks", "merge", "deploy")
+_DELIVERY_KEYS = ("build", "pr", "pr_review", "checks", "merge", "deploy")
+_META_FIELDS = ("ts", "agent", "kind", "feature")
+
+
+def delivery_info(events: list[dict]) -> dict:
+    """The last event of each delivery step (build check, PR, review comment, checks, merge, deploy), without the
+    event bookkeeping fields; None for a step that never ran."""
+    info: dict = {}
+    for key, kind in zip(_DELIVERY_KEYS, _DELIVERY_KINDS):
+        last = next((e for e in reversed(events) if e.get("kind") == kind), None)
+        info[key] = {k: v for k, v in last.items() if k not in _META_FIELDS} if last else None
+    return info
+
+
+def build_line(status: str, cmd: list[str] | None) -> str:
+    if status == "not_checked":
+        return "Build: not checked"
+    return f"Build: {status} ({' '.join(cmd or [])})"
+
+
+def _reasons(step: dict) -> str:
+    blocked = step.get("blocked")
+    if blocked:
+        return "; ".join(str(b) for b in blocked)
+    return str(step.get("reason") or step.get("error") or step.get("conclusion") or "unknown reason")
+
+
+def delivery_lines(info: dict) -> list[str]:
+    """Human-readable lines for `delivery_info`: build, PR, review comment, checks, merge, deploy."""
+    build, pr, review, checks = info.get("build"), info.get("pr"), info.get("pr_review"), info.get("checks")
+    merge, deploy = info.get("merge"), info.get("deploy")
+    lines = [build_line(build.get("status") or "not_checked", build.get("cmd")) if build else "Build: not run"]
+    if not pr:
+        lines.append("PR: none")
+    elif pr.get("skipped"):
+        lines.append(f"PR: skipped ({pr.get('reason') or 'no reason given'})")
+    elif pr.get("ok"):
+        lines.append(f"PR: {pr.get('url') or '#' + str(pr.get('number'))}" + (" (draft)" if pr.get("draft") else ""))
+    else:
+        lines.append(f"PR: failed ({pr.get('error') or 'unknown error'})")
+    if not review:
+        lines.append("Review comment: not posted")
+    else:
+        lines.append("Review comment: posted" if review.get("ok") else f"Review comment: failed ({review.get('error')})")
+    if not checks:
+        lines.append("Checks: not checked")
+    else:
+        result = checks.get("result") or "unknown"
+        failed = checks.get("failed") or []
+        lines.append(f"Checks: {result} ({', '.join(failed)})" if result == "failed" and failed else f"Checks: {result}")
+    if not merge:
+        lines.append("Merge: off")
+    elif merge.get("ok"):
+        lines.append(f"Merge: merged {str(merge.get('sha') or '')[:7]}".rstrip())
+    else:
+        lines.append(f"Merge: not merged: {_reasons(merge)}")
+    if not deploy:
+        lines.append("Deploy: off")
+    elif deploy.get("ok"):
+        lines.append(f"Deploy: success {deploy.get('url') or ''}".rstrip())
+    else:
+        lines.append(f"Deploy: failed: {_reasons(deploy)}")
+    return lines
+
+
 def build_status(events: list[dict], now: datetime, commits: int | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     prices = prices_per_mtok or {}
@@ -195,6 +261,7 @@ def build_status(events: list[dict], now: datetime, commits: int | None = None,
         "questions": questions,
         "delivery_branch": run_end.get("delivery_branch") if run_end else None,
         "human_input": human_input(events),
+        "delivery": delivery_info(events),
     }
 
 

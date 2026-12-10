@@ -40,6 +40,8 @@ class RunState(BaseModel):
     start_sha: str = ""
     last_green_sha: str = ""
     delivery_branch: str = ""
+    pr_number: int | None = None  # the pull request opened for the delivery branch
+    pr_url: str = ""
     features: list[FeatureState] = []
     verdict: str | None = None
     overrides: dict[str, Any] = {}  # CLI flags (--push, --coder, ...) re-applied by `factory resume`

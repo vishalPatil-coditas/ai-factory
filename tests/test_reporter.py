@@ -2,6 +2,8 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+import pytest
+
 from factory.orchestrator import RunOutcome
 from factory.reporter import build_status, write_report, write_status
 from factory.workspace import RunPaths
@@ -443,3 +445,93 @@ def test_build_status_counts_human_input():
     assert human_input_line(status["human_input"]) == \
         "Human input: 1 question answered (q1), 1 resume; 3 questions used their default assumption"
     assert human_input_line({"answered": [], "defaulted": 0, "resumes": 0}) == "Human input: none"
+
+
+# ---- delivery (build check, PR, review comment, checks, merge, deploy) ----
+
+from factory.reporter import delivery_info, delivery_lines  # noqa: E402
+
+PR_URL = "https://github.com/acme/shop/pull/12"
+
+
+def test_delivery_info_takes_the_last_event_of_each_step_without_bookkeeping_fields():
+    events = [
+        ev("build_check", dt=1, status="failed", cmd=["npm", "run", "build"], tail="boom"),
+        ev("build_check", dt=2, status="passed", cmd=["npm", "run", "build"], tail="", feature="f1"),
+        ev("pr", dt=3, ok=True, action="created", number=12, url=PR_URL, draft=True, base="main"),
+        ev("pr_review", dt=4, ok=True),
+        ev("pr_checks", dt=5, result="failed", failed=["ci"], counts={"fail": 1}),
+        ev("merge", dt=6, ok=False, blocked=["the build check failed"]),
+        ev("deploy", dt=7, ok=False, reason="no deploy workflow found"),
+        ev("push", dt=8, ok=True),
+    ]
+    info = delivery_info(events)
+    assert set(info) == {"build", "pr", "pr_review", "checks", "merge", "deploy"}
+    assert info["build"] == {"status": "passed", "cmd": ["npm", "run", "build"], "tail": ""}
+    assert info["pr"]["number"] == 12 and "ts" not in info["pr"] and "kind" not in info["pr"]
+    assert info["checks"]["failed"] == ["ci"] and info["merge"]["blocked"] == ["the build check failed"]
+
+
+def test_delivery_info_is_empty_for_a_run_that_delivered_nothing():
+    info = delivery_info([ev("run_start", run_id="r1")])
+    assert all(v is None for v in info.values()) and len(info) == 6
+    assert delivery_lines(info) == [
+        "Build: not run", "PR: none", "Review comment: not posted", "Checks: not checked", "Merge: off", "Deploy: off"]
+
+
+def test_delivery_lines_for_a_full_green_delivery():
+    events = [
+        ev("build_check", status="passed", cmd=["npm", "run", "build"], tail=""),
+        ev("pr", ok=True, action="created", number=12, url=PR_URL, draft=False, base="main"),
+        ev("pr_review", ok=True), ev("pr_checks", result="passed", failed=[], counts={"pass": 2}),
+        ev("merge", ok=True, sha="abcdef1234567890"),
+        ev("deploy", ok=True, workflow="deploy.yml", triggered=False, conclusion="success", url="https://x/run/1"),
+    ]
+    assert delivery_lines(delivery_info(events)) == [
+        "Build: passed (npm run build)", f"PR: {PR_URL}", "Review comment: posted", "Checks: passed",
+        "Merge: merged abcdef1", "Deploy: success https://x/run/1"]
+
+
+def test_delivery_lines_for_a_troubled_delivery():
+    events = [
+        ev("build_check", status="failed", cmd=["mvn", "-q", "package"], tail="x"),
+        ev("pr", ok=True, number=3, url=PR_URL, draft=True),
+        ev("pr_review", ok=False, error="HTTP 422"),
+        ev("pr_checks", result="failed", failed=["ci", "lint"], counts={}),
+        ev("merge", ok=False, blocked=["the verdict is partial, not full_green", "the build check failed"]),
+        ev("deploy", ok=False, reason="the pull request was not merged"),
+    ]
+    assert delivery_lines(delivery_info(events)) == [
+        "Build: failed (mvn -q package)", f"PR: {PR_URL} (draft)", "Review comment: failed (HTTP 422)",
+        "Checks: failed (ci, lint)",
+        "Merge: not merged: the verdict is partial, not full_green; the build check failed",
+        "Deploy: failed: the pull request was not merged"]
+
+
+@pytest.mark.parametrize("events, line", [
+    ([ev("build_check", status="not_checked", cmd=[], tail="")], "Build: not checked"),
+    ([ev("pr", ok=False, skipped=True, reason="push failed")], "PR: skipped (push failed)"),
+    ([ev("pr", ok=False, error="HTTP 401")], "PR: failed (HTTP 401)"),
+    ([ev("pr", ok=True, number=4, url="", draft=False)], "PR: #4"),
+    ([ev("pr_checks", result="none")], "Checks: none"),
+    ([ev("pr_checks", result="timeout")], "Checks: timeout"),
+    ([ev("merge", ok=False, reason="the repo requires an approving review; a person must approve and merge")],
+     "Merge: not merged: the repo requires an approving review; a person must approve and merge"),
+    ([ev("merge", ok=True)], "Merge: merged"),
+    ([ev("deploy", ok=False, conclusion="failure")], "Deploy: failed: failure"),
+])
+def test_delivery_lines_single_step_variants(events, line):
+    assert line in delivery_lines(delivery_info(events))
+
+
+def test_build_status_has_a_delivery_field_and_status_md_is_unchanged():
+    events = [ev("run_start", run_id="r1"), manager(), ev("feature_start", dt=3, index=1, total=3, id="f1", title="one")]
+    plain = render_status_md(build_status(events, NOW, commits=2), TEMPLATE, "t", "10:00")
+    with_delivery = events + [ev("build_check", dt=5, status="passed", cmd=["x"], tail=""),
+                              ev("pr", dt=6, ok=True, number=1, url=PR_URL, draft=False),
+                              ev("merge", dt=7, ok=True, sha="abc")]
+    status = build_status(with_delivery, NOW, commits=2)
+    assert status["delivery"]["pr"]["number"] == 1 and status["delivery"]["merge"]["sha"] == "abc"
+    assert build_status(events, NOW)["delivery"]["build"] is None
+    assert render_status_md(status, TEMPLATE, "t", "10:00") == plain  # status.md is a fixed slide format
+    assert "PR" not in plain and "merge" not in plain.lower()

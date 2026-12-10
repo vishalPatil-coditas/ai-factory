@@ -37,6 +37,7 @@ def test_defaults():
     st = make_state()
     assert st.profile is None and st.features == [] and st.verdict is None
     assert st.start_sha == "" and st.last_green_sha == "" and st.delivery_branch == ""
+    assert st.pr_number is None and st.pr_url == ""
     f = FeatureState(id="f1", title="t")
     assert f.status == "pending" and f.attempts == 0 and f.reviewer_approved is None and f.summary == ""
 
@@ -85,3 +86,14 @@ def test_overrides_round_trip_and_default_empty(tmp_path):
     old.overrides = {"push": True, "test_cmd": ["npm", "test"]}
     save_state(tmp_path, old)
     assert load_state(tmp_path).overrides == {"push": True, "test_cmd": ["npm", "test"]}
+
+
+def test_a_state_file_from_before_the_pr_fields_still_loads(tmp_path):
+    old = make_state().model_dump()
+    del old["pr_number"], old["pr_url"]
+    (tmp_path / "state.json").write_text(__import__("json").dumps(old), encoding="utf-8")
+    st = load_state(tmp_path)
+    assert st.pr_number is None and st.pr_url == ""
+    st.pr_number, st.pr_url = 7, "https://github.com/a/b/pull/7"
+    save_state(tmp_path, st)
+    assert load_state(tmp_path).pr_number == 7
