@@ -12,6 +12,7 @@ Tick each line and write the result next to it.
 - [ ] Dry runs pass on the Mac: `01-pluck` (Python) and `11-ts-shipping` (TypeScript).
 - [ ] Sunset UI registry token on the Mac: sign in at https://npm.therixai.com with a Coditas account, copy the personal token into `~/.npmrc` (home folder, never the project) as `//npm.therixai.com/:_authToken=<token>`. It lasts 30 days. Without it a web-UI problem cannot install `@coditas-ai/sunset-ui` (401).
 - [ ] Coditas standards are in `rules/coditas-potato.md` and `rules/coditas-sunset-ui.md` (login with Potato, UI with Sunset UI); the automatic standards check is on by default (`standards_check` in `factory.toml`).
+- [ ] Mac: `gh auth status` shows the account logged in with the `repo` and `workflow` scopes (the PR, merge and deploy steps use `gh`).
 - [ ] Open questions below sent to the organisers (list is also in section 7 of the guide).
 - [ ] Everyone who may operate the factory has started, stopped and resumed one run on the control screen.
 
@@ -25,6 +26,7 @@ The factory delivers in three places and exports the status as a file, because w
 4. **Is changing a setting after the reveal "operating" or "editing code"?** (Budgets, a model name in `litellm.yaml`, the test command on a restart.) Answer: _open_.
 5. **Do hidden tests need a running server** (HTTP checks, a browser)? The factory only runs the repo's own test command. Answer: _open_.
 6. **Is the repo public or private, and may we push to it?** The factory clones with the Mac's own git; a private repo needs our GitHub account to have read access, and Push needs write access. If we may not push, how do they want the `factory/<run id>` branch handed over? Answer: _open_.
+7. **May the factory open a PR, merge it and run their deploy?** With Push on, the factory opens a pull request (the run report is its description) and posts its review as a comment. Two more tick boxes, off unless we tick them: **Merge when checks pass** (squash merge, only when every feature is green, the Reviewer approved, the build and standards checks are clean and the repo's own CI passes; it never gets around a required human approval) and **Deploy after merge** (runs or watches their workflow with "deploy" in its name). Ask: may we merge into their main branch, and is there a deploy workflow we may run? Answer: _open_. Tested for real on a private sandbox repo on 10 Dec: PR, review comment, CI wait, merge, deploy (started by the merge and triggered by hand); a CI failure blocks the merge; a partial run opens a draft PR and never merges; Resume updates the same PR.
 
 ## v2 end-to-end results
 

@@ -32,13 +32,13 @@ Do these in order. Each has a check.
 ### At reveal
 
 1. Save the problem statement to a file (for example `problem.md`) or keep it ready to paste. Get the repo URL or path and the ref from the organisers. Ask the open questions in `NOTES-for-saturday.md` if they are still open.
-2. Start the run: on the **New run** page paste the problem, the repo, the ref; leave Stack on `auto` and Test command empty unless you already know them; leave **Push** unticked unless the organisers collect from a URL (it pushes only if the repo is a URL). With a local path and a ref, the factory checks out that ref in your repo (detached HEAD) and needs a clean working tree. Press **Start run**. Or from the shell:
+2. Start the run: on the **New run** page paste the problem, the repo, the ref; leave Stack on `auto` and Test command empty unless you already know them; leave **Push** unticked unless the organisers collect from a URL (it pushes only if the repo is a URL). With Push on, the factory also opens a pull request with the report as its description and posts its review as a comment. Tick **Merge when checks pass** and **Deploy after merge** only if the organisers said yes (NOTES question 7); unticked, the run stops at the PR. With a local path and a ref, the factory checks out that ref in your repo (detached HEAD) and needs a clean working tree. Press **Start run**. Or from the shell:
    `uv run factory run --problem problem.md --repo <url-or-path> --ref <ref>`
 3. **Hands off the code from now on.** Allowed: watching, answering questions, Stop and Resume, restarting. Not allowed: editing the target repo, its tests, or the factory's code or prompts. **Not confirmed, ask the organisers first:** changing a setting such as a budget or a model in `litellm.yaml`. Until NOTES question 4 is answered, default to watch, restart and answer only.
 4. **Watch the first 5 minutes.** The station should move through understand (analyst, then Manager), then plan, test, build, verify, review. The baseline test run in the first minutes is where an unknown stack shows up: if the screen asks for the test command, answer it (see "When stuck").
 5. **Answer the Manager's questions** on the run page. Only `blocking` questions pause the run, for at most `question_timeout_s` (2 minutes); the others use their defaults immediately. A blank or missing answer means the Manager's default assumption is used; the report says which ones were assumed. The run id is shown at the top of the run page (for a screen-started run: start time plus a slug of the problem's first line).
 6. **Leave a trail.** The factory records commits, `events.jsonl`, `report.md` and `status.md` by itself. You add one line per intervention to a shared file: time, what you did, why. Do not delete run folders.
-7. **Before the 3:30 freeze:** open the report (**Open report**). Note the final sha and branch `factory/<run id>`. Confirm the code is where the organisers will look: the run copy, the local branch in the repo you gave, and the pushed branch (URL repos only, and only if push was on). If you must resume now, lower `run_budget_s` first. If they want something else (a merge into `main`, a zip), that is a small step to add now.
+7. **Before the 3:30 freeze:** open the report (**Open report**). Note the final sha and branch `factory/<run id>`. Confirm the code is where the organisers will look: the run copy, the local branch in the repo you gave, and the pushed branch (URL repos only, and only if push was on). If you must resume now, lower `run_budget_s` first. With Push on, also check the PR link and the Delivery lines (build, PR, checks, merge, deploy) at the top of the report and on the run page. If they want something else (a zip), that is a small step to add now.
 
 ### When stuck
 
@@ -155,6 +155,7 @@ Run this on the Saturday Mac. Tick each line, and write the result next to it in
     - Sign git in once: `gh auth login` (GitHub.com, HTTPS, log in with a browser), or add an SSH key to GitHub and use the `git@github.com:org/repo.git` form of the URL.
     - Check read access: `git ls-remote <repo url>` lists branches. Try it on our private repo: `git ls-remote https://github.com/vishalPatil-coditas/ai-factory`.
     - Check write access only on a repo you may push to: `git push <url> HEAD:refs/heads/factory-push-test`, then delete it with `git push <url> --delete factory-push-test`.
+    - PR, merge and deploy use the `gh` CLI: `gh auth status` must show the account logged in with the `repo` and `workflow` scopes (`gh auth refresh -s workflow` adds the second).
     - Never paste a URL with a token in it (`https://user:token@github.com/...`): the factory hides it in logs and reports, but it stays in the clone's git config.
     - On Saturday, run `git ls-remote <their repo url>` right after the reveal, before pressing Start.
 
@@ -744,5 +745,5 @@ Ask at kickoff, in this order. Record each answer in the shared file.
 6. **Usage meter:** is cost scored, and do Aider or OpenHands tokens count?
 7. **Internet at run time:** are installs, model downloads and docs allowed while the factory runs?
 8. **Hidden-test run:** working tree or commit, on which machine? Is a final commit enough?
-9. **How is the finished code collected?** From a git URL (push a branch), a local path or folder, a zip, a merge into `main`? The factory leaves it in three places (README, "Where the results end up"); this decides whether `--push` is needed.
+9. **How is the finished code collected?** From a git URL (push a branch), a local path or folder, a zip, a merge into `main`? The factory leaves it in three places (README, "Where the results end up"); this decides whether `--push` is needed. Also ask whether the factory may merge its PR and run their deploy workflow (`--merge`, `--deploy`; NOTES question 7).
 10. **Where do the free models come from at run time?** Endpoint, keys, quota and limits for the free or open models; this fills `litellm.yaml` (section 3.11).
