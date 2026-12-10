@@ -513,6 +513,25 @@ def test_standards_violation_reverted_with_feedback(mini_repo, tmp_path):
     assert not (fc.repo / "src" / "App.jsx").exists()
 
 
+def test_repeated_standards_hit_is_waived_and_shown_to_the_reviewer(mini_repo, tmp_path):
+    _react_repo(mini_repo)
+    llm = make_llm([APPROVED])
+    coder = FakeCoder([_mui_button, _mui_button])
+    out, fc = run(mini_repo, tmp_path, llm, coder)
+    assert out.status == "done"
+    assert out.loops == 2
+    assert [e["reason"] for e in events(fc) if e["kind"] == "revert"] == ["standards"]
+    [found] = [e for e in events(fc) if e["kind"] == "standards_found"]
+    assert found["loop"] == 1
+    [waived] = [e for e in events(fc) if e["kind"] == "standards_waived"]
+    assert waived["loop"] == 2 and waived["hits"] == ["src/App.jsx:1 (sunset-foreign-ui)"]
+    assert "factory: f1/1 green after loop 2" in subjects(fc.repo)
+    assert (fc.repo / "src" / "App.jsx").exists()
+    [reviewer_prompt] = [text for agent, text in llm.prompts if agent == "reviewer"]
+    assert "waived by the factory" in reviewer_prompt
+    assert "src/App.jsx (sunset-foreign-ui)" in reviewer_prompt
+
+
 def test_standards_check_can_be_switched_off(mini_repo, tmp_path):
     _react_repo(mini_repo)
     settings = settings_for(mini_repo, tmp_path, standards_check=False)

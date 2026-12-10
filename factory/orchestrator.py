@@ -468,6 +468,9 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         end_reason = "cap"
         unresolved: list[str] = []
         checkpoint_moved = False  # a loop produced a green checkpoint commit
+        standards_reverted: set[tuple[str, str]] = set()  # (rule, path) pairs that already cost a revert
+        standards_waived: set[str] = set()
+        waiver_note = ""
         revision_done = False  # the single mid-run test revision has been used (accepted or rejected)
         rejections = 0
 
@@ -641,12 +644,23 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     log("revert", loop=loop, reason="secrets", to_sha=checkpoint_sha)
                     continue
                 standards = scan_standards(repo, checkpoint_sha) if settings.standards_check else []
-                if standards:  # same shape as the secrets scan: never committed, the Coder hears what to fix
+                # advisory on repeat: a (rule, path) that already cost a revert is waived and goes to the Reviewer
+                fresh = [h for h in standards if (h.rule, h.path) not in standards_reverted]
+                waived = [h for h in standards if (h.rule, h.path) in standards_reverted]
+                if fresh:  # same shape as the secrets scan: never committed, the Coder hears what to fix
+                    standards_reverted.update((h.rule, h.path) for h in fresh)
                     restore(checkpoint_sha, "standards")
-                    feedback = "Coditas standards (see rules/): fix these:\n" + format_standards(standards)
-                    log("standards_found", loop=loop, hits=[f"{h.path}:{h.line} ({h.rule})" for h in standards])
+                    feedback = "Coditas standards (see rules/): fix these:\n" + format_standards(fresh)
+                    log("standards_found", loop=loop, hits=[f"{h.path}:{h.line} ({h.rule})" for h in fresh])
                     log("revert", loop=loop, reason="standards", to_sha=checkpoint_sha)
                     continue
+                if waived:
+                    log("standards_waived", loop=loop, hits=[f"{h.path}:{h.line} ({h.rule})" for h in waived])
+                    standards_waived.update(f"{h.path} ({h.rule})" for h in waived)
+                    waiver_note = ("\n\n## Coditas standards hits waived by the factory\n"
+                                   "The automatic standards check flagged these twice and the Coder kept them; judge "
+                                   "whether they really break rules/coditas-potato.md or rules/coditas-sunset-ui.md "
+                                   "(require a change only if they do): " + "; ".join(sorted(standards_waived)))
                 checkpoint_sha = commit_all(repo, f"factory: {tag} green after loop {loop}")
                 checkpoint_moved = True
                 if env_dirty:  # the installed dependencies now match this checkpoint
@@ -669,7 +683,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     continue
 
             try:
-                result = review(diff_text(repo, start_sha), checklist, plan, llm, settings.json_retries)
+                result = review(diff_text(repo, start_sha), checklist + waiver_note, plan, llm, settings.json_retries)
             except Exception as exc:  # a provider outage must not void a verified-green feature
                 log("review_unavailable", loop=loop, error=f"{type(exc).__name__}: {exc}"[:500])
                 approved, status = None, "done"
