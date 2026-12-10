@@ -84,3 +84,18 @@ def test_polled_lists_are_not_rerendered_when_unchanged():
     for m in re.finditer(r"questionsBody\.replaceChildren", js):
         before = js[max(0, m.start() - 160):m.start()]
         assert "shownQuestions" in before, "questionsBody.replaceChildren must sit behind the shownQuestions guard"
+
+
+def test_runs_list_resets_render_guard_after_failed_poll():
+    """After a failed poll the warning replaces the table; the guard must be cleared or the table never returns."""
+    js = read("app.js")
+    m = re.search(r"catch \(err\) \{\s*if \(alive\) \{(.*?)\n      \}\n    \}", js, flags=re.S)
+    assert m, "runs list load() catch block not found"
+    assert "shown = null" in m.group(1)
+    assert m.group(1).index("shown = null") < m.group(1).index("replaceChildren")
+
+
+def test_questions_empty_state_uses_unique_sentinel():
+    js = read("app.js")
+    assert 'shownQuestions !== ""' not in js and 'shownQuestions = ""' not in js
+    assert "NO_QUESTIONS" in js

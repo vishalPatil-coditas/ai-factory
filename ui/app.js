@@ -252,7 +252,10 @@ function viewRuns() {
       body.replaceChildren(res.data.length ? runsTable(res.data) : h("div", { class: "card empty-state" },
         h("h2", { text: "No runs yet" }), h("p", { text: "Start one from the New run page." })));
     } catch (err) {
-      if (alive) body.replaceChildren(alertBox("warning", "Could not load the runs list. Retrying..."));
+      if (alive) {
+        shown = null; // the warning replaces the table, so the next good poll must render it again
+        body.replaceChildren(alertBox("warning", "Could not load the runs list. Retrying..."));
+      }
     }
   }
   load();
@@ -401,6 +404,7 @@ function viewRun(id) {
 
   /* questions: one card per question, kept between polls so typed answers survive */
   const qCards = new Map();
+  const NO_QUESTIONS = "\0no-questions"; // cannot equal an ids.join() of real question ids
   let shownQuestions = null; // ids of the cards currently in the panel; the panel is only re-ordered when they change
   function qCard(qid) {
     let card = qCards.get(qid);
@@ -429,9 +433,9 @@ function viewRun(id) {
     const ids = asked.map((q) => q.id);
     for (const oid of openIds) if (!ids.includes(oid)) ids.push(oid);
     if (!ids.length) {
-      if (shownQuestions !== "") {
+      if (shownQuestions !== NO_QUESTIONS) {
         questionsBody.replaceChildren(h("p", { class: "empty", text: "The Manager has not asked any questions." }));
-        shownQuestions = "";
+        shownQuestions = NO_QUESTIONS;
       }
       sendBtn.hidden = true;
       return;
