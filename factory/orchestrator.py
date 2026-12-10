@@ -29,11 +29,9 @@ from factory.llm import LLMClient
 from factory.secrets import format_hits, scan
 from factory.stack_setup import install
 from factory.stacks import (
-    BUILTIN,
     StackProfile,
     count_test_decls,
     is_artifact,
-    with_test_cmd,
 )
 from factory.verifier import (
     TestResult,
@@ -119,18 +117,6 @@ def _wrong_reason_feedback(wrong: dict[str, str]) -> str:
     )
 
 
-def _stopgap_profile(settings: Settings) -> StackProfile:
-    """The python-pytest profile, or with `settings.test_cmd` as its command (a `--junitxml={junit}` flag is
-    appended when the override names no `{junit}`). Used by the evals until they move to the v2 runner."""
-    profile = BUILTIN["python-pytest"]
-    if not settings.test_cmd:
-        return profile
-    cmd = list(settings.test_cmd)
-    if not any("{junit}" in token for token in cmd):
-        cmd.append("--junitxml={junit}")
-    return with_test_cmd(profile, cmd)
-
-
 def _best_effort(log: RunLog, what: str, fn, *args):
     """Reporting must never change a run's outcome or mask its real error: log and carry on."""
     try:
@@ -163,16 +149,6 @@ def _stop_reporter(proc: subprocess.Popen) -> None:
     if proc.poll() is None:
         _kill_tree(proc)
     proc.wait(timeout=10)
-
-
-def _error_outcome(run_id: str, paths: RunPaths, events: list[dict]) -> RunOutcome:
-    loops = max((e["loop"] for e in events if isinstance(e.get("loop"), int)), default=0)
-    total = next((e["new_tests_total"] for e in events if e.get("kind") == "loop_start"), 0)
-    try:
-        sha = head(paths.repo)
-    except Exception:
-        sha = ""
-    return RunOutcome(run_id, "error", sha, loops, 0, total, None, paths)
 
 
 # --- run_feature helpers -------------------------------------------------------------------

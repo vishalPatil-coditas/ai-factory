@@ -1,31 +1,54 @@
-"""Eval runner: runs each eval request through the pipeline, then scores the result with hidden tests.
+"""Eval runner: runs each eval request through the factory run loop, then scores the result with hidden tests.
 
 The hidden tests are copied into the run copy only AFTER the run (the run's final state is the last
-checkpoint), and are never committed, so the pipeline never sees them.
+checkpoint) and removed again after scoring, so the pipeline never sees them and the delivered branch is untouched.
+Scoring is stack-aware: the profile the run resolved (saved in its state) runs the suite, and the hidden tests are
+the test ids that appear once their files are copied in.
 """
 
 import re
 import shutil
+import tomllib
 from dataclasses import dataclass
 from datetime import datetime
 from pathlib import Path
 
+from pydantic import BaseModel, ConfigDict
+
 from factory.config import Settings
 from factory.events import RunLog
-from factory.orchestrator import RunOutcome, _error_outcome, _stopgap_profile
+from factory.intake import is_url
+from factory.runner import RunOutcome, run_problem
+from factory.stacks import BUILTIN, StackProfile, count_test_decls, detect_profiles, get_profile, with_test_cmd
+from factory.state import FeatureState, load_state
 from factory.usage import is_rate_limited, parse_aider_tokens  # noqa: F401 (parse_aider_tokens re-exported)
 from factory.verifier import run_tests
-from factory.workspace import RunPaths, new_run_id
+from factory.workspace import head, run_paths
 
 EVALS_DIR = Path(__file__).resolve().parent.parent / "evals"
-HIDDEN_PREFIX = "tests.hidden."  # junit classname prefix of tests under tests/hidden/
 
 # provider trouble visible in a coder's output tail (Aider hides the HTTP error behind its own messages)
 _CODER_INFRA = re.compile(r"rate[ _-]?limit|\b429\b|\b504\b|timeout|request too large|upstream", re.IGNORECASE)
 
-def run_pipeline(*args, **kwargs):
-    """Removed with the trial's single-request pipeline; the v2 run arrives in Task 15."""
-    raise NotImplementedError("run_pipeline was replaced by orchestrator.run_feature; the v2 run arrives in Task 15")
+
+class EvalSpec(BaseModel):
+    """Optional per-eval settings from `evals/requests/<stem>.toml`."""
+
+    model_config = ConfigDict(extra="forbid")  # a typo must fail loudly
+
+    repo: str | None = None  # URL or path (relative = to the project root); default settings.target_repo
+    ref: str | None = None
+    hidden_dest: str = "tests/hidden"  # where the hidden tests are copied for scoring
+
+
+def load_eval_spec(stem: str) -> EvalSpec:
+    path = EVALS_DIR / "requests" / f"{stem}.toml"
+    if not path.exists():
+        return EvalSpec()
+    try:
+        return EvalSpec(**tomllib.loads(path.read_text(encoding="utf-8")))
+    except (OSError, ValueError) as exc:  # tomllib's error and pydantic's are both ValueErrors
+        raise ValueError(f"cannot read the eval spec {path}: {exc}") from exc
 
 
 TOKENS_NOTE = ("tokens = proxy LLM calls (analyst, planner, test writer, reviewer) plus coder tokens parsed "
@@ -37,6 +60,8 @@ TOKENS_NOTE = ("tokens = proxy LLM calls (analyst, planner, test writer, reviewe
 class EvalRow:
     request: str
     verdict: str
+    features_done: int
+    features_total: int
     hidden_passed: int
     hidden_total: int
     suite_green: bool
@@ -76,40 +101,111 @@ def _rate_limited(events: list[dict]) -> bool:
     )
 
 
-def _static_hidden_count(hidden_dir: Path) -> int:
-    return sum(len(re.findall(r"^\s*def test_\w+\(", f.read_text(encoding="utf-8"), re.M))
-               for f in Path(hidden_dir).glob("test_*.py"))
+def _loops(events: list[dict]) -> int:
+    """Fix loops over the whole run: the highest loop number of each feature, summed."""
+    per_feature: dict[object, int] = {}
+    for e in events:
+        if isinstance(e.get("loop"), int):
+            key = e.get("feature")
+            per_feature[key] = max(per_feature.get(key, 0), e["loop"])
+    return sum(per_feature.values())
 
 
-def score_run(outcome: RunOutcome, hidden_dir: Path, settings: Settings, request: str | None = None) -> EvalRow:
-    """Score a finished run: hidden-test pass counts, whether the rest of the suite is green, usage."""
+def _feature_counts(features: list[FeatureState]) -> tuple[int, int]:
+    return sum(f.status == "done" for f in features), len(features)
+
+
+def _hidden_files(hidden_dir: Path) -> list[Path]:
+    return [f for f in sorted(Path(hidden_dir).rglob("*")) if f.is_file() and "__pycache__" not in f.parts]
+
+
+def _static_hidden_count(hidden_dir: Path, profile: StackProfile) -> int:
+    """Test declarations in the hidden files, counted with the profile's own pattern."""
+    total = 0
+    for f in _hidden_files(hidden_dir):
+        if f.suffix in profile.source_exts:
+            total += count_test_decls(profile, f.read_text(encoding="utf-8", errors="replace"))
+    return total
+
+
+class _HiddenCopy:
+    """Copies the hidden files into `repo/dest`; `restore` puts the tree back (files that were there come back)."""
+
+    def __init__(self, repo: Path, dest: str, hidden_dir: Path) -> None:
+        self.dest = Path(repo) / dest
+        self.hidden_dir = Path(hidden_dir)
+        self.originals: dict[Path, bytes | None] = {}
+        self.new_dirs: list[Path] = []
+
+    def copy(self) -> None:
+        missing = [d for d in [self.dest, *self.dest.parents] if not d.exists()]
+        self.new_dirs = missing  # deepest first
+        for f in _hidden_files(self.hidden_dir):
+            target = self.dest / f.relative_to(self.hidden_dir)
+            if target not in self.originals:
+                self.originals[target] = target.read_bytes() if target.exists() else None
+            target.parent.mkdir(parents=True, exist_ok=True)
+            shutil.copy2(f, target)
+
+    def restore(self) -> None:
+        """Undo the copy. A folder that did not exist is removed whole (a test run may have left caches in it)."""
+        if self.dest in self.new_dirs:
+            shutil.rmtree(self.dest, ignore_errors=True)
+        else:
+            for target, original in self.originals.items():
+                if original is None:
+                    target.unlink(missing_ok=True)
+                else:
+                    target.write_bytes(original)
+            for d in sorted(self.dest.rglob("*"), key=lambda p: len(p.parts), reverse=True):
+                if d.is_dir() and not any(d.iterdir()):
+                    d.rmdir()
+        for d in self.new_dirs:  # deepest first
+            if d.exists() and not any(d.iterdir()):
+                d.rmdir()
+
+
+def score_run(outcome: RunOutcome, hidden_dir: Path, settings: Settings, profile: StackProfile,
+              hidden_dest: str, request: str | None = None) -> EvalRow:
+    """Score a finished run: hidden-test pass counts, whether the rest of the suite is green, usage.
+
+    The suite runs once on the run copy before the hidden files are copied in and once after; the hidden
+    tests are the ids that only the second run has. The copied files are removed again, so the run copy
+    (and the branch delivered from it) is unchanged.
+    """
     repo = outcome.paths.repo
     events = RunLog(outcome.paths.events).read()
-    dest = repo / "tests" / "hidden"
-    dest.mkdir(parents=True, exist_ok=True)
-    for f in Path(hidden_dir).glob("*.py"):
-        shutil.copy2(f, dest / f.name)
-    result = run_tests(repo, _stopgap_profile(settings), outcome.paths.run_dir / "junit-eval.xml", settings.test_timeout_s)
-
-    def is_hidden(test_id: str) -> bool:
-        return test_id.split("::", 1)[0].startswith(HIDDEN_PREFIX)
-
-    hidden_passed = sum(1 for i in result.passed if is_hidden(i))
-    hidden_failed = sum(1 for i in result.failed if is_hidden(i))
-    hidden_total = hidden_passed + hidden_failed
     notes = []
-    if result.crashed:
-        hidden_total = _static_hidden_count(hidden_dir)  # pytest crashed: count the tests from the source
-        notes.append("pytest crashed during scoring")
-    suite_green = not result.crashed and not any(not is_hidden(i) for i in result.failed)
+    before = run_tests(repo, profile, outcome.paths.run_dir / "junit-eval-before.xml", settings.test_timeout_s)
+    if before.crashed:
+        notes.append("suite crashed before the hidden tests were added")
+    copier = _HiddenCopy(repo, hidden_dest, hidden_dir)
+    try:
+        copier.copy()
+        after = run_tests(repo, profile, outcome.paths.run_dir / "junit-eval.xml", settings.test_timeout_s)
+    finally:
+        copier.restore()
+
+    hidden_ids = after.ids - before.ids
+    hidden_passed = len(after.passed & hidden_ids)
+    hidden_total = len(hidden_ids)
+    static = _static_hidden_count(hidden_dir, profile)
+    if after.crashed:
+        hidden_passed, hidden_total = 0, static  # the runner crashed: count the tests from the source
+        notes.append("test run crashed during scoring")
+    elif static > hidden_total:  # e.g. one suite that does not compile is a single suite-level failure
+        hidden_total = static
+        notes.append(f"{static} hidden tests counted from the source (some did not run)")
+    suite_green = not after.crashed and not (after.failed - hidden_ids)
     tokens, complete = _tokens(events)
     if not complete:
         notes.append("coder tokens unavailable for some calls")
     infra = outcome.verdict in ("error", "no_progress") and _rate_limited(events)
+    done, total = _feature_counts(outcome.features)
     return EvalRow(
-        request=request or Path(hidden_dir).name, verdict=outcome.verdict, hidden_passed=hidden_passed,
-        hidden_total=hidden_total, suite_green=suite_green, loops=outcome.loops, tokens=tokens,
-        wall_s=_wall_s(events), infra=infra, notes="; ".join(notes),
+        request=request or Path(hidden_dir).name, verdict=outcome.verdict, features_done=done, features_total=total,
+        hidden_passed=hidden_passed, hidden_total=hidden_total, suite_green=suite_green, loops=_loops(events),
+        tokens=tokens, wall_s=_wall_s(events), infra=infra, notes="; ".join(notes),
     )
 
 
@@ -117,42 +213,71 @@ def _clean(text: str) -> str:
     return text.replace("\n", " ").replace("|", "/")[:300]
 
 
-def _error_row(request: str, run_dir: Path, hidden_dir: Path, exc: Exception, verdict: str = "error",
-               loops: int | None = None) -> EvalRow:
-    """A row for a request that could not be scored; the error goes in notes, verdict is kept as given."""
-    events = RunLog(run_dir / "events.jsonl").read()
-    if loops is None:
-        loops = max((e["loop"] for e in events if isinstance(e.get("loop"), int)), default=0)
-    tokens, _ = _tokens(events)
-    prefix = "scoring failed: " if verdict != "error" else ""
-    return EvalRow(
-        request=request, verdict=verdict, hidden_passed=0, hidden_total=_static_hidden_count(hidden_dir),
-        suite_green=False, loops=loops, tokens=tokens, wall_s=_wall_s(events), infra=_rate_limited(events),
-        notes=_clean(f"{prefix}{type(exc).__name__}: {exc}"),
-    )
-
-
 def _salvage_outcome(run_id: str, run_dir: Path) -> RunOutcome | None:
-    """The outcome of a run whose pipeline raised: its run copy at the last checkpoint, if it exists."""
+    """The outcome of a run that raised: its run copy and state at the last checkpoint, if they exist."""
     repo = run_dir / "repo"
     if not (repo / ".git").exists():
         return None
-    paths = RunPaths(run_dir=run_dir, repo=repo, events=run_dir / "events.jsonl", status=run_dir / "status.json",
-                     report=run_dir / "report.md", plan=run_dir / "plan.json", context=run_dir / "CONTEXT.md")
     try:
-        return _error_outcome(run_id, paths, RunLog(paths.events).read())
+        paths = run_paths(run_dir)
+        features = load_state(run_dir).features if paths.state.exists() else []
+        try:
+            sha = head(repo)
+        except Exception:
+            sha = ""
+        return RunOutcome(run_id, "error", sha, features, paths, "")
     except Exception:
         return None
 
 
+def _error_row(request: str, run_dir: Path, hidden_dir: Path, exc: Exception, profile: StackProfile,
+               outcome: RunOutcome | None = None, verdict: str = "error") -> EvalRow:
+    """A row for a request that could not be scored; the error goes in notes, verdict is kept as given."""
+    events = RunLog(run_dir / "events.jsonl").read()
+    tokens, _ = _tokens(events)
+    done, total = _feature_counts(outcome.features) if outcome else (0, 0)
+    prefix = "scoring failed: " if verdict != "error" else ""
+    return EvalRow(
+        request=request, verdict=verdict, features_done=done, features_total=total, hidden_passed=0,
+        hidden_total=_static_hidden_count(hidden_dir, profile), suite_green=False, loops=_loops(events),
+        tokens=tokens, wall_s=_wall_s(events), infra=_rate_limited(events),
+        notes=_clean(f"{prefix}{type(exc).__name__}: {exc}"),
+    )
+
+
+def _scoring_profile(run_dir: Path, repo: Path, settings: Settings) -> StackProfile:
+    """The stack the run resolved (saved in its state); without one, the configured or detected stack."""
+    try:
+        profile = load_state(run_dir).profile
+    except Exception:
+        profile = None
+    if profile is not None:
+        return profile
+    if settings.stack != "auto":
+        profile = get_profile(settings.stack)
+    else:
+        found = detect_profiles(repo) if Path(repo).exists() else []
+        profile = found[0] if found else BUILTIN["python-pytest"]
+    return with_test_cmd(profile, settings.test_cmd) if settings.test_cmd else profile
+
+
+def _repo_source(spec: EvalSpec, settings: Settings) -> str:
+    """The spec's repo (a relative path is relative to the project root), else `settings.target_repo`."""
+    if spec.repo is None:
+        return str(settings.target_repo)
+    if is_url(spec.repo) or Path(spec.repo).is_absolute():
+        return spec.repo
+    return str(EVALS_DIR.parent / spec.repo)
+
+
 def format_table(rows: list[EvalRow]) -> str:
     lines = [
-        "| request | verdict | hidden passed/total | suite green | loops | tokens | wall s | infra | notes |",
-        "|---|---|---|---|---|---|---|---|---|",
+        "| request | verdict | features | hidden passed/total | suite green | loops | tokens | wall s | infra | notes |",
+        "|---|---|---|---|---|---|---|---|---|---|",
     ]
     for r in rows:
         lines.append(
-            f"| {r.request} | {r.verdict} | {r.hidden_passed}/{r.hidden_total} | "
+            f"| {r.request} | {r.verdict} | {r.features_done}/{r.features_total} | {r.hidden_passed}/{r.hidden_total} | "
             f"{'yes' if r.suite_green else 'no'} | {r.loops} | {r.tokens} | {r.wall_s:g} | "
             f"{'yes' if r.infra else 'no'} | {r.notes} |"
         )
@@ -173,7 +298,8 @@ def run_evals(settings: Settings, only: list[str] | None = None) -> list[EvalRow
         stems = [s for s in stems if s in only]
     rows: list[EvalRow] = []
     settings.runs_root.mkdir(parents=True, exist_ok=True)
-    report = settings.runs_root / f"evals-{datetime.now():%Y%m%d-%H%M%S}.md"  # one file for the whole session
+    session = datetime.now()
+    report = settings.runs_root / f"evals-{session:%Y%m%d-%H%M%S}.md"  # one file for the whole session
 
     def write_report() -> None:
         report.write_text("# Eval results\n\n" + format_table(rows), encoding="utf-8", newline="\n")
@@ -182,27 +308,34 @@ def run_evals(settings: Settings, only: list[str] | None = None) -> list[EvalRow
         for stem in stems:
             request_path = EVALS_DIR / "requests" / f"{stem}.md"
             hidden_dir = EVALS_DIR / "hidden_tests" / stem
-            run_id = new_run_id(request_path)
+            spec = load_eval_spec(stem)
+            run_id = f"eval-{session:%Y%m%d-%H%M%S}-{stem}"
             run_dir = settings.runs_root / run_id
+            run_settings = settings.model_copy(deep=True)
+            run_settings.ask_questions = False  # nobody is there to answer
+            repo_source = _repo_source(spec, settings)
             outcome, pipeline_exc = None, None
             try:
-                outcome = run_pipeline(request_path, settings, run_id=run_id)
+                outcome = run_problem(request_path, repo_source, run_settings, ref=spec.ref, run_id=run_id,
+                                      overrides={"ask_questions": False})
             except Exception as exc:  # one failed request must not stop the others
                 pipeline_exc = exc
                 outcome = _salvage_outcome(run_id, run_dir)  # score whatever the run copy holds at its checkpoint
+            profile = _scoring_profile(run_dir, Path(outcome.paths.repo) if outcome else run_dir / "repo", run_settings)
             if outcome is None:
-                row = _error_row(stem, run_dir, hidden_dir, pipeline_exc)
+                row = _error_row(stem, run_dir, hidden_dir, pipeline_exc, profile)
             else:
                 try:
-                    row = score_run(outcome, hidden_dir, settings, request=stem)
+                    row = score_run(outcome, hidden_dir, run_settings, profile, spec.hidden_dest, request=stem)
                 except Exception as exc:
-                    row = _error_row(stem, run_dir, hidden_dir, exc, verdict=outcome.verdict, loops=outcome.loops)
+                    row = _error_row(stem, run_dir, hidden_dir, exc, profile, outcome, verdict=outcome.verdict)
                 if pipeline_exc is not None:
                     note = _clean(f"pipeline raised {type(pipeline_exc).__name__}: {pipeline_exc}")
                     row.notes = f"{row.notes}; {note}" if row.notes else note
             rows.append(row)
             write_report()  # keep finished rows even if a later request is interrupted
-            print(f"{stem}: {row.verdict}, hidden {row.hidden_passed}/{row.hidden_total}", flush=True)
+            print(f"{stem}: {row.verdict}, features {row.features_done}/{row.features_total}, "
+                  f"hidden {row.hidden_passed}/{row.hidden_total}", flush=True)
     finally:
         write_report()  # also on KeyboardInterrupt, which propagates after this
     print(f"eval report: {report}")

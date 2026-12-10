@@ -7,6 +7,7 @@ import shlex
 import shutil
 import subprocess
 import sys
+import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
@@ -15,7 +16,10 @@ from factory.config import load_settings
 from factory.errors import FactoryError
 from factory.intake import is_url
 from factory.runner import apply_overrides, resume_run, run_problem
+from factory.stack_setup import install
 from factory.stacks import BUILTIN, render_cmd
+from factory.verifier import run_tests
+from factory.workspace import _git
 
 ROOT = Path(__file__).resolve().parent.parent
 TINYDB_URL = "https://github.com/msiemens/tinydb"
@@ -87,6 +91,39 @@ def cmd_setup(args: argparse.Namespace) -> int:
         print(result.stderr[-2000:], file=sys.stderr)
         return 1
     print(f"passed={passed.group(1)} failed={failed.group(1) if failed else 0}")
+    return setup_ts_shop(settings)
+
+
+def setup_ts_shop(settings) -> int:
+    """Prepare `workspace/ts-shop` (the TypeScript practice repo) and run its tests once through `node-jest`."""
+    source = ROOT / "evals" / "repos" / "ts-shop"
+    if shutil.which("npm") is None:
+        print("TypeScript practice repo skipped: npm is not on PATH (install Node.js 20+ to prepare ts-shop)")
+        return 0
+    if not source.is_dir():
+        print(f"TypeScript practice repo skipped: {source} does not exist")
+        return 0
+    dest = settings.workspace_root / "ts-shop"
+    if not (dest / ".git").exists():
+        shutil.copytree(source, dest, ignore=shutil.ignore_patterns("node_modules"), dirs_exist_ok=True)
+        _git(dest, "init")
+        _git(dest, "add", "-A")
+        _git(dest, "-c", "user.name=factory", "-c", "user.email=factory@localhost", "commit", "--no-verify",
+             "-m", "ts-shop: initial state")
+    profile = BUILTIN["node-jest"]
+    ok, output = install(dest, profile, settings.install_timeout_s)  # `npm ci`, then jest-junit (not saved)
+    if not ok:  # no usable lockfile or a stale one: a plain install
+        fallback = profile.model_copy(update={"install_cmds": [["npm", "install"], *profile.install_cmds[1:]]})
+        ok, output = install(dest, fallback, settings.install_timeout_s)
+    if not ok:
+        print(f"ts-shop: npm install failed:\n{output[-2000:]}", file=sys.stderr)
+        return 1
+    with tempfile.TemporaryDirectory() as tmp:
+        result = run_tests(dest, profile, Path(tmp) / "junit.xml", settings.test_timeout_s)
+    print(f"ts-shop tests: passed={len(result.passed)} failed={len(result.failed)}")
+    if result.crashed or result.failed or not result.passed:
+        print(result.output[-2000:], file=sys.stderr)
+        return 1
     return 0
 
 
@@ -235,7 +272,7 @@ def cmd_ui(args: argparse.Namespace) -> int:
 def main(argv: list[str] | None = None) -> int:
     parser = argparse.ArgumentParser(prog="factory")
     sub = parser.add_subparsers(dest="command", required=True)
-    sub.add_parser("setup", help="clone TinyDB v4.9.0 and run its test suite").set_defaults(func=cmd_setup)
+    sub.add_parser("setup", help="clone TinyDB v4.9.0 and prepare the ts-shop practice repo, running the tests of each").set_defaults(func=cmd_setup)
     sub.add_parser("proxy", help="run the LiteLLM proxy in the foreground").set_defaults(func=cmd_proxy)
     run = sub.add_parser("run", help="turn a problem statement into features and build them in a repo")
     run.add_argument("--problem", "--request", dest="problem", required=True,

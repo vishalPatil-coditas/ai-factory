@@ -242,3 +242,72 @@ def test_split_command_defaults_to_the_host_os(monkeypatch):
     assert cli.split_command(r"C:\a\b.exe x") == ["C:\\a\\b.exe", "x"]
     monkeypatch.setattr(cli, "os", SimpleNamespace(name="posix"))
     assert cli.split_command("a 'b c'") == ["a", "b c"]
+
+
+# ---- TypeScript practice repo in `factory setup` ----
+
+def _setup_root(tmp_path, with_ts_source=True):
+    (tmp_path / "factory.toml").write_text('target_repo = "repo"\nworkspace_root = "ws"\n', encoding="utf-8")
+    (tmp_path / "repo").mkdir()
+    if with_ts_source:
+        src = tmp_path / "evals" / "repos" / "ts-shop"
+        (src / "src").mkdir(parents=True)
+        (src / "package.json").write_text('{"devDependencies": {"jest": "1"}}', encoding="utf-8")
+        (src / "src" / "index.ts").write_text("export const a = 1;\n", encoding="utf-8")
+        (src / "node_modules").mkdir()
+        (src / "node_modules" / "junk.js").write_text("x", encoding="utf-8")
+
+
+def _tinydb_ok(monkeypatch):
+    real_run = subprocess.run
+    monkeypatch.setattr(cli.subprocess, "run", lambda cmd, **kw: subprocess.CompletedProcess(
+        cmd, 0, stdout="4 passed in 0.1s\n", stderr="") if kw.get("capture_output") and cmd[0] != "git" else real_run(cmd, **kw))
+
+
+def test_setup_skips_the_ts_repo_without_npm(monkeypatch, tmp_path, capsys):
+    _setup_root(tmp_path)
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    _tinydb_ok(monkeypatch)
+    monkeypatch.setattr(cli.shutil, "which", lambda name, **kw: None)
+    assert cli.main(["setup"]) == 0
+    out = capsys.readouterr().out
+    assert "TinyDB tests" in out and "skipped" in out and "npm" in out
+    assert not (tmp_path / "ws" / "ts-shop").exists()
+
+
+def test_setup_prepares_ts_shop_and_prints_the_baseline(monkeypatch, tmp_path, capsys):
+    from factory.verifier import TestResult
+    _setup_root(tmp_path)
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    _tinydb_ok(monkeypatch)
+    monkeypatch.setattr(cli.shutil, "which", lambda name, **kw: "/usr/bin/npm" if name == "npm" else None)
+    installs = []
+
+    def fake_install(repo, profile, timeout):
+        installs.append((profile.name, profile.install_cmds[0]))
+        return (len(installs) > 1), "npm ci failed" if len(installs) == 1 else "ok"  # npm ci fails, npm install works
+
+    monkeypatch.setattr(cli, "install", fake_install)
+    monkeypatch.setattr(cli, "run_tests", lambda repo, profile, junit, timeout: TestResult(
+        {f"t{i}" for i in range(10)}, set(), False, ""))
+    assert cli.main(["setup"]) == 0
+    out = capsys.readouterr().out
+    dest = tmp_path / "ws" / "ts-shop"
+    assert (dest / ".git").exists() and (dest / "src" / "index.ts").exists()
+    assert not (dest / "node_modules").exists()  # dependencies are installed, never copied
+    assert [c for _, c in installs] == [["npm", "ci"], ["npm", "install"]]  # the fallback
+    assert "ts-shop tests: passed=10 failed=0" in out
+    log = subprocess.run(["git", "-C", str(dest), "log", "--oneline"], capture_output=True, text=True).stdout
+    assert len(log.strip().splitlines()) == 1
+
+
+def test_setup_fails_when_the_ts_baseline_is_red(monkeypatch, tmp_path, capsys):
+    from factory.verifier import TestResult
+    _setup_root(tmp_path)
+    monkeypatch.setattr(cli, "ROOT", tmp_path)
+    _tinydb_ok(monkeypatch)
+    monkeypatch.setattr(cli.shutil, "which", lambda name, **kw: "/usr/bin/npm" if name == "npm" else None)
+    monkeypatch.setattr(cli, "install", lambda *a: (True, "ok"))
+    monkeypatch.setattr(cli, "run_tests", lambda *a: TestResult({"a"}, {"b"}, False, ""))
+    assert cli.main(["setup"]) == 1
+    assert "ts-shop tests: passed=1 failed=1" in capsys.readouterr().out
