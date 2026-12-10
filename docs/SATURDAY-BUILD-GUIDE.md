@@ -13,46 +13,48 @@ Do these in order. Each has a check.
 1. **Install toolchains** for the stacks the organisers may pick. The factory installs a project's dependencies, not the language. On the Mac: `brew install node`, `brew install --cask temurin@21` plus `brew install maven`, `brew install go gotestsum`, and the rest from "Mac prep" in 3.12. Check: `node -v`, `java -version`, `mvn -v`, `go version`.
 2. **Git identity and access.** `git config --global user.name` and `user.email` set (section 5, step 5). To clone a private repo or push, the Mac must already be logged in to GitHub with its own credentials.
 3. **Keys in `.env`.** `cp .env.example .env`, then put the free-model keys in it. `.env` is git-ignored: never commit it, never paste it into a chat or a doc. Check: `git status` does not list `.env`.
-4. **Fill `litellm.yaml`** with the organisers' endpoint and models: change each `model:`, add `api_base` and `api_key: os.environ/<NAME>` (see 3.11). Keep the four alias names `coder`, `planner`, `reviewer`, `cheap`; do not add aliases. Point `planner` and `reviewer` at the strongest model you have. Start the proxy in its own terminal and leave it running:
+4. **Fill `litellm.yaml`** with the organisers' endpoint and models: change each `model:`, add `api_base` and `api_key: os.environ/<NAME>` (see 3.11). Keep the four alias names `coder`, `planner`, `reviewer`, `cheap`; do not add aliases. The file also has two fallback routes, `coder-fallback` and `openrouter-fallback`, and a `router_settings.fallbacks` block that sends failed requests to Groq and OpenRouter: edit or delete those as well, so that every route uses only the organisers' endpoint. Point `planner` and `reviewer` at the strongest model you have. Start the proxy in its own terminal and leave it running:
    - If you still use Groq and OpenRouter keys: `uv run factory proxy`. Note that this command only reads `GROQ_API_KEY` and `OPENROUTER_API_KEY` from `.env` and refuses to start without `GROQ_API_KEY`.
    - For any other provider key, start litellm by hand with the keys exported, as in section 5 (`set -a; source .env; set +a; litellm --config litellm.yaml --host 127.0.0.1 --port 4000`).
    - Check: `curl http://127.0.0.1:4000/health/liveliness`. Then time one real request per alias (section 5, "At kickoff") and set `coder_timeout_s` from what you see (start at 300).
 5. **Drop the organisers' rules into `rules/`** as markdown (see [rules/README.md](../rules/README.md)). Check: the files are there; they are read at the start of each run into `RULES.md` in the run folder.
 6. **Set `factory.toml`:**
    - `team_name`: the team name for the status report.
-   - `run_budget_s`: seconds from the planned start to a few minutes before the 3:30 freeze (for 3 hours: 10800). A feature stops at `feature_budget_s` (2400 by default) or when the run budget ends, whichever comes first.
+   - `run_budget_s`: seconds from the planned start to a few minutes before the 3:30 freeze (for 3 hours: 10800). A feature stops at `feature_budget_s` (2400 by default) or when the run budget ends, whichever comes first. A resume starts a fresh, full `run_budget_s`, so lower it in `factory.toml` before resuming close to the freeze.
+   - `prices_per_mtok` (optional): USD per 1M tokens per alias. Without it the status shows `$0.00` cost, tokens are still counted.
    - `status_export_path`: where the organisers want the status file. Leave it unset until you know (open question 3 in section 7). The status is always written to the run folder and to `latest-status.md` in the runs folder anyway.
-   - Leave `push = false` unless the organisers collect code from a git URL (open question 9).
+   - Leave `push = false` unless the organisers collect code from a git URL (open question 9). Push works only when the repo was given as a URL; with a local path nothing is pushed.
 7. **Dry run on the evals.** With the proxy up: `uv run factory setup` (prepares `workspace/tinydb` and `workspace/ts-shop`), then
    `uv run factory eval --only 11-ts-shipping 01-pluck`.
    `11-ts-shipping` is the TypeScript repo (Jest), `01-pluck` the TinyDB (pytest) one. Pass: both rows `full_green` and all hidden tests passing in the table `evals-<timestamp>.md` in the runs folder. Expect 10 to 25 minutes each on slow free models. If time allows also run `05-multi-feature` (three features on TinyDB: proves the feature loop and resume). Do not start the dry run later than an hour before the reveal.
-8. **Try the control screen once.** `uv run factory ui`, open http://127.0.0.1:8765/, start a small run, press Stop, then Resume. Everyone who may operate the factory should have done this once.
+8. **Try the control screen once.** `uv run factory ui`, open http://127.0.0.1:8765/, start a small run, wait until the Features list has appeared on the run page, press Stop (it asks you to confirm: **Yes, stop**), then press Resume. Resume refuses a run that was stopped before the Manager split the problem, so do not stop earlier. Everyone who may operate the factory should have done this once.
 
 ### At reveal
 
 1. Save the problem statement to a file (for example `problem.md`) or keep it ready to paste. Get the repo URL or path and the ref from the organisers. Ask the open questions in `NOTES-for-saturday.md` if they are still open.
-2. Start the run: on the **New run** page paste the problem, the repo, the ref; leave Stack on `auto` and Test command empty unless you already know them; leave **Push** unticked unless the organisers collect from a URL. Press **Start run**. Or from the shell:
+2. Start the run: on the **New run** page paste the problem, the repo, the ref; leave Stack on `auto` and Test command empty unless you already know them; leave **Push** unticked unless the organisers collect from a URL (it pushes only if the repo is a URL). With a local path and a ref, the factory checks out that ref in your repo (detached HEAD) and needs a clean working tree. Press **Start run**. Or from the shell:
    `uv run factory run --problem problem.md --repo <url-or-path> --ref <ref>`
-3. **Hands off the code from now on.** Allowed: watching, answering questions, Stop and Resume, restarting, and changing a setting such as a budget or a model in `litellm.yaml`. Not allowed: editing the target repo, its tests, or the factory's code or prompts. Confirm with the organisers that setting changes count as operating.
+3. **Hands off the code from now on.** Allowed: watching, answering questions, Stop and Resume, restarting. Not allowed: editing the target repo, its tests, or the factory's code or prompts. **Not confirmed, ask the organisers first:** changing a setting such as a budget or a model in `litellm.yaml`. Until NOTES question 4 is answered, default to watch, restart and answer only.
 4. **Watch the first 5 minutes.** The station should move through understand (analyst, then Manager), then plan, test, build, verify, review. The baseline test run in the first minutes is where an unknown stack shows up: if the screen asks for the test command, answer it (see "When stuck").
-5. **Answer the Manager's questions** on the run page within `question_timeout_s` (5 minutes). A blank answer means the Manager's default assumption is used; the report says which ones were assumed.
+5. **Answer the Manager's questions** on the run page. Only `blocking` questions pause the run, for at most `question_timeout_s` (5 minutes); the others use their defaults immediately. A blank or missing answer means the Manager's default assumption is used; the report says which ones were assumed. The run id is shown at the top of the run page (for a screen-started run: start time plus a slug of the problem's first line).
 6. **Leave a trail.** The factory records commits, `events.jsonl`, `report.md` and `status.md` by itself. You add one line per intervention to a shared file: time, what you did, why. Do not delete run folders.
-7. **Before the 3:30 freeze:** open the report (**Open report**). Note the final sha and branch `factory/<run id>`. Confirm the code is where the organisers will look: the run copy, the local branch in the repo you gave, and the pushed branch if push was on. If they want something else (a merge into `main`, a zip), that is a small step to add now.
+7. **Before the 3:30 freeze:** open the report (**Open report**). Note the final sha and branch `factory/<run id>`. Confirm the code is where the organisers will look: the run copy, the local branch in the repo you gave, and the pushed branch (URL repos only, and only if push was on). If you must resume now, lower `run_budget_s` first. If they want something else (a merge into `main`, a zip), that is a small step to add now.
 
 ### When stuck
 
 | What you see | Do this |
 |---|---|
-| `stuck on: waiting for answers` | Answer on the run page and press **Send answers**. Or wait: after the timeout the defaults are used. |
+| `stuck on: waiting for answers` | A `blocking` question is open. Answer on the run page and press **Send answers**. Or wait: after `question_timeout_s` the defaults are used. |
+| The run ends `stack_unknown` with questions off (`--no-questions`, or "Skip questions" ticked) | With questions off the factory cannot ask for the test command, so an undetectable stack ends the run. Start a new run with `--stack <profile>` and/or `--test-cmd "<cmd with {junit}>"`. |
 | The screen asks for a test command, or the run ends `stack_unknown` | Give the command that runs the tests and writes a JUnit XML file, with `{junit}` where the report path goes. If the run already ended, start a new run with the override, for example `uv run factory run --problem problem.md --repo <url> --stack node-vitest --test-cmd "npx vitest run --reporter=junit --outputFile={junit}"`. Commands for each runner are in 3.12 (table A). |
 | Wrong stack detected | Start a new run with `--stack <profile>`. Profiles: `python-pytest`, `node-jest`, `node-vitest`, `java-maven`, `java-gradle`, `go`, `dotnet`, `rust-cargo`, `ruby-rspec`. |
-| No new events for 10+ minutes, or `stuck on: rate limited` | Look at the proxy terminal and `curl` the health URL. Fix or restart the proxy. Then **Stop** and **Resume** (or `uv run factory resume <run id>`). Resume goes back to the last green commit, keeps the finished features and starts a fresh run budget; it reads `factory.toml` again, so a changed budget applies. |
+| No new events for 10+ minutes, or `stuck on: rate limited` | Look at the proxy terminal and `curl` the health URL. Fix or restart the proxy. Then **Stop** and **Resume** (or `uv run factory resume <run id>`). Resume goes back to the last green commit, keeps the finished features and keeps the run's overrides (`--push`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`); it starts a fresh, full `run_budget_s` and reads `factory.toml` again, so near the freeze lower `run_budget_s` first. |
 | A feature is `failed` | Leave it. The factory goes on with the next feature and retries failed ones once at the end if budget remains. |
 | The run stopped before the Manager finished (Resume refuses) | Start a new run; there is nothing to continue. |
 | Coder keeps failing or timing out | Check the `coder` alias in `litellm.yaml` (model name, quota). As a last resort start a new run with `--coder openhands` or `--coder aider`. |
 | The browser or the screen process died | A run is its own process and keeps going. Run `uv run factory ui` again; the run is still listed. |
 
-Resume cannot change the stack or test command of a run that already has features; that needs a new run. A new run starts again from the original repo, so use Stop and Resume first and a new run only when the stack is wrong.
+Resume re-applies the overrides the run was started with; it does not take new ones. To change the stack, test command or coder, start a new run. A new run starts again from the original repo, so use Stop and Resume first and a new run only when the stack is wrong.
 
 ---
 
@@ -424,7 +426,7 @@ Start: `litellm --config litellm.yaml --host 127.0.0.1 --port 4000` with the key
 
 ### 3.12 Language-agnostic build (Dev 1 + Dev 2, at kickoff)
 
-**Implemented in `factory/stacks.py`** (built-in profiles for every row of the tables below; `factory setup` and `factory run` detect the stack, or take `--stack` and `--test-cmd`). The tables are kept as the reference the profiles were built from. Only Python/pytest and the Node profiles are proven end to end; the others are unit-tested but unproven, so on those stacks check the first baseline run by hand.
+**Implemented in `factory/stacks.py`** (built-in profiles for every row of the tables below; `factory run` detects the stack, or takes `--stack` and `--test-cmd`). The tables are kept as the reference the profiles were built from. Only Python/pytest and Jest are exercised by the evals; the others are unit-tested but unproven, so on those stacks check the first baseline run by hand.
 
 The loop, checkpoints, proxy, Planner, Reviewer and Coders are language-neutral; five pieces of the trial are Python-specific (Verifier, protected-file patterns and skip scan, right-reason classifier, Analyst, Test Writer) and need a per-language **profile**, so build them from the start as "read the profile", not "pytest". A profile is a small dict in the settings: `test_cmd` (with a `{junit}` placeholder for the report path), `junit_glob`, `install_cmd`, `test_globs`, `skip_regex`, `missing_regex`, `factory_prefix`. Replace the trial's `test_cmd` list with it.
 

@@ -6,10 +6,10 @@ Operating it on Saturday: read [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUIL
 
 ## What a run does
 
-1. **Intake.** A git URL is cloned once into `workspace/<name>` (the pristine copy, never edited). A local path is used as is. The factory then works on a separate copy in the runs folder.
-2. **Stack.** It detects the language and test runner from the repo (Python/pytest, Node/Jest or Vitest, Java Maven or Gradle, Go, .NET, Rust, Ruby/RSpec). Each stack is a profile in `factory/stacks.py`. If detection fails it asks for the test command on the screen. Dependencies are installed and the existing tests run once as a baseline.
+1. **Intake.** A git URL is cloned once into `workspace/<name>` (the pristine copy, never edited); `<name>` is the last two parts of the URL path joined with `-`, for example `acme-shop`. A local path is used as is; with `--ref`, the factory checks that ref out in the given repo (detached HEAD) and refuses if the working tree has uncommitted changes. The factory then works on a separate copy in the runs folder.
+2. **Stack.** It detects the language and test runner from the repo (Python/pytest, Node/Jest or Vitest, Java Maven or Gradle, Go, .NET, Rust, Ruby/RSpec). Each stack is a profile in `factory/stacks.py`. If detection fails it asks for the test command on the screen; with questions off (`--no-questions`) it ends `stack_unknown` instead. Dependencies are installed and the existing tests run once as a baseline.
 3. **Analyst.** Reads the file tree, a symbol index and the rules files, and writes `CONTEXT.md`.
-4. **Manager.** Splits the problem into 1 to 8 ordered features. It may ask up to 5 questions; you answer them on the screen. Unanswered questions use the Manager's stated assumption after `question_timeout_s` (default 300 s).
+4. **Manager.** Splits the problem into 1 to 8 ordered features. It may ask up to 5 questions; you answer them on the screen. Only `blocking` questions pause the run, for at most `question_timeout_s` (default 300 s); the others use the Manager's stated assumption straight away. A blocking question left unanswered also falls back to its assumption.
 5. **Per feature**, in order, each on top of the last green commit:
    - **Planner**: a plan of up to 6 tasks.
    - **Test writer**: tests the coder can see, plus a **hold-out** file of edge-case tests the coder never sees. Both are checked to fail for the right reason before any code is written.
@@ -66,7 +66,7 @@ uv run factory run --problem problem.md --repo ../some-local-repo --ref main --n
 uv run factory resume <run id>
 ```
 
-`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. `resume` continues a stopped run from its last green commit with a fresh run budget.
+`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. For a run started on the screen it is the start time plus a slug of the problem's first line, and it is shown at the top of the run page. `resume` continues a stopped run from its last green commit. It keeps that run's overrides (`--push`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, and the matching fields on the New run page), which are saved in `state.json` and re-applied. It starts a **fresh, full `run_budget_s`**, so near the freeze lower `run_budget_s` in `factory.toml` before resuming. A run that stopped before the Manager produced its features cannot be resumed; start a new run.
 
 ## Commands
 
@@ -87,7 +87,7 @@ uv run factory eval [--only STEM ...]
 | `ui` | Serves the control screen. `--host 0.0.0.0` shows it to other laptops; it has no login, so use it only on a trusted network (the command warns you). |
 | `run` | Runs the whole flow on a problem statement. `--request` is an alias of `--problem`. Without `--repo` it uses `target_repo` from `factory.toml` (TinyDB). |
 | `--test-cmd` | Overrides the stack's test command. Put `{junit}` where the JUnit report path goes, for example `--test-cmd "npx vitest run --reporter=junit --outputFile={junit}"`. |
-| `--push` | Also push the result to the repo's URL (off by default). |
+| `--push` | Also push the result to the repo's URL (off by default). Works only when `--repo` is a URL; with a local path nothing is pushed. |
 | `--no-questions` | Do not wait for answers; use the Manager's assumptions. |
 | `--team` | Team name in the status report (default: `team_name` in `factory.toml`). |
 | `eval` | Runs the requests in `evals/requests/` and scores them with the hidden tests. Stems: `01-pluck`, `02-between-query`, `03-search-limit`, `04-read-only`, `05-multi-feature`, `11-ts-shipping`, `12-ts-cart-merge`. |
@@ -102,7 +102,7 @@ Three places, so that any way the organisers collect the code finds it:
 
 1. **The run copy**: `<runs folder>/<run id>/repo`, at the last green commit, with the full commit trail. Commit messages start with `factory:` and name the feature (`f3/7 done: <title>`).
 2. **A local branch `factory/<run id>`** in the pristine repo (the clone in `workspace/`, or the local path you gave). It is updated after each finished feature. The branch you have checked out and its files are never touched. Check it out with `git -C <repo> checkout factory/<run id>`.
-3. **Pushed** to branch `factory/<run id>` on the original URL, only if you passed `--push` or ticked the push box. A failed push is logged and shown, never fatal.
+3. **Pushed** to branch `factory/<run id>` on the original URL, only if the repo was given as a URL and you passed `--push` or ticked the push box. With a local path, `--push` or the box pushes nothing. A failed push is logged and shown, never fatal.
 
 The runs folder is `../factory-runs` next to this repo (override with the environment variable `FACTORY_RUNS_ROOT`). A run folder holds:
 
@@ -112,14 +112,18 @@ The runs folder is `../factory-runs` next to this repo (override with the enviro
 | `report.md` | final report: verdict, features, delivery branch and sha, unresolved review points |
 | `status.md`, `status.json` | latest status report and the same data as JSON |
 | `events.jsonl` | every step, one JSON line each (no secret values) |
-| `state.json` | features and last green sha; what `resume` reads |
+| `state.json` | features, last green sha and the run's overrides; what `resume` reads |
+| `features.json` | the Manager's output: summary, features, questions, assumptions |
+| `CONTEXT.md` | the analyst's picture of the repo |
+| `RULES.md` | the rules text the agents got (from `rules/` and the repo) |
 | `questions.json`, `answers.json` | the Manager's questions and your answers |
+| `answers-used.json` | which answers the features were built with, and which were assumed |
 
 `<runs folder>/latest-status.md` always holds the newest status. If `status_export_path` is set in `factory.toml`, the status is also copied there on every update.
 
 ## Models (`litellm.yaml`, proxy key `sk-factory-local`)
 
-Agents never call a provider directly; they use four aliases through the proxy. On Saturday, edit `litellm.yaml` to point them at the organisers' free models. Do not add aliases.
+Agents never call a provider directly; they use four aliases through the proxy. On Saturday, edit `litellm.yaml` to point them at the organisers' free models. Do not add aliases. The file also has two fallback routes (`coder-fallback`, `openrouter-fallback`) and a `router_settings.fallbacks` block that send failed requests to Groq and OpenRouter. When you switch, edit or delete those too, so that every route uses only the organisers' endpoint.
 
 | Alias | Used by | Trial model |
 |---|---|---|
@@ -146,6 +150,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `stack` | `auto` | A profile name, or `auto` |
 | `test_cmd` | `[]` | Test command override, as a list of arguments |
 | `max_features` | 8 | Upper limit of features |
+| `prices_per_mtok` | empty | USD per 1M tokens per alias, e.g. a `[prices_per_mtok]` table at the end of the file with `planner = 0.5`. Without it the status shows `$0.00` cost (tokens are still counted) |
 | `coder` | `aider` | `aider` or `openhands` |
 | `coder_timeout_s` | 300 | One coder call |
 
