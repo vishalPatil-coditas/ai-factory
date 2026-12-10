@@ -56,7 +56,7 @@ First real end-to-end run (Table.pluck smoke request, coder = aider, run `202612
 - No malformed-JSON retries: analyst, planner, test writer and reviewer each needed exactly one call (4 logged LLM calls, 11,890 tokens in total).
 - No 429s and no fallbacks seen on Groq (planner/reviewer/cheap) during this run; Groq latency was 0.5-3.3 s per call.
 - The Test Writer produced one test file with 4 valid tests on the first attempt (no repair round).
-- The coder (aider via the OpenRouter free Nemotron alias) made exactly 1 coder call and edited `tinydb/table.py` correctly on the first loop (aider reported 10k tokens sent, 1.5k received). Coder tokens go straight through the proxy and are not logged as `llm_call` events, so the report's token total and the status page undercount them.
+- The coder (aider via the OpenRouter free Nemotron alias) made exactly 1 coder call and edited `tinydb/table.py` correctly on the first loop (aider reported 10k tokens sent, 1.5k received). Coder tokens go straight through the proxy and are not logged as `llm_call` events, so the report's token total and the status page undercount them (fixed later: Aider tokens are now logged as `llm_call` events).
 - OpenRouter free tier is limited to 50 requests/day; one run used a small fraction, but several fix loops with multi-task plans will add up. The planner only needs a request that touches a single file for this to stay cheap.
 - On Windows the reporter subprocess shows up as two processes (the venv python launcher plus the real python child), so it is stopped with a process-tree kill (`taskkill /T`).
 

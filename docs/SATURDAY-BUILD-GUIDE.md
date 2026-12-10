@@ -2,16 +2,16 @@
 
 AIFwd Buildathon, Saturday 12 Dec 2026. Team of 3. Build window 10:30-3:30, code freeze 3:30 pm. The factory runs on a teammate's Mac (OpenHands primary, Aider fallback) on the event's open models.
 
+**Do first: section 5 (Mac checklist), before Saturday.** The OpenHands smoke test there decides whether OpenHands or Aider is the coder.
+
 **The point:** build a small, boring, deterministic "software factory" on site. A Python script runs 7 agents in a fixed order. A test runner (not an LLM) decides green. Git checkpoints make every failure cheap. Every model call goes through one OpenAI-compatible proxy. By **12:00** the factory must take one trivial feature request end to end. Everything after that is making it pass more often and look better.
 
-This guide describes the trial factory we built on Wednesday and Thursday (TinyDB as the target, Python 3.12, free models). It scored 29/29 hidden tests on 4 requests (section 6). You will rebuild it on site, mostly without reusing its code. Use Claude Code to write the code. The design, the settings and the lessons below are what you carry over.
-
-> Open question for organisers (section 7, question 1): may we bring prompts, schemas and notes? Until answered, treat this guide as "read it, then write your own".
+This guide describes the trial factory we built on Wednesday and Thursday (TinyDB as the target, Python 3.12, free models). It scored 29/29 hidden tests on 4 requests (section 6). You will rebuild it on site, mostly without reusing its code. Use Claude Code to write the code. The design, the settings and the lessons below are what you carry over. The guide and the code are current; the files under `docs/superpowers/` (specs, plans) are historical design notes and may differ.
 
 **Top 3 lessons, read these if nothing else:**
-1. The **Reviewer**, not the Coder, was the bottleneck. Cap Reviewer rejections at 1-2, then ship the green work.
+1. The **Reviewer**, not the Coder, was the bottleneck, and its demands were partly wrong. Use the strongest available model for it and cap its rejections at 1-2 (a proposal, not in the trial code), then ship the green work.
 2. A **right-reason check** on the generated tests caught a broken test file live. Keep it.
-3. Free-model **latency and stalls** are real. Keep the 300 s coder timeout and a whole-run budget.
+3. Free-model **latency and stalls** are real. Start with a 300 s coder timeout and a whole-run budget, then measure a real call and adjust.
 
 ---
 
@@ -22,9 +22,9 @@ feature request (.md)
       |
  [1 Analyst]  tree + symbol index + 1 cheap LLM summary  -> CONTEXT.md (cached by git HEAD)
       |
- [2 Planner]  JSON plan, validated                        -> plan.json (<= 6 small tasks)
-      |
  baseline: run ALL existing tests; if red -> stop "baseline_red"
+      |
+ [2 Planner]  JSON plan, validated                        -> plan.json (<= 6 small tasks)
       |
  [3 Test Writer]  new tests that must FAIL for the RIGHT reason -> commit "factory: tests"
       |
@@ -40,8 +40,10 @@ feature request (.md)
       |  not all green -> failure summary back to Coder ------------>+
       |  all green
  [6 Reviewer] diff vs standards checklist
-      |  rejected (first 1-2 times) -> required changes back to Coder -> +
-      |  approved, or rejection cap reached -> verdict full_green
+      |  rejected -> required changes back to Coder (counts as a loop) -> +
+      |  approved -> verdict full_green
+      |  (PROPOSED for Saturday: also full_green after 1-2 rejections. Trial code loops on
+      |   rejection until fix_loop_cap 5, then `partial`)
  final reset to last checkpoint, report.md
 
  [7 Reporter] separate background process, writes status.json every 60 s
@@ -65,15 +67,15 @@ Loop cap: 5. One loop = Coder over all tasks, then one Verifier run. Whole-run b
 
 Milestone that matters: **12:00, one trivial feature request goes request to green commit, end to end.**
 
-The build window opens at 10:30. Before that (9:00-10:30) the team gets the kickoff information, agrees interfaces and sets up the Mac. Suggested split:
+Suggested split (kickoff and planning happen before the 10:30 build window opens):
 
 | Time | Dev 1: pipeline | Dev 2: agents | Dev 3: quality |
 |---|---|---|---|
 | 9:00-9:45 kickoff | Note the codebase language, size, test command. Start the proxy with the event endpoint and model names. | Note model names, context sizes, rate limits. Read the skills pack. | Note the status-trigger format and how feature requests are given. Pull the standards. |
 | 9:45-10:30 plan | Agree interfaces: plan JSON schema, `TestResult`, events. Repo and `uv` project skeleton. | Draft the Planner prompt and schema; try it by hand on the real repo. | Write the first standards checklist from the organisers' standards. Write 3 own feature requests (easy, medium, multi-file). |
-| 10:30-12:00 skeleton | Orchestrator (straight line, no loop yet), workspace helpers, Verifier (junit). | Analyst (tree + symbols, no LLM yet), Planner with JSON retry, Coder adapter. | Standards file, request runner script, event log. Check how the Coder behaves on the real repo. |
+| 10:30-12:00 skeleton | Orchestrator (straight line, no loop yet), workspace helpers, Verifier (junit). | Analyst (tree + symbols, no LLM yet), Planner with JSON retry, Coder adapter and prompt (Dev 1 wires it in). | Standards file, request runner script, event log. Check how the Coder behaves on the real repo. |
 | **12:00 milestone** | Trivial request ends in a green commit. | Same run, prompts good enough for 1 file. | Verify the run from a clean checkout. |
-| 12:00-1:30 make it pass | Fix loop, checkpoint + revert, protected files, timeouts, run budget. | Test Writer with right-reason check and one repair; Coder feedback prompt. | Run own requests, record failures, tell Dev 1/2 which traps hit. |
+| 12:00-1:30 make it pass | Fix loop, checkpoint + revert, protected files, right-reason check in the Verifier, timeouts, run budget. | Test Writer and its repair loop (uses Dev 1's right-reason check); Coder feedback prompt. | Run own requests, record failures, tell Dev 1/2 which traps hit. |
 | 1:30 | **Checkpoint push** (everyone commits and pushes whatever is green). | | |
 | 1:30-3:00 quality | Cost counters, mid-run test revision, clean-checkout script. | Analyst cache and LLM summary; tune prompts on the failures Dev 3 logged. | Reviewer vs checklist (with the rejection cap), Reporter on status triggers, UI page, eval runner. |
 | 3:00-3:25 dry runs | Run from a clean clone on the Mac. | Fix prompt regressions only. | Run all own requests, fill the results table. |
@@ -88,9 +90,9 @@ The build window opens at 10:30. Before that (9:00-10:30) the team gets the kick
 | Verifier | `pytest --junitxml`, parse passed/failed, crash is red | Right-reason classifier, lint, protected-files diff scan |
 | Git helpers | `commit_all`, `reset_hard`, `head`, `diff` | Ignore rules, snapshot checks |
 | Analyst | File tree + `ast` public symbols, no LLM | LLM summary, cache |
-| Planner | One call, JSON validated, 1-2 tasks | Retry on bad JSON beyond 3 tries |
+| Planner | One call, JSON validated, 1-2 tasks | JSON retries |
 | Test Writer | One call writes `tests/test_factory_*.py` | Repair loop, mid-run revision |
-| Coder | Aider with the flags in 3.7 (simplest to get working) | OpenHands, if the Mac smoke test failed |
+| Coder | OpenHands if the Mac smoke test passed, else Aider (flags in 3.7; Aider is the simplest to get working) | The other coder |
 | Reviewer | Skip, always approve | Real review loop |
 | Reporter | Write `status.json` once at the end | Background process, UI |
 | Eval runner | A shell loop over your own requests | Scoring table, hidden-test copy-in |
@@ -122,12 +124,17 @@ checklist = "checklists/standards.md"
 
 Relative paths resolve against the settings file's folder. Run folders go to a **sibling** of the repo (`../factory-runs`), never inside it. Reject a drive-letter path on macOS (it would become a relative path and put runs inside the repo).
 
+**Dependencies (trial `pyproject.toml`):**
+- Python 3.12 (`>=3.12,<3.13`); `pydantic>=2`; `openai>=1.50` (client for the proxy); `pytest` for the target (add `pytest-cov` only if the target's pytest config needs it; TinyDB's does).
+- OpenHands: `openhands-sdk==1.67.0` and `openhands-tools==1.67.0`. Imports used: `from openhands.sdk import LLM, Agent, Conversation, Tool`, `from openhands.sdk.context.condenser import LLMSummarizingCondenser`, `from openhands.tools.file_editor import FileEditorTool`, `from openhands.tools.terminal import TerminalTool`. `psutil` is imported best-effort by the worker (to kill leftover children) and arrives with OpenHands.
+- Aider and LiteLLM are separate uv tools (section 5), not project dependencies.
+
 ### 3.1 Orchestrator (Dev 1)
 
 - **In:** request `.md`, settings. **Out:** a verdict, final sha, `events.jsonl`, `report.md`.
 - **Verdicts:** `full_green`, `partial` (some checkpoint moved), `no_progress`, `baseline_red`, `error`.
 - **CLI exit codes (trial):** 0 for `full_green` and `partial`; 2 for `no_progress` (with a stderr warning, so a script can tell "nothing delivered" from a crash); 1 for everything else. A `--repo` flag overrides the target for one run.
-- Work in a **throwaway clone** of the target repo (see 3.3). Record the pristine repo's HEAD and `git status` before and after; if they changed, verdict is `error`.
+- Work in a **throwaway clone** (3.3). Record the pristine repo's HEAD and `git status` before and after; a change means verdict `error`.
 - Order: analyst, baseline run (red means stop), plan, Test Writer, commit "factory: tests", loop.
 
 Loop logic:
@@ -144,8 +151,8 @@ for loop in 1..cap:
         if tree changed: checkpoint = commit("factory: green after loop N")
         best_new = new_passed(r)
         if r.all_green:
-            review = reviewer(diff vs base)          # LLM error => treat as "no verdict", not a crash
-            if approved or rejections >= REVIEW_CAP: verdict = full_green; break   # REVIEW_CAP = 1 or 2 (new)
+            review = reviewer(diff vs base)          # trial: LLM error => full_green, unapproved
+            if approved or rejections >= REVIEW_CAP: verdict = full_green; break   # REVIEW_CAP = 1 or 2: PROPOSED
             rejections += 1; feedback = "Reviewer requires: ..." ; continue
         feedback = summarize_failures(r)
     else:
@@ -153,7 +160,7 @@ for loop in 1..cap:
 reset(checkpoint) at the end        # tree is ALWAYS a verified checkpoint
 ```
 
-The `REVIEW_CAP` line is **not in the trial code**: it is the change the eval results say to make (section 6).
+`REVIEW_CAP` is **PROPOSED for Saturday, not in the trial code**: the trial loops on every rejection until `fix_loop_cap` (5) and then ends `partial`. It is the change the eval results say to make (section 6).
 
 Rules that matter:
 - **Checkpoint only when the tree changed** since the last checkpoint. No empty commits per loop.
@@ -162,6 +169,8 @@ Rules that matter:
 - **Never mask the real error.** Wrap the loop; on any exception try `reset_hard(checkpoint)`, log if that fails, then re-raise the original.
 - **Reporter and status writing are best-effort.** Wrap every call; log a `reporter_error` event and carry on.
 - Final report warns if there were no valid new tests, or green but never approved.
+
+**Event log (`events.jsonl`, one JSON object per line).** Every event has `ts`, `agent`, `kind`. `llm_call` adds `alias, prompt_tokens, completion_tokens, latency_s, ok` (and `error` on failure; Aider's call adds `source="aider"`). The reporter and evals rely on these orchestrator kinds: `run_start, baseline, plan, tests_written, tests_wrong_reason, loop_start, coder, verify, checkpoint, revert, review, review_unavailable, tests_revised, tests_revision_rejected, budget_exceeded, reset_failed, reporter_error, run_end`. Key fields: `loop`; `passed/failed/crashed` on `verify`; `approved/required_changes` on `review`; `timed_out/log_tail` on `coder`; `verdict` on `run_end`.
 
 ### 3.2 Verifier (Dev 1)
 
@@ -172,8 +181,8 @@ Rules that matter:
 - `failures[id]` = `"<ExceptionType>: <message>"`. Take the type from the last line of the element text (`path:line: ExcType`) because pytest omits it for plain `assert`. A message starting with `failed on setup with` becomes `SetupError:`, and `failed on teardown with` becomes `TeardownError:`, so fixture errors never look like a missing feature.
 - **Right-reason check** for new tests before the Coder runs: OK if the type is one of `AttributeError, ImportError, ModuleNotFoundError, NameError, NotImplementedError, AssertionError`, or the text has `DID NOT RAISE`, or it is a `TypeError` whose message contains a signature hint (`unexpected keyword argument`, `positional argument`, `required positional`, `takes `, `missing `). Anything else (including `SetupError`, `TeardownError`) means the test itself is broken.
 - **Protected violations** (diff against the tests commit; ignore `__pycache__/` and `*.pyc`/`*.pyo`):
-  - changed path has a `tests`, `test` or `testing` directory in it (add `spec/` if the target uses it), or basename matches `test_*.py`, `*_test.py`, `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`;
-  - `pyproject.toml` whose `[tool.pytest*]` table changed (or cannot be parsed);
+  - changed path has a `tests`, `test` or `testing` directory in it (the trial protects exactly `tests/`, `test/`, `testing/`; adding `spec/` for targets that use it is a recommendation), or basename matches `test_*.py`, `*_test.py`, `conftest.py`, `pytest.ini`, `tox.ini`, `setup.cfg`;
+  - `pyproject.toml` whose `[tool.pytest]` table (or any subtable) changed (or cannot be parsed);
   - added line matching `pytest.mark.skip|pytest.mark.xfail|pytest.skip(|@unittest.skip`.
 - Child env: drop every variable ending in `_API_KEY`.
 
@@ -188,15 +197,14 @@ Rules that matter:
 | `diff_text` | `add -N` untracked files, then `git diff <base>` |
 | `snapshot` | `(HEAD, status --porcelain)` for the pristine check |
 
-Always run git with `encoding="utf-8", errors="replace"`. Put run directories **outside** the target repo and outside any folder that holds hidden tests or secrets.
+Run git with `encoding="utf-8", errors="replace"`. Keep run directories **outside** the target repo and away from hidden tests and secrets.
 
 ### 3.4 Analyst (Dev 2)
 
 - **In:** repo. **Out:** `CONTEXT.md` text.
-- Deterministic part: `git ls-files`, then for each non-test `.py` file the public classes, methods and function signatures via `ast` (cap about 300 lines, list unparsable files).
-- One cheap LLM call turns that into at most 15 lines: conventions, layout, **exact test command**. Prompt says plain text, do not repeat the tree.
-- Cache as `<cache_dir>/<git HEAD sha>.md`. Same commit, no LLM call.
-- If the event codebase is not Python, replace the `ast` index with `ctags` or a simple regex index. Keep the cheap summary.
+- Deterministic part: `git ls-files`, then each non-test `.py` file's public classes, methods and signatures via `ast` (cap about 300 lines, list unparsable files).
+- One cheap LLM call turns that into at most 15 lines: conventions, layout, **exact test command**. Cache as `<git HEAD sha>.md`.
+- Non-Python target: use `ctags` or a regex index instead of `ast`.
 
 ### 3.5 Planner (Dev 2)
 
@@ -213,25 +221,25 @@ Always run git with `encoding="utf-8", errors="replace"`. Put run directories **
 }
 ```
 
-Validators: `acceptance_criteria` min 1; `tasks` 1 to 6; every path relative, no `..`, no `X:`.
-
 ### 3.6 Test Writer (Dev 2)
 
+It reuses the `planner` alias (no separate alias).
+
 - **In:** plan, context, optional feedback. **Out:** JSON `{files: [{path, content}]}`; files written to the repo with LF endings.
-- Path validator: under `tests/`, named `test_factory_<topic>.py`, must not already exist, unique within the reply.
+- Paths: under `tests/`, named `test_factory_<topic>.py`, new and unique.
 - **Prompt insists on:**
   - test only the acceptance criteria and test plan, not internals;
   - **lazy-import rule:** symbols that already exist may be imported at module top; any NEW symbol (function, class, module) is imported **inside each test function**, so the file always collects before the feature exists and each test fails on its own;
   - every test must fail **only because the feature is missing**. Call existing code exactly as the context and existing tests do, and check argument types (class vs instance). No error may come from the test's own setup;
   - deterministic: no network, no sleep, no time, `tmp_path` for files; one behaviour per test.
 - **Validation loop (orchestrator):** write, run the full suite, find new test ids by module name. Accept only if collected (not crashed), new tests exist, and every failed new test passes the right-reason check. Otherwise delete the files and ask again with feedback (the wrong-reason list, or the failure summary). Max 1 + 2 attempts, then continue with zero new tests and flag it in the report.
-- **Revision prompt (mid-run):** gives the model its files, the failures and the Coder's diff (capped, with a `[diff truncated]` marker); it returns every owned file once with full contents; do not weaken or delete the assertion that checks the required behaviour.
+- **Revision prompt (mid-run):** its own files, the failures and the Coder's capped diff; it returns every owned file in full and must not weaken the assertion that checks the required behaviour.
 
-### 3.7 Coder adapter (Dev 1 wires, Dev 2 writes the prompt)
+### 3.7 Coder adapter (Dev 2 writes adapter and prompt, Dev 1 wires it into the orchestrator)
 
 Interface: `run(task, plan, repo, feedback) -> CoderResult(ok, timed_out, log_tail)`. The orchestrator ignores `ok`; the Verifier decides.
 
-**Coder prompt:** task, overall goal, acceptance criteria, files to change; rules: never modify test files, `conftest.py` or pytest config, no new test files; minimal change in existing style; no `git commit` or `git reset`; run existing tests once if cheap, then stop with a one-line summary. Failure feedback from the last loop is appended.
+**Coder prompt:** task, goal, acceptance criteria, files; rules: never touch test files, `conftest.py` or pytest config, no new test files; minimal change in existing style; no `git commit`/`reset`; stop with a one-line summary. Last loop's failure feedback is appended.
 
 **Aider (worked in the trial; the simplest to get working).** Run in `cwd=repo` with stdin closed, whole process tree killed on timeout (`coder_timeout_s` = 300). Exact argument list from `factory/coders/aider_coder.py`, in order (`<proxy_url>` = `http://127.0.0.1:4000`):
 
@@ -253,13 +261,9 @@ aider
   <each file of the task>
 ```
 
-- `--no-gitignore`: Aider otherwise appends `.aider*` to the tracked `.gitignore`.
-- `--line-endings lf`: Aider otherwise wrote CRLF on Windows and every line of an edited file became a diff.
-- `--no-auto-commits`: only the orchestrator commits.
-- Add `.aider*` to the clone's `.git/info/exclude`.
+- `--no-gitignore` stops Aider editing the tracked `.gitignore`; `--line-endings lf` stops CRLF on Windows; `--no-auto-commits` leaves commits to the orchestrator. Add `.aider*` to the clone's `.git/info/exclude`.
 - Env: `PYTHONUTF8=1`, `PYTHONIOENCODING=utf-8`, no `*_API_KEY` variables.
-- `openai/coder` means "OpenAI-compatible endpoint, alias `coder`".
-- Aider goes around your LLM client, so parse `Tokens: N sent, M received` from its **full output** and log it as an `llm_call` event (the trial does; otherwise the token counter undercounts).
+- Aider bypasses your LLM client, so parse `Tokens: N sent, M received` from its **full output** and log it as an `llm_call` event (the trial does; otherwise the token counter undercounts).
 - Install needs Python 3.12: `aider-chat` on PyPI requires Python below 3.13 (checked against PyPI), hence `uv tool install --python 3.12 aider-chat`.
 
 **OpenHands (primary on Saturday; verify on the Mac first).** Run it in a child process from the project root: `python -m <worker> --repo DIR --prompt-file FILE`, env `LLM_MODEL=litellm_proxy/coder`, `LLM_BASE_URL=<proxy url, no /v1>`, `LLM_API_KEY=<proxy key>`.
@@ -268,25 +272,24 @@ aider
 - LLM settings: `capability_overrides={"supports_prompt_cache_key": False}` (providers reject `prompt_cache_key`), `max_output_tokens=2048`, `max_message_chars=6000`. Those two were for a free 8k-token/minute cap.
 - **Limits are env vars, so you relax them on site without a code edit:** `OPENHANDS_MAX_ITERATIONS` (30), `OPENHANDS_MAX_OUTPUT_TOKENS` (2048), `OPENHANDS_MAX_MESSAGE_CHARS` (6000), `OPENHANDS_CONDENSER_EVENTS` (14). Unset or blank means the default; a non-positive or non-integer value is an error.
 - Compact system prompt: "call only tools terminal, file_editor, finish; never view a whole large file, locate lines first, then `view_range`; small edits; finish with a one-line summary". It names the shell: PowerShell with `Select-String` on Windows, `bash` with `grep -n` elsewhere.
-- Condenser: `LLMSummarizingCondenser(max_size=14, keep_first=2)`. Bound `conversation.close()` to 20 s in a thread, kill leftover children, and `os._exit(code)` at the end (Windows hang; harmless on Mac). Exit 0 only if the final state is `finished`.
+- Condenser: `LLMSummarizingCondenser(max_size=14, keep_first=2)`. Bound `conversation.close()` to 20 s in a thread, kill leftover children, `os._exit(code)` at the end (Windows hang; harmless on Mac). Exit 0 only if the final state is `finished`.
 - Mac: terminal uses `tmux` if installed (`brew install tmux`), else a subprocess backend. (Unverified on macOS: the trial ran OpenHands only on Windows, and only the adapter was unit-tested, not the worker.)
 
 ### 3.8 Reviewer (Dev 3)
 
 - **In:** diff vs the base commit (before the tests commit), checklist, plan summary, acceptance criteria. **Out:** `{"approved": bool, "required_changes": [..]}`.
 - Prompt: strict; judge only the diff; approve only if every checklist item and every criterion holds; when rejecting, one concrete change per entry naming file and fix; empty list when approved; JSON only.
-- **Cap rejections at 1-2** (section 6). After the cap, a green tree ships; the report says "green, reviewer not approved".
-- **Only put items in the checklist the Coder is allowed to satisfy.** The Coder may not touch tests, so "add a test" rejections (seen on 02 and 03) can never be fixed by it and just burn loops. Let the Test Writer cover tests.
-- Wrap the call so a transient LLM error does not turn the run into `error`. Cap the diff (trial: 20,000 characters) and append a visible `[diff truncated: N more characters not shown]` marker, so the reviewer can tell.
-- The checklist is a short markdown list: type hints, docstrings, no stray prints, follow existing style. **Replace it with the organisers' standards.**
+- **Cap rejections at 1-2: PROPOSED for Saturday** (the trial code keeps looping on rejection until `fix_loop_cap` 5, then ends `partial`). After the cap, a green tree ships; the report line for it is `WARNING: tests were green but the reviewer never approved`.
+- **Use the strongest available model for the Reviewer.** On 02 its demands were partly wrong and contradictory: loop 2 asked to add `not_between`, loop 3 asked to remove it, and some replies reasoned themselves in circles ("wait ... my previous thought was wrong").
+- **The trial checklist (`checklists/standards.md`) had five items:** type hints, docstrings, no stray prints, *tests for new behaviour*, follow existing style. The Coder may not write tests, so the tests item caused the "add a test" rejections on 02 and 03 and burned loops. **Leave it out** (the Test Writer owns tests) and keep only items the Coder can satisfy. Replace the rest with the organisers' standards.
+- Wrap the call so a transient LLM error does not turn the run into `error` (trial: the run ships as green, unapproved). Cap the diff (trial: 20,000 characters) and append a visible `[diff truncated: N more characters not shown]` marker, so the reviewer can tell.
 
 ### 3.9 Reporter / status (Dev 3)
 
 - Separate process: `python -m factory.reporter <run_dir> --interval 60 --runs-root <dir>`. Every interval it reads `events.jsonl` and atomically rewrites `status.json` (run dir) and `latest-status.json` (runs root). It writes once more after `run_end`, then exits. Catch any exception in the loop and try again.
 - Status fields: `run_id, stage, loop, elapsed_s, tokens, llm_calls, rate_limited, last_event, verdict`.
-- Atomic write: write `file.<pid>.tmp`, `os.replace`, retry on `PermissionError` (Windows).
-- Stop it with a process-tree kill. The orchestrator writes one final snapshot itself before stopping it.
-- Final `report.md`: verdict, loops, new tests passed/total, reviewer approved, final sha, tokens, LLM calls, 429 count, wall time, plan summary and assumptions, test-quality lines (wrong-reason rewrites, mid-run revision), failing tests.
+- Atomic write: `file.<pid>.tmp` then `os.replace`. Stop it with a process-tree kill after the orchestrator writes one final snapshot itself.
+- Final `report.md`: verdict, loops, new tests passed/total, reviewer approved, final sha, tokens, LLM calls, 429 count, wall time, plan summary, test-quality lines, failing tests, warnings.
 - UI: one static `index.html` that polls the latest status served from `127.0.0.1`. Only after everything else works.
 - **Status triggers:** the event may ask for status on a trigger (format unknown, see section 7). Keep the reporter a pure reader of `events.jsonl` so any trigger format only needs a thin wrapper.
 
@@ -295,7 +298,7 @@ aider
 - Keep your own feature requests in `evals/requests/NN-name.md` and hidden tests in `evals/hidden_tests/NN-name/` (never in the working clone).
 - For each request: fresh run, then **after** the run copy the hidden tests into `tests/hidden/` of the run clone (do not commit), run the full suite, count passes where the junit classname starts with `tests.hidden.`. Score even if the pipeline ended in `error`; a crash in one request must not zero the row or stop the rest.
 - Row: request, verdict, hidden passed/total, suite green, loops, tokens, wall seconds, `infra` flag.
-- `infra` = the run ended in `error`/`no_progress` and the events or coder output show 429, rate limit, 504, timeout or "request too large". Report those separately from real factory failures. Use one shared rate-limit regex for events and coder output.
+- `infra` = the run ended in `error`/`no_progress` and the events or coder output show 429, 504, timeout or "request too large"; report those separately. Recommended: one shared rate-limit regex for events (the trial also scans coder output with a broader `_CODER_INFRA` pattern).
 - Write the results file after every row, and again on Ctrl-C.
 
 ### 3.11 Proxy (Dev 1)
@@ -347,52 +350,56 @@ general_settings:
   master_key: sk-factory-local
 ```
 
+For an OpenAI-compatible event endpoint, each entry looks like this (the key is read from the environment):
+
+```yaml
+  - model_name: coder
+    litellm_params:
+      model: openai/<event-model-name>
+      api_base: <event url>/v1
+      api_key: os.environ/EVENT_API_KEY
+```
+
 On site, replace each `model:` and add the event `api_base`. All four aliases may point at the same open model; the point is the alias indirection.
 
-Start: `litellm --config litellm.yaml --host 127.0.0.1 --port 4000` with the keys in the environment. Keep it running in its own terminal. Check `GET /health/liveliness` before any run (fail fast if down). The trial CLI `uv run factory proxy` also reads `.env` and takes the port from `proxy_url`. Use `127.0.0.1`, not `localhost` (on Windows `localhost` tries IPv6 first and adds a delay per call).
+Start: `litellm --config litellm.yaml --host 127.0.0.1 --port 4000` with the keys in the environment, in its own terminal. Check `GET /health/liveliness` before any run. (The trial's `uv run factory proxy` also reads `.env`.)
 
 ---
 
-## 4. Traps we hit in the trial (the 15 that matter on Saturday)
+## 4. Traps we hit in the trial (the 14 that matter on Saturday)
 
 | # | Trap | Symptom | Fix |
 |---|---|---|---|
-| 1 | **Reviewer rejects over and over** | Features green in loop 1-2, but runs take 5 loops (02) or hit the run budget (04) because the Reviewer keeps finding standards issues, some the Coder cannot fix (tests) | Cap Reviewer rejections at 1-2, then ship green work. Keep the checklist short and Coder-satisfiable. Set a run budget |
-| 2 | Generated tests fail for the wrong reason (Test Writer passed a `MemoryStorage()` instance where the library wants the class) | All new tests fail with `'MemoryStorage' object is not callable`; Coder can never pass them; 60+ min wasted | Right-reason check on the first run of the new tests; send the wrong-reason list back for repair (2 repairs). Prompt: "check argument types, class vs instance". Caught the same bug live in the 01-pluck eval; repair worked |
+| 1 | **Reviewer rejects over and over** | Features green in loop 1-2, but runs take 5 loops (02) or hit the run budget (04) because the Reviewer keeps finding standards issues, some the Coder cannot fix (tests) | Use the strongest model for the Reviewer; cap rejections at 1-2 then ship green work (PROPOSED, not in the trial code); drop checklist items the Coder cannot satisfy (tests); set a run budget |
+| 2 | Generated tests fail for the wrong reason (Test Writer passed a `MemoryStorage()` instance where the library wants the class) | All new tests fail with `'MemoryStorage' object is not callable`; the Coder can never pass them | Right-reason check on the first run of the new tests; send the wrong-reason list back for repair (2 repairs). Prompt: "check argument types, class vs instance". Caught live on 01-pluck; repair worked |
 | 3 | Frozen bad tests | Coder's code is right, new tests stay 0/N for all loops | One mid-run revision (3.1). Accept it only if the tests collect, baseline stays green, the new-test count does not drop and no skip/xfail was added |
 | 4 | Test Writer top-level imports of the new symbol | Collection error, whole file crashes, all tests count as one crash | Lazy-import rule: new symbols imported inside each test function |
-| 5 | Line endings and `__pycache__` noise | CRLF makes whole files show as changed; "protected file changed" on every loop because of pyc files | `git clone -c core.autocrlf=false`, `git config core.autocrlf false` in the clone, write generated files with LF; ignore `__pycache__/`, `*.pyc`, `*.pyo` in the violation check and `changed_files`, and add them to the clone's `.git/info/exclude` |
-| 6 | Aider rewrites line endings and `.gitignore` | CRLF on every line of an edited file; tracked `.gitignore` modified | `--no-gitignore --line-endings lf`; `.aider*` in `.git/info/exclude` |
-| 7 | LiteLLM proxy binds `0.0.0.0` with a committed master key | Anyone on the LAN can spend your quota (confirmed with netstat) | `--host 127.0.0.1 --port <from proxy_url>`. Never commit a real key; provider keys come from the environment |
-| 8 | Free-tier token-per-minute caps | Groq free: 8,000 TPM per model, one request counts in full. A 7.5k-token file view returns 429; proxy retries 5 times and the run stalls | Check limits at kickoff. Keep Coder context small (`--map-tokens 1024`, `view_range`). **Event models will differ**: re-measure with one real request per alias, then relax the `OPENHANDS_*` limits |
-| 9 | Provider stalls | A one-line request took over 120 s, then 504; Coder calls hit the timeout (6 of 16 on 04-read-only); one eval attempt hung and was killed | `coder_timeout_s = 300`, kill the process tree, count a timeout as a failed loop, mark the run `infra` in evals, keep a whole-run budget and a fallback alias |
-| 10 | Fallback cannot serve the Coder | An Aider request is about 23k tokens; the fallback model had an 8k cap. Fallbacks that share one provider quota (50 requests/day on one free model) do not help either | Pick the fallback by context size and by separate quota, not by name |
-| 11 | OpenHands: provider rejects a request, or the model misbehaves | `property 'prompt_cache_key' is unsupported` (400); `tool 'exec' ... not in request.tools` (400, 1 run in 5); whole large file viewed so the request is over the cap; `conversation.close()` hangs and orphan processes keep the run alive | `capability_overrides={"supports_prompt_cache_key": False}`; system prompt "call only terminal, file_editor, finish, by exact name; locate lines first, then `view_range`"; cap `max_message_chars`; summarising condenser; bounded close (20 s), kill children, `os._exit`; whole-tree kill on timeout (`killpg` on macOS) |
-| 12 | Side systems decide the verdict | A locked status file, a reviewer 504 or a failed reset turns the run into `error`; after a crash `reset_hard` raises and the first error is lost | Reporter, reviewer and revision calls are best-effort and logged. On any exception reset to the last checkpoint (`except BaseException`), log if that fails, re-raise the original |
-| 13 | API keys leak to children and logs | Aider or the agent can read the key from env; keys appear in event tails | Only the proxy process has real keys. Children get `child_env`: drop every `*_API_KEY`, pass only the proxy key. Redact key patterns in logged output |
-| 14 | `test_cmd` uses the factory's Python, not the target's | `ModuleNotFoundError` for the target's dependencies, baseline "crashes" | Set `test_cmd` to the **target repo's** venv Python (`["<target>/.venv/bin/python", "-m", "pytest", ...]`). Run the baseline by hand first |
-| 15 | Target uses `test/`, `testing/` or `spec/`, not `tests/` | Coder edits tests unnoticed; new test files in the wrong place | Protect all of those directory names (the trial missed `test/` and `testing/` at first); let the Test Writer prompt name the right directory from the analyst's context |
+| 5 | Noise in diffs and violation checks | `__pycache__`/pyc files trigger "protected file changed" on every loop (all OS). Aider appends `.aider*` to the tracked `.gitignore` (all OS). **Windows only:** `core.autocrlf=true` and Aider write CRLF, so whole files show as changed | Ignore `__pycache__/`, `*.pyc`, `*.pyo` in the violation check and `changed_files`; add them and `.aider*` to the clone's `.git/info/exclude`; Aider `--no-gitignore --line-endings lf`; write generated files with LF. **Windows only:** `git clone -c core.autocrlf=false`, then `git config core.autocrlf false` in the clone |
+| 6 | LiteLLM proxy binds `0.0.0.0` with a committed master key | Anyone on the LAN can spend your quota (confirmed with netstat) | `--host 127.0.0.1 --port <from proxy_url>`. Never commit a real key; provider keys come from the environment |
+| 7 | Free-tier token-per-minute caps | Groq free: 8,000 TPM per model, one request counts in full. A 7.5k-token file view returns 429; proxy retries 5 times and the run stalls | Check limits at kickoff. Keep Coder context small (`--map-tokens 1024`, `view_range`). **Event models will differ**: re-measure with one real request per alias, then relax the `OPENHANDS_*` limits |
+| 8 | Provider stalls | A one-line request took over 120 s, then 504; Coder calls hit the timeout (6 of 16 on 04-read-only); one eval attempt hung and was killed | `coder_timeout_s = 300`, kill the process tree, count a timeout as a failed loop, mark the run `infra` in evals, keep a whole-run budget and a fallback alias |
+| 9 | Fallback cannot serve the Coder | Aider requests were typically 10-15k tokens (up to about 36k); the Groq 8k-TPM fallback rejected 9.5-9.7k-token requests. Fallbacks that share one provider quota (50 requests/day on one free model) do not help either | Pick the fallback by context size and by separate quota, not by name |
+| 10 | OpenHands: provider rejects a request, or the model misbehaves | `property 'prompt_cache_key' is unsupported` (400); `tool 'exec' ... not in request.tools` (400, 1 run in 5); whole large file viewed (request over the cap); `conversation.close()` hangs, orphan processes | Settings in 3.7: `capability_overrides`, exact tool names and `view_range` in the system prompt, `max_message_chars`, condenser, bounded close, kill children, `os._exit`; whole-tree kill on timeout (`killpg` on macOS) |
+| 11 | Side systems decide the verdict | A locked status file, a reviewer 504 or a failed reset turns the run into `error`; after a crash `reset_hard` raises and the first error is lost | Reporter, reviewer and revision calls are best-effort and logged. On any exception reset to the last checkpoint (`except BaseException`), log if that fails, re-raise the original |
+| 12 | API keys leak to children and logs | Aider or the agent can read the key from env; keys appear in event tails | Only the proxy process has real keys. Children get `child_env`: drop every `*_API_KEY`, pass only the proxy key. Redact key patterns in logged output |
+| 13 | `test_cmd` uses the factory's Python, not the target's | `ModuleNotFoundError` for the target's dependencies, baseline "crashes" | Set `test_cmd` to the **target repo's** venv Python (`["<target>/.venv/bin/python", "-m", "pytest", ...]`). Run the baseline by hand first |
+| 14 | Target uses `test/`, `testing/` or `spec/`, not `tests/` | Coder edits tests unnoticed; new test files in the wrong place | Protect all of those directory names (the trial missed `test/` and `testing/` at first); let the Test Writer prompt name the right directory from the analyst's context |
 
 ### Other traps (one-liners)
 
-- Wrong shell hint in the agent prompt (`grep` on PowerShell or the reverse): name the shell by platform.
-- Windows `localhost` is slow (4 s on a closed port): use `127.0.0.1` everywhere, also for probes. Not an issue on macOS.
-- A `C:/...` path in `factory.toml` breaks on macOS: relative paths or `FACTORY_RUNS_ROOT`; reject drive-letter paths off Windows.
-- Coder tokens missing from cost (Aider and OpenHands bypass your LLM client): parse Aider's `Tokens:` line (done), or read usage from the proxy.
-- Reviewer approves what it did not see (diff cut off): visible truncation marker plus a prompt line.
+Token counting, diff truncation, the pristine-repo check, the eval table, strict settings, the pytest timeout and the `no_progress` exit code are covered in section 3.
+
+- Wrong shell hint in the agent prompt: name the shell by platform.
+- **Windows only:** `localhost` is slow (4 s on a closed port); use `127.0.0.1`. Not an issue on macOS, but `127.0.0.1` is harmless everywhere.
+- A `C:/...` path in `factory.toml` breaks on macOS: use relative paths or `FACTORY_RUNS_ROOT`.
 - Aider exits 0 on API or edit failure: ignore `ok`, only the Verifier decides; a no-change loop shows in `changed_files`.
-- Pristine repo modified by a run: snapshot HEAD and `status --porcelain` before and after; mismatch means `error`.
-- Eval killed mid-run leaves a partial run folder: write the table after every row and ignore folders with no `run_end`.
 - Hidden tests visible to the Coder: keep them and `.env` outside the run clone. Without Docker this only guards against accidents.
-- A typo in settings is silently ignored: forbid unknown keys.
-- A hung pytest freezes the loop: timeout on every pytest run (`test_timeout_s`).
-- `no_progress` looked like success to scripts: exit code 2 and a warning.
 
 ---
 
 ## 5. Saturday morning checklist (Mac)
 
-Everything here was checked from a Windows machine only: package names and the Python constraint against PyPI, `uv` flags against the `uv 0.12.6` help, and the smoke script against the current code signatures (it builds the run folder, task, plan and coder object; it was not run against a model). Items marked **(unverified on macOS)** have not run on a Mac.
+Checked from Windows only: package names and the Python constraint against PyPI, `uv` flags against `uv 0.12.6`, and the smoke script's calls against the current code (not run against a model). **(unverified on macOS)** marks steps never run on a Mac.
 
 **Before 9:00 (the person with the Mac; everyone else clones and reads).**
 
@@ -401,10 +408,10 @@ Everything here was checked from a Windows machine only: package names and the P
 3. Install the tools as isolated uv tools:
    - `uv tool install "litellm[proxy]"` (PyPI package `litellm`, extra `proxy`)
    - `uv tool install --python 3.12 aider-chat` (PyPI package `aider-chat`, which needs Python below 3.13; `--python 3.12` keeps a newer system Python from breaking it). (unverified on macOS)
-4. Optional: `brew install tmux` (OpenHands terminal tool). Docker Desktop only if you want a sandbox; skip it if short on time. (unverified on macOS)
-5. Git: `git config --global user.name "<name>"` and `git config --global user.email "<email>"`. Optionally `git config --global core.autocrlf input` (the value git documents for macOS and Linux: normalise CRLF to LF on commit, never convert on checkout). The factory sets `core.autocrlf false` in its own clones, so this only protects your normal repos.
-6. In the project: `uv sync`, `cp .env.example .env`, put the keys in `.env` (`GROQ_API_KEY`, `OPENROUTER_API_KEY`), `uv run factory setup`. `.env` is git-ignored; never paste its contents anywhere.
-7. Smoke-test OpenHands on one trivial task. Start the proxy in a second terminal (`uv run factory proxy`), then run the script below. It copies the target into a throwaway run folder and runs one `OpenHandsCoder` task. **Pass:** it prints `CoderResult(ok=True, timed_out=False, ...)` and `git diff --stat` lists `tinydb/table.py`. If it fails, set `coder = "aider"` and move on; do not debug OpenHands for more than 15 minutes. (unverified on macOS)
+4. Optional: `brew install tmux` (OpenHands terminal tool). Skip Docker. (unverified on macOS)
+5. Git: `git config --global user.name "<name>"` and `git config --global user.email "<email>"`. Optionally `git config --global core.autocrlf input` (git's documented value for macOS and Linux: CRLF to LF on commit, no conversion on checkout); the factory's own clones set `core.autocrlf false`.
+6. In a clone of this trial repo: `uv sync`, `cp .env.example .env`, put the **rotated** keys in `.env` (`GROQ_API_KEY`, `OPENROUTER_API_KEY`), `uv run factory setup`. `factory setup` clones TinyDB from GitHub, so it needs GitHub access. `.env` is git-ignored; never paste its contents anywhere.
+7. Smoke-test OpenHands on one trivial task. Start the proxy in a second terminal (`uv run factory proxy`), then run the script below. It copies the target into a throwaway run folder and runs one `OpenHandsCoder` task. **Pass:** it prints `CoderResult(ok=True, timed_out=False, ...)` and `git diff --stat` lists `tinydb/table.py`. To re-run the script, first delete `<runs_root>/oh-mac` (default `../factory-runs/oh-mac`), because `create_run` reuses the folder name. If it fails, set `coder = "aider"` and move on; do not debug OpenHands for more than 15 minutes. (unverified on macOS)
 
 ```bash
 uv run python - <<'EOF'
@@ -440,9 +447,7 @@ EOF
 | API key | A local `.env` that is git-ignored. Read only by the proxy |
 | Rate limits, context sizes | `OPENHANDS_*` limits and `--map-tokens` (3.7); loop, timeout and budget settings |
 | Codebase language and test command | `test_cmd` in the settings; Analyst prompt |
-| Skills pack | Copy into the project for Claude Code and read the standards |
-| Status trigger format | Reporter wrapper (3.9) |
-| How feature requests are given | Request runner input |
+| Status trigger format; how requests are given | Reporter wrapper (3.9); request runner |
 
 Then:
 1. Edit `litellm.yaml`. Start the proxy: `litellm --config litellm.yaml --host 127.0.0.1 --port 4000` (keys exported in that shell, e.g. `set -a; source .env; set +a`). Keep it in its own terminal. Never leave it on `0.0.0.0`.
@@ -463,16 +468,16 @@ Target: TinyDB v4.9.0, Python 3.12. Coder: Aider via the proxy. Models, all free
 | 03-search-limit | full_green | 8/8 | 2 | 9 min | About 78k tokens. Reviewer rejected once (asked for a test the Coder may not write) |
 | 04-read-only | partial | 7/7 | 3 | 44 min | About 261k tokens. Stopped by the 40-minute run budget after the Reviewer rejected loop 2; 6 of 16 Coder calls timed out at 300 s |
 
-**Total: 29/29 hidden tests passed.** `partial` on 04 means the run budget stopped it; every hidden test already passed. Earlier smoke run (`Table.pluck`): full_green, 1 loop, 4/4 new tests, 223 tests green, 2 min 1 s.
+Token counts undercount the Coder: some Aider calls were not parsed (the 04 row is flagged "coder tokens unavailable for some calls" in the eval file).
+
+**Total: 29/29 hidden tests passed.** `partial` on 04 means the run budget stopped it; every hidden test already passed.
 
 ### Lessons from the evals
 
-1. **The Reviewer, not the Coder, was the bottleneck.** Features were green by loop 1-2 in every request. The extra loops were Reviewer standards rejections (4 on 02). On 04 the 40-minute run budget stopped the run as `partial` although all hidden tests passed. **On Saturday cap Reviewer rejections at 1-2 and ship green work after that.** Make the checklist items ones the Coder can satisfy.
+1. **The Reviewer, not the Coder, was the bottleneck.** Features were green by loop 1-2 in every request. The extra loops were Reviewer standards rejections (4 on 02). On 04 the 40-minute run budget stopped the run as `partial` although all hidden tests passed. The Reviewer's demands were also partly wrong: on 02, loop 2 asked to add `not_between` and loop 3 asked to remove it. **On Saturday use the strongest available model for the Reviewer, cap its rejections at 1-2 (proposed) and ship green work after that.** Drop checklist items the Coder cannot satisfy (tests).
 2. **The right-reason test check worked.** It caught the Test Writer's broken tests live (a `MemoryStorage` instance where the class was needed) and the repair round fixed them.
-3. **Free-model latency was high:** up to about 5 minutes per Coder call (04: 6 of 16 calls hit the 300 s timeout; calls on 02 took about 1.5 minutes). Event models should be much faster, so budget accordingly: measure one Coder call at kickoff and set `coder_timeout_s` and `run_budget_s` from it.
+3. **Free-model latency was high:** up to about 5 minutes per Coder call (04: 6 of 16 calls hit the 300 s timeout; calls on 02 took about 1.5 minutes). Event models should be much faster, so budget accordingly: start at 300 s, then measure a real Coder call at kickoff and adjust `coder_timeout_s` and `run_budget_s`.
 4. **Free providers can hang** (504s after minutes of silence; one eval attempt stalled and was killed). Keep the coder timeout (300 s), the process-tree kill and the whole-run budget, and mark such runs `infra`.
-
-Record per run on Saturday too: verdict, hidden pass count, loops, tokens, wall time, whether a mid-run revision happened.
 
 ---
 
@@ -485,6 +490,6 @@ Ask at kickoff, in this order. Record each answer in the shared file.
 3. **Models, endpoint, rate limits:** base URL, model names, context sizes, requests or tokens per minute, per team or shared, how a 429 looks.
 4. **Codebase:** language, size, test command, layout (`tests/`, `test/`, `spec/`), how to install its dependencies, whether tests run offline.
 5. **How is a feature request given?** A file, a prompt, an HTTP call? In what format? Where do unseen requests arrive?
-6. **Usage meter:** is there one, how is cost scored, do coder tokens through Aider or OpenHands count?
-7. **Internet at run time:** are `pip`/`npm` installs, model downloads and package docs allowed while the factory runs?
-8. **Hidden-test run:** do the judges use the working tree or a commit? On which machine? Is a final commit enough?
+6. **Usage meter:** is cost scored, and do Aider or OpenHands tokens count?
+7. **Internet at run time:** are installs, model downloads and docs allowed while the factory runs?
+8. **Hidden-test run:** working tree or commit, on which machine? Is a final commit enough?
