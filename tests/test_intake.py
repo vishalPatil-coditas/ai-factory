@@ -10,6 +10,7 @@ from factory.intake import (
     delivery_branch,
     is_url,
     push_branch,
+    redact_url,
     repo_slug,
     resolve_repo,
 )
@@ -297,3 +298,27 @@ def test_workspace_git_merges_env(monkeypatch, tmp_path):
     assert seen["env"] is None
     workspace._git(tmp_path, "status", env={"GIT_TERMINAL_PROMPT": "0"})
     assert seen["env"]["GIT_TERMINAL_PROMPT"] == "0" and len(seen["env"]) > 1  # inherited env kept
+
+
+@pytest.mark.parametrize("raw, shown", [
+    ("https://user:tok3n@github.com/acme/shop.git", "https://github.com/acme/shop.git"),
+    ("https://ghp_abc123@github.com/acme/shop", "https://github.com/acme/shop"),
+    ("HTTP://u:p%40ss@host:8080/a/b.git", "HTTP://host:8080/a/b.git"),
+    ("https://u:p@ss@host/x.git", "https://host/x.git"),  # an unescaped @ in the password
+    ("https://github.com/acme/shop.git", "https://github.com/acme/shop.git"),
+    ("git@github.com:acme/shop.git", "git@github.com:acme/shop.git"),
+    ("ssh://git@host/acme/shop.git", "ssh://git@host/acme/shop.git"),  # a user name alone is no secret
+    ("ssh://git:secret@host/acme/shop.git", "ssh://host/acme/shop.git"),
+    ("/some/local/path", "/some/local/path"),
+    ("", ""),
+])
+def test_redact_url(raw, shown):
+    assert redact_url(raw) == shown
+
+
+def test_redact_url_in_error_text():
+    text = ("git command failed: git push https://bob:s3cret@example.com/a/b.git +HEAD:refs/heads/x (cwd=/r): "
+            "fatal: unable to access 'https://bob:s3cret@example.com/a/b.git/': 403")
+    out = redact_url(text)
+    assert "s3cret" not in out and "bob" not in out
+    assert "https://example.com/a/b.git" in out and "403" in out

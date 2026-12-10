@@ -5,6 +5,7 @@ import os
 import re
 import shlex
 import shutil
+import signal
 import subprocess
 import sys
 import tempfile
@@ -14,7 +15,7 @@ from urllib.parse import urlparse
 from factory.coders.base import child_env
 from factory.config import load_settings
 from factory.errors import FactoryError
-from factory.intake import is_url
+from factory.intake import is_url, redact_url
 from factory.runner import apply_overrides, resume_run, run_problem
 from factory.stack_setup import install
 from factory.stacks import BUILTIN, render_cmd
@@ -202,13 +203,13 @@ def _guarded(fn) -> int:
     try:
         return _print_outcome(fn())
     except FactoryError as exc:
-        print(f"error: {exc}", file=sys.stderr)
+        print(f"error: {redact_url(str(exc))}", file=sys.stderr)  # git errors quote the repo URL, credentials and all
         return 1
     except KeyboardInterrupt:  # state.json keeps the run resumable
         print("interrupted: continue with `factory resume <run id>` (the run folder name)", file=sys.stderr)
         return 130
     except Exception as exc:  # the run log and report already record the failure
-        print(f"error: run failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+        print(f"error: run failed: {type(exc).__name__}: {redact_url(str(exc))}", file=sys.stderr)
         return 1
 
 
@@ -269,7 +270,24 @@ def cmd_ui(args: argparse.Namespace) -> int:
     return 0
 
 
+def _raise_keyboard_interrupt(signum, frame) -> None:
+    raise KeyboardInterrupt
+
+
 def main(argv: list[str] | None = None) -> int:
+    """Parse and run; SIGTERM (what the UI's Stop sends first) ends the run like Ctrl-C: children killed, resumable."""
+    try:
+        previous = signal.signal(signal.SIGTERM, _raise_keyboard_interrupt)
+    except (ValueError, OSError):  # not the main thread
+        previous = None
+    try:
+        return _main(argv)
+    finally:
+        if previous is not None:
+            signal.signal(signal.SIGTERM, previous)
+
+
+def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(prog="factory")
     sub = parser.add_subparsers(dest="command", required=True)
     sub.add_parser("setup", help="clone TinyDB v4.9.0 and prepare the ts-shop practice repo, running the tests of each").set_defaults(func=cmd_setup)

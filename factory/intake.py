@@ -12,6 +12,7 @@ _SCHEME_URL = re.compile(r"^(https?|ssh|file)://", re.IGNORECASE)
 _SCP_URL = re.compile(r"^[\w.-]+@[\w.-]+:")
 _ANY_SCHEME = re.compile(r"^[\w.+-]+://")
 _UNSAFE = re.compile(r"[^A-Za-z0-9._-]")
+_USERINFO = re.compile(r"\b([A-Za-z][A-Za-z0-9+.-]*://)([^/\s]*)@")
 
 
 @dataclass
@@ -38,6 +39,21 @@ def repo_slug(source: str) -> str:
     parts = [p for p in parts if p]
     slug = "-".join(_UNSAFE.sub("_", p) for p in parts[-2:]).strip(".-")
     return slug or "repo"
+
+
+def redact_url(text: str) -> str:
+    """Drop `user:token@` from every `scheme://` URL in `text` (a bare URL or an error message that quotes one).
+
+    Display only: git operations keep the real URL. A lone user name on ssh:// (`ssh://git@host`) is no secret
+    and stays.
+    """
+    def strip(match: re.Match) -> str:
+        scheme, userinfo = match.groups()
+        if scheme.lower() == "ssh://" and ":" not in userinfo:
+            return match.group(0)
+        return scheme
+
+    return _USERINFO.sub(strip, text)
 
 
 def delivery_branch(run_id: str) -> str:

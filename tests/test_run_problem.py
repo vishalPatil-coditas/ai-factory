@@ -15,6 +15,7 @@ from factory.agents import manager
 from factory.config import Settings
 from factory.errors import FactoryError
 from factory.events import RunLog
+from factory.intake import Pristine
 from factory.schemas import Question
 from factory.stacks import BUILTIN, StackProfile
 from factory.state import load_state
@@ -685,13 +686,95 @@ def test_interrupt_leaves_checkpoint_and_running_state(mini_repo, settings, prob
     assert (run_dir / "report.md").exists()
 
 
-def test_exception_in_feature_logs_run_end_with_error_then_reraises(mini_repo, settings, problem):
+def test_exception_in_feature_logs_run_end_with_error_then_reraises(mini_repo, settings, problem, monkeypatch):
+    monkeypatch.setattr(runner, "preflight", _proxy_down)
     feats = ScriptedFeatures({"f1": [raising(RuntimeError("kaboom"), checkpoint=False)]})
     with pytest.raises(RuntimeError, match="kaboom"):
         go(problem, mini_repo, settings, make_hooks(feats), n=1)
     events = RunLog(settings.runs_root / "r1" / "events.jsonl").read()
     end = [e for e in events if e["kind"] == "run_end"][0]
     assert end["verdict"] == "error" and "RuntimeError: kaboom" in end["error"]
+
+
+def _proxy_down(settings):
+    raise FactoryError("LiteLLM proxy not reachable")
+
+
+def test_feature_error_fails_only_that_feature_and_the_run_goes_on(mini_repo, settings, problem, monkeypatch):
+    monkeypatch.setattr(runner, "preflight", lambda settings: None)  # the proxy is up: the error was this feature's
+    settings.retry_failed_features = False
+    feats = ScriptedFeatures({"f1": [done()], "f2": [raising(RuntimeError("bad json"), checkpoint=False)],
+                              "f3": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=3)
+    assert [c["id"] for c in feats.calls] == ["f1", "f2", "f3"]
+    assert [f.status for f in out.features] == ["done", "failed", "done"]
+    f2 = out.features[1]
+    assert f2.summary == "error: RuntimeError: bad json"
+    assert f2.start_sha == f2.end_sha == out.features[0].end_sha
+    assert (f2.new_passed, f2.new_total, f2.holdout_passed, f2.holdout_total) == (0, 0, 0, 0)
+    assert out.verdict == "partial"
+    assert [e["id"] for e in events_of(out, "feature_error")] == ["f2"]
+    assert "RuntimeError" in events_of(out, "feature_error")[0]["error"]
+    assert out.features[2].start_sha == out.features[0].end_sha  # f3 builds on f1's green commit
+    assert load_state(out.paths.run_dir).verdict == "partial"
+
+
+def test_feature_error_resets_tree_to_last_green(mini_repo, settings, problem, monkeypatch):
+    monkeypatch.setattr(runner, "preflight", lambda settings: None)
+    settings.retry_failed_features = False
+
+    def dirty_then_raise(fc, request, feedback):
+        (fc.repo / "half.txt").write_text("half\n", encoding="utf-8", newline="\n")
+        raise ValueError("oops")
+
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [dirty_then_raise]})), n=1)
+    assert out.features[0].status == "failed" and out.verdict == "no_progress"
+    assert not (out.paths.repo / "half.txt").exists() and snapshot(out.paths.repo)[1] == ""
+
+
+def test_feature_error_is_retried_with_its_summary_as_feedback(mini_repo, settings, problem, monkeypatch):
+    monkeypatch.setattr(runner, "preflight", lambda settings: None)
+    feats = ScriptedFeatures({"f1": [raising(RuntimeError("429"), checkpoint=False), done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    assert out.verdict == "full_green" and out.features[0].attempts == 2
+    assert feats.calls[1]["feedback"] == "error: RuntimeError: 429"
+
+
+def test_feature_error_summary_is_capped(mini_repo, settings, problem, monkeypatch):
+    monkeypatch.setattr(runner, "preflight", lambda settings: None)
+    settings.retry_failed_features = False
+    feats = ScriptedFeatures({"f1": [raising(RuntimeError("x" * 1000), checkpoint=False)]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    assert len(out.features[0].summary) == 300
+
+
+def test_feature_error_with_proxy_down_still_aborts_and_stays_resumable(mini_repo, settings, problem, monkeypatch):
+    monkeypatch.setattr(runner, "preflight", _proxy_down)
+    feats = ScriptedFeatures({"f1": [done()], "f2": [raising(RuntimeError("conn refused"), checkpoint=False)],
+                              "f3": [done()]})
+    with pytest.raises(RuntimeError, match="conn refused"):  # the original error, not the preflight's
+        go(problem, mini_repo, settings, make_hooks(feats), n=3)
+    assert [c["id"] for c in feats.calls] == ["f1", "f2"]
+    st = load_state(settings.runs_root / "r1")
+    assert [f.status for f in st.features] == ["done", "running", "pending"] and st.verdict == "error"
+
+
+def test_feature_error_on_retry_keeps_a_partial_feature_partial(mini_repo, settings, problem, monkeypatch):
+    monkeypatch.setattr(runner, "preflight", lambda settings: None)
+
+    def partial(fc, request, feedback):
+        start = head(fc.repo)
+        (fc.repo / "p.txt").write_text("p\n", encoding="utf-8", newline="\n")
+        end = commit_all(fc.repo, "factory: f1 green after loop 1")
+        return _outcome("f1", "partial", start, end, new=(1, 2), approved=None, summary="1 of 2")
+
+    feats = ScriptedFeatures({"f1": [partial, raising(RuntimeError("rate limit"), checkpoint=False)]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    fs = out.features[0]
+    tip = git(out.paths.repo, "rev-parse", "HEAD")
+    assert fs.status == "partial" and fs.summary == "error: RuntimeError: rate limit"
+    assert fs.end_sha == tip and (out.paths.repo / "p.txt").exists()
+    assert out.verdict == "partial"
 
 
 def test_missing_problem_file_fails_before_any_run_dir(mini_repo, settings, tmp_path):
@@ -823,3 +906,37 @@ def test_events_of_a_running_feature_carry_its_id(mini_repo, settings, problem):
     assert [e.get("feature") for e in events_of(out, "coder_call")] == ["f1"]
     assert all("feature" not in e for e in events_of(out, "run_start") + events_of(out, "run_end"))
     assert RunLog(out.paths.events).feature is None
+
+
+# ---- repo URLs carry credentials: shown without them, used with them ----
+
+SECRET_URL = "https://bob:s3cret@example.com/acme/shop.git"
+
+
+def _with_secret_url(monkeypatch, mini_repo, pushes):
+    monkeypatch.setattr(runner, "resolve_repo", lambda source, root, ref=None: Pristine(path=mini_repo, url=source))
+
+    def push(run_repo, url, branch):
+        pushes.append(url)
+        raise FactoryError(f"git command failed: git push {url} +HEAD:refs/heads/{branch} (cwd=x): fatal: denied")
+
+    monkeypatch.setattr(runner, "push_branch", push)
+
+
+def test_repo_url_credentials_are_not_logged_or_displayed(mini_repo, settings, problem, monkeypatch):
+    pushes = []
+    _with_secret_url(monkeypatch, mini_repo, pushes)
+    settings.push = True
+    settings.retry_failed_features = False
+    out = go(problem, SECRET_URL, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+
+    assert pushes and set(pushes) == {SECRET_URL}  # git itself still gets the real URL
+    assert load_state(out.paths.run_dir).url == SECRET_URL  # needed to push again on resume
+    for path in (out.paths.events, out.paths.report, out.paths.run_dir / "status.md"):
+        if path.exists():
+            assert "s3cret" not in path.read_text(encoding="utf-8"), path.name
+    assert events_of(out, "run_start")[0]["repo_source"] == "https://example.com/acme/shop.git"
+    assert load_state(out.paths.run_dir).repo_source == "https://example.com/acme/shop.git"
+    push_events = events_of(out, "push")
+    assert push_events and all("s3cret" not in e["error"] and "bob" not in e["error"] for e in push_events)
+    assert "denied" in push_events[0]["error"]

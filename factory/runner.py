@@ -23,9 +23,9 @@ from factory.config import Settings
 from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.fsutil import write_atomic
-from factory.intake import deliver_branch, delivery_branch, push_branch, resolve_repo
+from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
 from factory.llm import LLMClient, ProxyLLM, preflight
-from factory.orchestrator import _best_effort, _start_reporter, _stop_reporter
+from factory.orchestrator import FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
 from factory.reporter import _duration, _test_quality_lines, build_status, human_input_line, write_status
 from factory.schemas import ManagerPlan, Question
 from factory.state import FeatureState, RunState, load_state, save_state
@@ -146,11 +146,11 @@ def run_problem(
     log = RunLog(paths.events)
     start_sha = head(paths.repo)
     state = RunState(
-        run_id=run_id, problem_path=str(problem_path), repo_source=repo_source, pristine=str(pristine.path),
+        run_id=run_id, problem_path=str(problem_path), repo_source=redact_url(repo_source), pristine=str(pristine.path),
         url=pristine.url, ref=ref, start_sha=start_sha, last_green_sha=start_sha,
         overrides={k: v for k, v in (overrides or {}).items() if k in OVERRIDE_KEYS},
     )
-    log.log(AGENT, "run_start", run_id=run_id, problem=str(problem_path), repo_source=repo_source,
+    log.log(AGENT, "run_start", run_id=run_id, problem=str(problem_path), repo_source=redact_url(repo_source),
             pristine_sha=start_sha, team=settings.team_name)
     llm = llm or ProxyLLM(settings, log)
     coder = coder or get_coder(settings, log)
@@ -272,6 +272,27 @@ def _make_ask(s: _Session) -> Callable[[Question], str | None]:
     return ask
 
 
+def _feature_error_outcome(s: _Session, fs: FeatureState, exc: Exception) -> FeatureOutcome:
+    """A failed outcome for a feature that raised; re-raises `exc` when the proxy is down or the tree cannot be reset
+    (the run then aborts as before and stays resumable)."""
+    sha = s.state.last_green_sha or s.state.start_sha
+    s.log.log(AGENT, "feature_error", id=fs.id, error=redact_url(f"{type(exc).__name__}: {exc}")[:500])
+    try:
+        preflight(s.settings)
+    except Exception:
+        raise exc from None  # a dead proxy is not this feature's fault: keep the original error
+    try:
+        reset_hard(s.paths.repo, sha)
+    except Exception as reset_exc:
+        s.log.log(AGENT, "reset_failed", to_sha=sha, error=f"{type(reset_exc).__name__}: {reset_exc}"[:300])
+        raise exc from None
+    return FeatureOutcome(
+        feature_id=fs.id, status="failed", start_sha=sha, end_sha=sha, loops=0, new_passed=0, new_total=0,
+        holdout_passed=0, holdout_total=0, reviewer_approved=None,
+        summary=redact_url(f"error: {type(exc).__name__}: {exc}")[:300],
+    )
+
+
 def _ask_questions(s: _Session, plan: ManagerPlan) -> dict[str, str]:
     defaults = {q.id: q.default_assumption for q in plan.questions}
     if plan.questions and s.settings.ask_questions:
@@ -317,7 +338,11 @@ def _run_features(s: _Session) -> None:
         # already put the tree back on a checkpoint, and resume resets to the sha recorded here.
         log.feature = fs.id  # every llm / coder event of this feature carries it
         try:
-            out = s.hooks.run_feature(fc, request, fs.id, index, total, s.deadline, retry_feedback)
+            try:
+                out = s.hooks.run_feature(fc, request, fs.id, index, total, s.deadline, retry_feedback)
+            except Exception as exc:
+                # one feature's provider / JSON failure (after the retries) fails that feature, not the run
+                out = _feature_error_outcome(s, fs, exc)
         finally:
             log.feature = None
         if before == "partial" and out.status == "failed":
@@ -394,7 +419,8 @@ def _push(s: _Session, branch: str, sha: str, retry: bool = False) -> None:
     try:
         push_branch(s.paths.repo, s.state.url, branch)
     except Exception as exc:
-        s.log.log(AGENT, "push", branch=branch, ok=False, retry=retry, error=f"{type(exc).__name__}: {exc}"[:500])
+        s.log.log(AGENT, "push", branch=branch, ok=False, retry=retry,
+                  error=redact_url(f"{type(exc).__name__}: {exc}")[:500])  # git quotes the URL, token and all
     else:
         s.pushed_sha = sha
         s.log.log(AGENT, "push", branch=branch, ok=True, retry=retry)
@@ -456,7 +482,7 @@ def _fail(s: _Session, exc: BaseException) -> None:
     except Exception:
         pass
     try:
-        s.log.log(AGENT, "run_end", error=f"{type(exc).__name__}: {exc}"[:500], **_end_fields(s, "error"))
+        s.log.log(AGENT, "run_end", error=redact_url(f"{type(exc).__name__}: {exc}")[:500], **_end_fields(s, "error"))
         outcome = RunOutcome(s.state.run_id, "error", _final_sha(s), s.state.features, s.paths, s.state.delivery_branch)
         _best_effort(s.log, "report", lambda: write_report(s.paths, outcome, s.state, s.log.read()))
     except Exception:

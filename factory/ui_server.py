@@ -161,19 +161,44 @@ def _host_allowed(hostname: str | None, bind_host: str) -> bool:
         return False
 
 
-def kill_pid_tree(pid: int) -> None:
-    """Kill `pid` and its children: taskkill /T /F on Windows, the process group on POSIX (it leads its own)."""
+STOP_WAIT_S = 5.0  # how long Stop waits for the run process to disappear after the kill
+
+
+def _signal_group(pid: int, sig: int) -> None:
+    try:
+        os.killpg(pid, sig)
+    except OSError:
+        try:
+            os.kill(pid, sig)
+        except OSError:
+            pass
+
+
+def _gone(pid: int) -> bool:
+    """True once `pid` no longer exists; a child of this process is reaped first (a zombie still answers kill 0)."""
+    try:
+        os.waitpid(pid, getattr(os, "WNOHANG", 1))
+    except OSError:  # not our child, or already reaped
+        pass
+    return not is_pid_alive(pid)
+
+
+def kill_pid_tree(pid: int, term_wait_s: float = 10.0) -> None:
+    """Kill `pid` and its children: taskkill /T /F on Windows; on POSIX SIGTERM to the process group (it leads its
+    own), so the CLI can kill the coder/test/install processes it started in their own sessions, then SIGKILL
+    after `term_wait_s` if it is still there."""
     if sys.platform == "win32":
         subprocess.run([shutil.which("taskkill") or "taskkill", "/T", "/F", "/PID", str(pid)],
                        capture_output=True, check=False)
         return
-    try:
-        os.killpg(pid, signal.SIGKILL)
-    except OSError:
-        try:
-            os.kill(pid, signal.SIGKILL)
-        except OSError:
-            pass
+    _signal_group(pid, signal.SIGTERM)
+    deadline = time.monotonic() + term_wait_s
+    while not _gone(pid):
+        if time.monotonic() >= deadline:
+            _signal_group(pid, signal.SIGKILL)
+            _gone(pid)
+            return
+        time.sleep(0.1)
 
 
 class JobManager:
@@ -276,13 +301,14 @@ class JobManager:
             current = self.active()
             if current is None or current["run_id"] != run_id:
                 return False
-            kill_pid_tree(current["pid"])
-            proc = self._procs.pop(run_id, None)
-            try:
-                if proc is not None and hasattr(proc, "wait"):
-                    proc.wait(timeout=5)  # reap it
-            except Exception:  # best effort: the tree is already killed
-                pass
+            pid = current["pid"]
+            kill_pid_tree(pid)
+            deadline = time.monotonic() + STOP_WAIT_S
+            while self._alive(run_id, pid):  # our own child is reaped by poll()
+                if time.monotonic() >= deadline:
+                    return False  # still running: keep active.json so a Resume cannot start a second writer
+                time.sleep(0.1)
+            self._procs.pop(run_id, None)
             self.active_file.unlink(missing_ok=True)
             return True
 

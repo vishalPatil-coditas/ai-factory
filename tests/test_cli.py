@@ -1,3 +1,4 @@
+import signal
 import subprocess
 from pathlib import Path
 from types import SimpleNamespace
@@ -311,3 +312,39 @@ def test_setup_fails_when_the_ts_baseline_is_red(monkeypatch, tmp_path, capsys):
     monkeypatch.setattr(cli, "run_tests", lambda *a: TestResult({"a"}, {"b"}, False, ""))
     assert cli.main(["setup"]) == 1
     assert "ts-shop tests: passed=1 failed=1" in capsys.readouterr().out
+
+
+def test_main_turns_sigterm_into_keyboard_interrupt_and_restores_the_old_handler(monkeypatch):
+    calls = []
+    monkeypatch.setattr(cli.signal, "signal", lambda sig, handler: calls.append((sig, handler)) or "previous")
+    seen = {}
+
+    def fake_setup(args):
+        seen["calls_during"] = list(calls)
+        return 0
+
+    monkeypatch.setattr(cli, "cmd_setup", fake_setup)
+    assert cli.main(["setup"]) == 0
+    (sig, handler), = seen["calls_during"]
+    assert sig == signal.SIGTERM
+    with pytest.raises(KeyboardInterrupt):  # what `kill <pid>` / Stop now does to the CLI
+        handler(signal.SIGTERM, None)
+    assert calls[-1] == (signal.SIGTERM, "previous")
+
+
+def test_main_runs_when_a_sigterm_handler_cannot_be_installed(monkeypatch):
+    def refuse(sig, handler):
+        raise ValueError("signal only works in main thread of the main interpreter")
+
+    monkeypatch.setattr(cli.signal, "signal", refuse)
+    monkeypatch.setattr(cli, "cmd_setup", lambda args: 0)
+    assert cli.main(["setup"]) == 0
+
+
+def test_guarded_error_text_hides_repo_credentials(capsys):
+    def boom():
+        raise cli.FactoryError("git command failed: git clone https://bob:s3cret@example.com/a/b.git /ws (cwd=/): nope")
+
+    assert cli._guarded(boom) == 1
+    err = capsys.readouterr().err
+    assert "s3cret" not in err and "bob" not in err and "https://example.com/a/b.git" in err

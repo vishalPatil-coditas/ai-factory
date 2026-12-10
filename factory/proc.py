@@ -56,4 +56,13 @@ def run_with_timeout(cmd: list[str], env: dict[str, str], timeout: float, cwd: P
         except subprocess.TimeoutExpired:
             output = ""
         return ProcessOutcome(returncode=None, output=output or "", timed_out=True)
+    except BaseException:
+        # Ctrl-C, or SIGTERM (the CLI turns it into KeyboardInterrupt): the child sits in its own session on POSIX,
+        # so nothing else would stop it and it could keep writing into the run repo
+        kill_tree(proc)
+        try:
+            proc.wait(timeout=10)
+        except Exception:
+            pass
+        raise
     return ProcessOutcome(returncode=proc.returncode, output=output or "", timed_out=False)

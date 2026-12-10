@@ -285,6 +285,7 @@ def test_body_too_large_413(env):
 def test_stop_kills_process_tree(env, monkeypatch):
     killed = []
     monkeypatch.setattr(ui_server, "kill_pid_tree", lambda pid: killed.append(pid))
+    monkeypatch.setattr(ui_server, "is_pid_alive", lambda pid: not killed)  # dead once it was killed
     run_id = start(env)[1]["run_id"]
     # stop works even before the run has created its folder
     code, data = call_json(env.base, f"/api/runs/{run_id}/stop", "POST")
@@ -295,6 +296,85 @@ def test_stop_kills_process_tree(env, monkeypatch):
     # nothing active any more: a second stop does not kill again
     assert call_json(env.base, f"/api/runs/{run_id}/stop", "POST")[1] == {"stopped": False}
     assert killed == [os.getpid()]
+
+
+def test_stop_keeps_active_file_while_the_process_is_still_alive(env, monkeypatch):
+    killed = []
+    monkeypatch.setattr(ui_server, "kill_pid_tree", lambda pid: killed.append(pid))
+    monkeypatch.setattr(ui_server, "STOP_WAIT_S", 0.2)
+    run_id = start(env)[1]["run_id"]
+    make_run(env.settings, run_id)
+    # the fake process is this test process: it survives the (stubbed) kill
+    assert env.jobs.stop(run_id) is False
+    assert killed == [os.getpid()]
+    assert env.jobs.active_file.exists() and env.jobs.active()["run_id"] == run_id  # a Resume is still refused
+    monkeypatch.setattr(ui_server, "is_pid_alive", lambda pid: False)  # now it is gone
+    assert env.jobs.stop(run_id) is False  # nothing active any more
+    assert env.jobs.active() is None
+
+
+class _Posix:
+    """Fake POSIX process-group world for kill_pid_tree: signals are recorded, `die_on` makes the process vanish."""
+
+    def __init__(self, monkeypatch, die_on=None, killpg_error=None):
+        self.signals, self.alive, self.die_on, self.killpg_error = [], True, die_on, killpg_error
+        monkeypatch.setattr(ui_server.sys, "platform", "linux")
+        monkeypatch.setattr(ui_server.signal, "SIGKILL", 9, raising=False)
+        monkeypatch.setattr(ui_server.os, "killpg", self.killpg, raising=False)
+        monkeypatch.setattr(ui_server.os, "kill", self.kill)
+        monkeypatch.setattr(ui_server.os, "waitpid", lambda pid, flags: (_ for _ in ()).throw(ChildProcessError()),
+                            raising=False)
+
+    def killpg(self, pid, sig):
+        if self.killpg_error:
+            raise self.killpg_error
+        self._signal("pg", pid, sig)
+
+    def kill(self, pid, sig):
+        if sig == 0:
+            if not self.alive:
+                raise ProcessLookupError()
+            return
+        self._signal("pid", pid, sig)
+
+    def _signal(self, kind, pid, sig):
+        self.signals.append((kind, pid, sig))
+        if sig == self.die_on:
+            self.alive = False
+
+
+def test_kill_pid_tree_posix_terminates_the_group_gracefully(monkeypatch):
+    fake = _Posix(monkeypatch, die_on=ui_server.signal.SIGTERM)
+    ui_server.kill_pid_tree(777)
+    assert fake.signals == [("pg", 777, ui_server.signal.SIGTERM)]  # no SIGKILL: the group went away on TERM
+
+
+def test_kill_pid_tree_posix_escalates_to_sigkill(monkeypatch):
+    fake = _Posix(monkeypatch, die_on=9)
+    ui_server.kill_pid_tree(777, term_wait_s=0.3)
+    assert fake.signals == [("pg", 777, ui_server.signal.SIGTERM), ("pg", 777, 9)]
+
+
+def test_kill_pid_tree_posix_falls_back_to_the_pid_when_there_is_no_group(monkeypatch):
+    fake = _Posix(monkeypatch, die_on=ui_server.signal.SIGTERM, killpg_error=ProcessLookupError())
+    ui_server.kill_pid_tree(777)
+    assert fake.signals == [("pid", 777, ui_server.signal.SIGTERM)]
+
+
+def test_kill_pid_tree_posix_process_already_gone(monkeypatch):
+    fake = _Posix(monkeypatch, killpg_error=ProcessLookupError())
+    fake.alive = False
+    ui_server.kill_pid_tree(777)  # nothing to kill, nothing raised
+
+
+def test_kill_pid_tree_windows_still_uses_taskkill(monkeypatch):
+    calls = []
+    monkeypatch.setattr(ui_server.sys, "platform", "win32")
+    monkeypatch.setattr(ui_server.shutil, "which", lambda name: None)
+    monkeypatch.setattr(ui_server.subprocess, "run", lambda cmd, **kw: calls.append(cmd))
+    monkeypatch.setattr(ui_server.os, "killpg", lambda *a: pytest.fail("no process groups on Windows"), raising=False)
+    ui_server.kill_pid_tree(777)
+    assert calls == [["taskkill", "/T", "/F", "/PID", "777"]]
 
 
 def test_stop_other_run_does_nothing(env, monkeypatch):
