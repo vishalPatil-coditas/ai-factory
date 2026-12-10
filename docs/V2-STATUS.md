@@ -35,22 +35,24 @@ Build log (every review result, every ruling and every deferred finding): [docs/
 | 15a | Eval assets: TypeScript practice repo `evals/repos/ts-shop`, TS requests 11/12, 3-feature TinyDB problem 05, validator | merged |
 | 15b | Eval scoring for any stack, `factory setup` for ts-shop | merged (its review is part of the final review) |
 | 16 | Docs: README, Saturday guide, `rules/README.md` | merged |
-| 17 | End-to-end runs on free models | to do |
+| 17 | End-to-end runs on free models | done, reduced (TS eval 11: full_green 7/7; problem 05 from the control screen: split, Stop and Resume worked, feature 1 partial when the free quota ran out). Results in `NOTES-for-saturday.md` |
+| - | Final whole-branch review and fix wave (TS compile tests, a failing feature no longer ends the run, Stop on macOS, secret env scrub, partial feature drops its failing tests, 2-minute question timeout, Human input line) | merged |
 
-The latest full suite on the merged branch passed: 499 tests (before Tasks 14 and 9+10 merged; a new run is due).
+Full suite on the finished branch: 691 tests pass (688 in the final full run, plus the 3 revision tests fixed and re-run after it).
 
 ## How to continue
 
-1. Run `git checkout feature/v2`, then `uv sync`. Running the tests needs `uv run pytest -q`, which takes about 12-20 minutes on Windows.
-2. The next task is the first one not marked merged above. Its full requirements are in the plan under "### Task N". The tests to write are named there.
-3. **Final whole-branch review** (in progress), then one fix wave, then Task 17 (reduced: TS eval 11 + problem 05 driven from the control screen with Stop/Resume). Architecture: [ARCHITECTURE.md](ARCHITECTURE.md). Mac setup and check: the Saturday guide, "Running on a Mac".
-4. Before merging to `main`, do a whole-branch review and a Task 17 run.
+1. Run `git checkout feature/v2` (or `main` once merged), then `uv sync`. The tests are `uv run pytest -q` (about 15-25 minutes on Windows).
+2. All 17 tasks are done. What is left is operating it: the Mac check and dry runs in [SATURDAY-BUILD-GUIDE.md](SATURDAY-BUILD-GUIDE.md) ("Running on a Mac"), and the "Before Saturday" list in `NOTES-for-saturday.md`.
+3. Architecture for the judges: [ARCHITECTURE.md](ARCHITECTURE.md).
+4. Models: the organisers provide the keys on Saturday. Put them in `litellm.yaml` and run the 5-minute model check in `NOTES-for-saturday.md`.
 
 ## Saturday-relevant follow-ups (from reviews; not yet done)
 
 - **Windows test command.** `--test-cmd` with a quote in the middle of a word (`--reporters="a b"`) splits wrongly on Windows; put such commands in the stack profile instead.
 - **Push after failed delivery.** If the delivery branch could not be created, the push is still attempted and fails noisily; the report names the real error.
-- **Mac Stop.** On macOS/Linux, Stop and Ctrl+C may leave the coder or a test run alive (each runs in its own session). Being fixed in the final fix wave; until then use the `pkill` workaround in the guide.
+- **Mac Stop.** Fixed in code (SIGTERM, process-group kill, child-tree kill) but tested only with fakes: check it in the Mac check (`pgrep -fl aider` after Stop must be empty).
+- **Free-model quota.** One 3-feature run used most of OpenRouter's 50 free requests a day. Ask the organisers for the coder model's context size and daily limit.
 - **Logo.** The control screen has a placeholder logo square because no logo file is in the repo.
 
 All the smaller deferred findings, per task, are in the build log (lines starting `Task N: minor (deferred)`).

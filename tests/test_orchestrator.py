@@ -713,7 +713,7 @@ def test_revised_tests_become_protected_base(mini_repo, tmp_path):
     assert "tests_revised" in kinds(fc)
     violations = [e for e in events(fc) if e["kind"] == "revert" and e["reason"] == "protected_violation"]
     assert len(violations) == 1  # edits to the revised file are now protected
-    assert "def test_other" in (fc.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+    assert "def test_other" in _before_drop(fc.repo, "tests/test_factory_mul.py")
 
 
 def test_revision_prompt_contains_failures_and_coder_diff(mini_repo, tmp_path):
@@ -797,7 +797,7 @@ def test_revision_with_fewer_tests_is_rejected(mini_repo, tmp_path):
     assert "fewer new tests" in rejected["reason"]
     assert "tests_revised" not in kinds(fc)
     assert out.new_total == 2
-    assert "== 7" in (fc.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+    assert "== 7" in _before_drop(fc.repo, "tests/test_factory_mul.py")
 
 
 def test_revision_adding_skip_marker_is_rejected(mini_repo, tmp_path):
@@ -813,7 +813,7 @@ def test_revision_adding_skip_marker_is_rejected(mini_repo, tmp_path):
     [rejected] = [e for e in events(fc) if e["kind"] == "tests_revision_rejected"]
     assert "skip/xfail" in rejected["reason"]
     assert "tests_revised" not in kinds(fc)
-    assert "pytest.mark.skip" not in (fc.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+    assert "pytest.mark.skip" not in _before_drop(fc.repo, "tests/test_factory_mul.py")
 
 
 def test_revision_llm_outage_is_rejected_not_fatal(mini_repo, tmp_path):
@@ -1201,3 +1201,12 @@ def test_holdout_compile_crash_without_symbols_has_fallback_text(mini_repo, tmp_
                   coder, profile=compiled_profile())
     assert out.status == "done"
     assert coder.feedbacks[1] == "hidden checks do not compile"
+
+
+def _before_drop(repo, rel):
+    """A factory test file as it was before a partial feature dropped it (or as it is now)."""
+    import subprocess
+    msg = subprocess.run(["git", "-C", str(repo), "log", "-1", "--format=%s"], capture_output=True, text=True).stdout
+    rev = "HEAD~1" if "drop unfinished tests" in msg else "HEAD"
+    return subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{rel}"], capture_output=True, text=True,
+                          check=True).stdout
