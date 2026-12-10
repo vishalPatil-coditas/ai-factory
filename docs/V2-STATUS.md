@@ -27,17 +27,17 @@ Build log (every review result, every ruling and every deferred finding): [docs/
 | 6 | Intake (URL or path) and delivery branch | merged |
 | 7 | Language-neutral Analyst and Test Writer (with hold-out files) | merged |
 | 8 | Stack resolution, install, baseline, and the process-tree runner (`factory/proc.py`) | merged |
-| 9+10 | Per-feature pipeline `run_feature` with hold-out tests (`factory/orchestrator.py`) | built, in a review fix round; branch `v2-t9` |
+| 9+10 | Per-feature pipeline `run_feature` with hold-out tests (`factory/orchestrator.py`) | merged |
 | 11 | Run loop, state, resume, delivery, CLI `run`/`resume` (`factory/runner.py`, `factory/state.py`) | reviewed and approved; merges after 9+10 |
 | 12 | Status report (slide 20) | merged |
 | 13 | Control screen API and job manager (`factory/ui_server.py`) | merged |
 | 14 | Control screen front end (`ui/`) | merged |
 | 15a | Eval assets: TypeScript practice repo `evals/repos/ts-shop`, TS requests 11/12, 3-feature TinyDB problem 05, validator | merged |
 | 15b | Eval scoring for any stack, `factory setup` for ts-shop | to do (needs 11) |
-| 16 | Docs: README, Saturday guide, `rules/README.md` | to do |
+| 16 | Docs: README, Saturday guide, `rules/README.md` | in progress; branch `v2-t16` |
 | 17 | End-to-end runs on free models | to do |
 
-The latest full suite on the merged branch passed: 499 tests.
+The latest full suite on the merged branch passed: 499 tests (before Tasks 14 and 9+10 merged; a new run is due).
 
 ## How to continue
 
