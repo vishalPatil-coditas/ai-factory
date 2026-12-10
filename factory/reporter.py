@@ -1,18 +1,23 @@
 """Status snapshots (`status.json`) and the final `report.md`.
 
-Run as `python -m factory.reporter <run_dir> --interval 60 --runs-root <dir>`: it rewrites
-`status.json` in the run dir and `latest-status.json` in the runs root every interval, and
-exits after one more write once it sees `run_end`.
+Run as `python -m factory.reporter <run_dir> --interval <s> --runs-root <dir> --team <name> [--export <file>]`:
+every interval (`status_interval_s`) it rewrites `status.json` and the slide-20 `status.md` in the run dir,
+`latest-status.json` / `latest-status.md` in the runs root, and the optional export file, and exits after
+one more write once it sees `run_end`.
 """
 
 import argparse
 import json
+import math
+import shutil
+import subprocess
 import sys
 import time
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from factory.config import load_settings
 from factory.events import RunLog
 from factory.fsutil import write_atomic
 from factory.usage import is_rate_limited
@@ -22,11 +27,103 @@ if TYPE_CHECKING:
     from factory.workspace import RunPaths
 
 
-def build_status(events: list[dict], now: datetime) -> dict:
+STATION = {"orchestrator": "build", "stack": "understand", "analyst": "understand", "manager": "understand",
+           "planner": "plan", "test_writer": "test", "coder": "build", "verifier": "verify", "reviewer": "review"}
+# The orchestrator agent logs these, so the event kind says more than the agent does.
+_KIND_STATION = {
+    "baseline": "verify", "verify": "verify", "holdout_check": "verify", "checkpoint": "verify", "revert": "verify",
+    "review": "review", "review_capped": "review",
+    "tests_written": "test", "tests_wrong_reason": "test", "tests_revised": "test",
+}
+_TEST_RUN_KINDS = ("baseline", "verify", "holdout_check")
+PROJECT_ROOT = Path(__file__).resolve().parent.parent
+TEMPLATE_PATH = PROJECT_ROOT / "templates" / "status.md"
+RATE_LIMIT_WINDOW_S = 300
+FAILED_FEATURE_WINDOW_S = 600
+BEFORE_MANAGER_TASK = "0 of ? · understanding the problem"
+
+
+def _last_index(events: list[dict], kind: str) -> int:
+    return next((i for i in range(len(events) - 1, -1, -1) if events[i].get("kind") == kind), -1)
+
+
+def _features(events: list[dict]) -> list[dict]:
+    """`[{id, title, status}]`: pending from the Manager, running from feature_start, final from feature_end."""
+    features: dict[str, dict] = {}
+    for e in events:
+        kind = e.get("kind")
+        if kind == "manager":
+            for f in e.get("features") or []:
+                features.setdefault(f["id"], {"id": f["id"], "title": f.get("title", ""), "status": "pending"})
+        elif kind == "feature_start":
+            f = features.setdefault(e["id"], {"id": e["id"], "title": e.get("title", ""), "status": "pending"})
+            f["title"] = e.get("title") or f["title"]
+            f["status"] = "running"
+        elif kind == "feature_end":
+            f = features.setdefault(e["id"], {"id": e["id"], "title": "", "status": "pending"})
+            f["status"] = e.get("status") or f["status"]
+    return list(features.values())
+
+
+def _last_test_run(events: list[dict]) -> tuple[int | None, int | None]:
+    for e in reversed(events):
+        if e.get("kind") in _TEST_RUN_KINDS and not e.get("crashed"):
+            passed, failed = e.get("passed"), e.get("failed")
+            if isinstance(passed, int) and isinstance(failed, int):
+                total = e.get("total")
+                return passed, total if isinstance(total, int) else passed + failed
+    return None, None
+
+
+def _station(events: list[dict], ended: bool) -> str:
+    if ended:
+        return "done"
+    if not events:
+        return "understand"
+    last = events[-1]
+    return _KIND_STATION.get(last.get("kind")) or STATION.get(last.get("agent"), "build")
+
+
+def _open_questions(events: list[dict], run_end_idx: int) -> list[dict]:
+    wait_idx = _last_index(events, "questions_wait")
+    if wait_idx < 0 or wait_idx < _last_index(events, "questions_done") or wait_idx < run_end_idx:
+        return []
+    wait = events[wait_idx]
+    return [{"id": q, "deadline_ts": wait.get("deadline_ts")} for q in wait.get("ids") or []]
+
+
+def _one_line(text: object, limit: int = 200) -> str:
+    return " ".join(str(text).split())[:limit]
+
+
+def _stuck_on(events: list[dict], now_ts: float, questions: list[dict], run_end: dict | None) -> str:
+    if questions:
+        deadline = questions[0].get("deadline_ts")
+        left = f", {max(0, math.ceil((deadline - now_ts) / 60))}m left" if isinstance(deadline, (int, float)) else ""
+        return f"waiting for answers ({', '.join(q['id'] for q in questions)}){left}"
+    if any(is_rate_limited(str(e.get("error") or "")) and e["ts"] >= now_ts - RATE_LIMIT_WINDOW_S for e in events):
+        return "rate limited by the model provider"
+    failed = next((e for e in reversed(events) if e.get("kind") == "feature_end" and e.get("status") == "failed"), None)
+    if failed and failed["ts"] >= now_ts - FAILED_FEATURE_WINDOW_S:
+        return f"feature {failed.get('id')} failed: {_one_line(failed.get('summary') or 'no summary')}"
+    if run_end and run_end.get("error"):
+        return f"error: {_one_line(run_end['error'])}"
+    return "nothing"
+
+
+def build_status(events: list[dict], now: datetime, commits: int | None = None,
+                 prices_per_mtok: dict[str, float] | None = None) -> dict:
+    prices = prices_per_mtok or {}
     llm_calls = [e for e in events if e.get("kind") == "llm_call"]
     tokens = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) for e in llm_calls)
+    cost = sum(((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)) * prices.get(e.get("alias"), 0.0)
+               for e in llm_calls) / 1_000_000
     rate_limited = sum(1 for e in events if is_rate_limited(str(e.get("error") or "")))
-    run_end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
+    # A run_end followed by a run_resume is over no longer.
+    run_end_idx = _last_index(events, "run_end")
+    if run_end_idx < _last_index(events, "run_resume"):
+        run_end_idx = -1
+    run_end = events[run_end_idx] if run_end_idx >= 0 else None
     run_start = next((e for e in events if e.get("kind") == "run_start"), None)
     loops = [e["loop"] for e in events if isinstance(e.get("loop"), int)]
     elapsed = 0.0
@@ -34,8 +131,17 @@ def build_status(events: list[dict], now: datetime) -> dict:
         finish = run_end["ts"] if run_end else now.timestamp()
         elapsed = max(0.0, finish - events[0]["ts"])
     last = events[-1] if events else None
+    features = _features(events)
+    manager = next((e for e in reversed(events) if e.get("kind") == "manager"), None)
+    feature_start = next((e for e in reversed(events) if e.get("kind") == "feature_start"), None)
+    task_total = len(manager["features"]) if manager else (feature_start.get("total") if feature_start else None)
+    if run_end and task_total is None:
+        task_total = run_end.get("features_total")
+    passed, total = _last_test_run(events)
+    questions = _open_questions(events, run_end_idx)
     return {
         "run_id": run_start.get("run_id") if run_start else None,
+        "team": run_start.get("team") if run_start else None,
         "stage": last["agent"] if last else None,
         "loop": max(loops) if loops else 0,
         "elapsed_s": round(elapsed),
@@ -44,7 +150,53 @@ def build_status(events: list[dict], now: datetime) -> dict:
         "rate_limited": rate_limited,
         "last_event": {"agent": last["agent"], "kind": last["kind"], "ts": last["ts"]} if last else None,
         "verdict": run_end.get("verdict") if run_end else None,
+        "task_index": feature_start.get("index", 0) if feature_start else 0,
+        "task_total": task_total,
+        "task_title": feature_start.get("title") if feature_start else None,
+        "features_done": (run_end or {}).get("features_done", sum(f["status"] == "done" for f in features)),
+        "station": _station(events, run_end is not None),
+        "tests_passed": passed,
+        "tests_total": total,
+        "commits": commits,
+        "cost_usd": round(cost, 4),
+        "stuck_on": _stuck_on(events, now.timestamp(), questions, run_end),
+        "features": features,
+        "questions": questions,
+        "delivery_branch": run_end.get("delivery_branch") if run_end else None,
     }
+
+
+def _task_line(status: dict) -> str:
+    total = status.get("task_total")
+    if status.get("verdict") is not None:
+        return f"{status.get('features_done', 0)} of {'?' if total is None else total} done"
+    if total is None:
+        return BEFORE_MANAGER_TASK
+    return f"{status.get('task_index') or 0} of {total} · {status.get('task_title') or 'starting'}"
+
+
+def render_status_md(status: dict, template: str, team: str, local_time: str) -> str:
+    tests = ("not run yet" if status.get("tests_total") is None
+             else f"{status['tests_passed']} of {status['tests_total']} passing")
+    commits = "unknown" if status.get("commits") is None else f"{status['commits']} so far"
+    return template.format(
+        team=team, time=local_time, task=_task_line(status), station=status.get("station") or "understand",
+        tests=tests, commits=commits, cost=f"${status.get('cost_usd', 0):.2f} so far · {status.get('tokens', 0)} tokens",
+        stuck=status.get("stuck_on") or "nothing",
+    )
+
+
+def count_commits(repo: Path, start_sha: str) -> int | None:
+    """Commits in `repo` since `start_sha` (`git rev-list --count start..HEAD`); None when git cannot say."""
+    git = shutil.which("git")
+    if not git or not start_sha:
+        return None
+    try:
+        result = subprocess.run([git, "rev-list", "--count", f"{start_sha}..HEAD"], cwd=repo, capture_output=True,
+                                text=True, encoding="utf-8", errors="replace", timeout=30)
+        return int(result.stdout.strip()) if result.returncode == 0 else None
+    except (OSError, ValueError, subprocess.SubprocessError):
+        return None
 
 
 def _duration(seconds: float) -> str:
@@ -52,15 +204,34 @@ def _duration(seconds: float) -> str:
     return f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
 
 
-def write_status(run_dir: Path, runs_root: Path) -> dict:
+def write_status(run_dir: Path, runs_root: Path, team: str = "ai-factory", export_path: Path | None = None,
+                 prices_per_mtok: dict[str, float] | None = None) -> dict:
     run_dir = Path(run_dir)
+    runs_root = Path(runs_root)
     events = RunLog(run_dir / "events.jsonl").read()
-    status = build_status(events, datetime.now(timezone.utc))
+    run_start = next((e for e in events if e.get("kind") == "run_start"), None)
+    commits = count_commits(run_dir / "repo", run_start.get("pristine_sha") or "") if run_start else None
+    now = datetime.now(timezone.utc)
+    status = build_status(events, now, commits, prices_per_mtok)
     status["run_id"] = status["run_id"] or run_dir.name
+    status["team"] = team
     text = json.dumps(status, indent=2)
     write_atomic(run_dir / "status.json", text)
-    Path(runs_root).mkdir(parents=True, exist_ok=True)
-    write_atomic(Path(runs_root) / "latest-status.json", text)
+    runs_root.mkdir(parents=True, exist_ok=True)
+    write_atomic(runs_root / "latest-status.json", text)
+    try:  # the slide-20 text is best effort: it never stops status.json
+        md = render_status_md(status, TEMPLATE_PATH.read_text(encoding="utf-8"), team,
+                              now.astimezone().strftime("%H:%M"))
+        write_atomic(run_dir / "status.md", md)
+        write_atomic(runs_root / "latest-status.md", md)
+        if export_path:
+            try:
+                Path(export_path).parent.mkdir(parents=True, exist_ok=True)
+                write_atomic(Path(export_path), md)
+            except OSError as exc:
+                print(f"status export failed: {exc}", file=sys.stderr)
+    except Exception as exc:
+        print(f"status.md failed: {type(exc).__name__}: {exc}", file=sys.stderr)
     return status
 
 
@@ -132,11 +303,17 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--interval", type=float, default=60)
     parser.add_argument("--runs-root", type=Path, default=None)
+    parser.add_argument("--team", default="ai-factory")
+    parser.add_argument("--export", type=Path, default=None)
     args = parser.parse_args(argv)
     runs_root = args.runs_root or args.run_dir.parent
+    try:
+        prices = load_settings(PROJECT_ROOT / "factory.toml").prices_per_mtok
+    except Exception:  # prices only turn tokens into dollars; free models cost 0 without them
+        prices = {}
     while True:
         try:
-            status = write_status(args.run_dir, runs_root)
+            status = write_status(args.run_dir, runs_root, args.team, args.export, prices)
         except Exception:  # e.g. a transient file lock; try again next interval
             status = {"verdict": None}
         if status["verdict"] is not None:

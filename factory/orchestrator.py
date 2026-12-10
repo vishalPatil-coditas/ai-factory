@@ -119,7 +119,10 @@ def _best_effort(log: RunLog, what: str, fn, *args):
 
 def _start_reporter(settings: Settings, run_dir: Path) -> subprocess.Popen:
     cmd = [sys.executable, "-m", "factory.reporter", str(run_dir),
-           "--interval", str(settings.status_interval_s), "--runs-root", str(settings.runs_root)]
+           "--interval", str(settings.status_interval_s), "--runs-root", str(settings.runs_root),
+           "--team", settings.team_name]
+    if settings.status_export_path:
+        cmd += ["--export", str(settings.status_export_path)]
     return subprocess.Popen(
         cmd, cwd=PROJECT_ROOT, env=child_env(settings, {}),
         stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.DEVNULL,

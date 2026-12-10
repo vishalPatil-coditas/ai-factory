@@ -661,3 +661,20 @@ def test_revision_adding_skip_marker_is_rejected(mini_repo, tmp_path):
     assert "skip/xfail" in rejected["reason"]
     assert "tests_revised" not in kinds(outcome)
     assert "pytest.mark.skip" not in (outcome.paths.repo / "tests" / "test_factory_mul.py").read_text(encoding="utf-8")
+
+
+def test_start_reporter_passes_status_settings(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    seen = []
+    monkeypatch.setattr(subprocess, "Popen", lambda cmd, *a, **kw: seen.append(cmd))
+    settings = settings_for(mini_repo, tmp_path).model_copy(
+        update={"status_interval_s": 42, "team_name": "agent-grid", "status_export_path": tmp_path / "x.md"})
+    orchestrator._start_reporter(settings, tmp_path / "run")
+    cmd = seen[0]
+    assert cmd[cmd.index("--interval") + 1] == "42"
+    assert cmd[cmd.index("--team") + 1] == "agent-grid"
+    assert cmd[cmd.index("--export") + 1] == str(tmp_path / "x.md")
+    plain = settings_for(mini_repo, tmp_path).model_copy(update={"status_export_path": None})
+    orchestrator._start_reporter(plain, tmp_path / "run")
+    assert "--export" not in seen[1]
