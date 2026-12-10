@@ -1,6 +1,25 @@
-> **Read [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUILD-GUIDE.md) first.** This file is the raw trial log; the guide is the distilled version.
+> **Read the "Saturday with v2" section of [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUILD-GUIDE.md) first.** Below, the v2 open questions and results come first; the rest of this file is the raw trial log (v1), kept for reference. It mentions the old trial commands and defaults.
 
 # Notes for Saturday
+
+## Open questions for the organisers (v2)
+
+The factory delivers in three places and exports the status as a file, because we do not know how the organisers collect either. Ask these and write the answers here. The full list for kickoff is section 7 of the guide.
+
+1. **How do they collect the code?** From a git URL, a local folder on our Mac, a zip, a merge into `main`? Today the factory leaves it as the run copy (`<runs folder>/<run id>/repo`), a local branch `factory/<run id>` in the repo we were given, and, with `--push`, a pushed branch of the same name. Answer: _open_.
+2. **How do they collect the status report?** A file they read, an HTTP call, a message, something else? How often, and exact format (slide 20 is marked "Draft")? Today it is `status.md` every 180 s in the run folder, `latest-status.md` in the runs folder, and a copy at `status_export_path` if set. Pushing it somewhere is a small sender to add on the day. Answer: _open_.
+3. **What are the free-model sources?** Endpoint, model names, keys, context sizes, rate limits, per team or shared. Needed to fill `litellm.yaml` (four aliases: `coder`, `planner`, `reviewer`, `cheap`). Answer: _open_.
+4. **Is changing a setting after the reveal "operating" or "editing code"?** (Budgets, a model name in `litellm.yaml`, the test command on a restart.) Answer: _open_.
+5. **Do hidden tests need a running server** (HTTP checks, a browser)? The factory only runs the repo's own test command. Answer: _open_.
+
+## v2 end-to-end results
+
+_To be filled in by Task 17: the practice runs on `11-ts-shipping`, `12-ts-cart-merge`, `01-pluck`, `02-between-query` and `05-multi-feature`, with verdict, hidden tests, loops, wall time and any problems found._
+
+---
+
+## Trial log (v1)
+
 
 `factory.toml` has `coder = "aider"` (the trial default). The code for the OpenHands coder is kept (`factory/coders/openhands_coder.py`, `openhands_worker.py`); only the adapter
 is unit-tested, the worker itself was not (it was exercised live on Windows only). Switch with `coder = "openhands"` or `--coder openhands`.

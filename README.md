@@ -1,61 +1,154 @@
 # ai-factory
 
-A **trial** software factory: a Python CLI that runs a 7-agent coding pipeline (analyst, planner, test writer, coder, verifier, reviewer, reporter) through one LiteLLM proxy on free open models, practised against the TinyDB repo. It is **not** the Buildathon submission. The team rebuilds a factory on site; what carries over is in [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUILD-GUIDE.md), which is the thing to read.
+A software factory for the AIFwd Buildathon (Saturday 12 Dec 2026). You give it a **problem statement** and a **repo**. It splits the problem into features, builds each one with its own tests, and leaves the result as commits. After you press Start nobody edits the code. It runs on free models only, through one LiteLLM proxy.
+
+Operating it on Saturday: read [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUILD-GUIDE.md), section "Saturday with v2". The design is in [docs/superpowers/specs/2026-12-10-buildathon-factory-v2-design.md](docs/superpowers/specs/2026-12-10-buildathon-factory-v2-design.md).
+
+## What a run does
+
+1. **Intake.** A git URL is cloned once into `workspace/<name>` (the pristine copy, never edited). A local path is used as is. The factory then works on a separate copy in the runs folder.
+2. **Stack.** It detects the language and test runner from the repo (Python/pytest, Node/Jest or Vitest, Java Maven or Gradle, Go, .NET, Rust, Ruby/RSpec). Each stack is a profile in `factory/stacks.py`. If detection fails it asks for the test command on the screen. Dependencies are installed and the existing tests run once as a baseline.
+3. **Analyst.** Reads the file tree, a symbol index and the rules files, and writes `CONTEXT.md`.
+4. **Manager.** Splits the problem into 1 to 8 ordered features. It may ask up to 5 questions; you answer them on the screen. Unanswered questions use the Manager's stated assumption after `question_timeout_s` (default 300 s).
+5. **Per feature**, in order, each on top of the last green commit:
+   - **Planner**: a plan of up to 6 tasks.
+   - **Test writer**: tests the coder can see, plus a **hold-out** file of edge-case tests the coder never sees. Both are checked to fail for the right reason before any code is written.
+   - **Coder** (Aider by default, OpenHands optional): edits source only. It may not touch tests or test config.
+   - **Verifier**: runs the test command and reads the **JUnit XML**. This is the only judge of green. No model decides pass or fail.
+   - Hold-out tests run once the visible tests are green; the coder only gets the names of the ones that fail.
+   - A **secrets scan** runs before every commit. A hit reverts the change.
+   - **Reviewer**: checks the diff against `checklists/standards.md` and `rules/`. It can reject once per feature, then green work ships.
+6. A feature that fails is reset to its last green commit and the next one continues. Failed or partial features get one retry at the end if budget remains.
+7. A **status report** (`status.md`, the shape on slide 20 of the organisers' deck) is rewritten every `status_interval_s` (default 180 s). Everything in it is computed from the run, never typed.
+
+Everything except the Verifier (reporter, reviewer, push, delivery, secrets tool, status export) is best-effort: if it fails, the failure is logged and the verdict does not change.
 
 ## Prerequisites
 
-- [uv](https://docs.astral.sh/uv/) and git. Python 3.12 (`uv python install 3.12`).
-- A Groq API key and an OpenRouter API key (both free tiers).
+- [uv](https://docs.astral.sh/uv/), git, Python 3.12 (`uv python install 3.12`).
+- Free-model API keys for the proxy (the trial used Groq and OpenRouter; see `.env.example`).
+- The toolchain of the language you will build in (for example Node for TypeScript, a JDK and Maven for Java). The factory installs the project's dependencies but not the language itself.
 
-## Setup
+## Setup (once per machine)
 
 ```
 uv python install 3.12
 uv tool install "litellm[proxy]"
 uv tool install --python 3.12 aider-chat
 uv sync
-cp .env.example .env        # then set GROQ_API_KEY and OPENROUTER_API_KEY in .env
-uv run factory setup        # clones TinyDB v4.9.0 into workspace/tinydb and runs its tests
+cp .env.example .env        # then put your keys in .env. Never commit it or paste it anywhere.
+uv run factory setup
 ```
 
-**Rotate the Groq and OpenRouter keys before reuse:** they were pasted into a chat. Keep `.env` out of git and never paste it anywhere.
+`factory setup` prepares the practice repos in `workspace/`: it clones TinyDB v4.9.0 and runs its tests, and it prepares `workspace/ts-shop`, the TypeScript practice repo used by the evals. It needs GitHub access, and Node for `ts-shop`.
+
+## Quick start
+
+Terminal 1, keep it running:
+
+```
+uv run factory proxy
+```
+
+Terminal 2, the control screen:
+
+```
+uv run factory ui
+```
+
+Open http://127.0.0.1:8765/. On **New run**: paste the problem statement (or load a `.md` file), enter the repo URL or local path, optionally a ref, stack and test command, then press **Start run**. The run page shows the status block, the features, the questions (type answers, press **Send answers**), a live event tail, and the buttons **Stop**, **Resume** and **Open report**. A run keeps going if you close the browser. Only one run at a time.
+
+The same thing from the command line:
+
+```
+uv run factory run --problem problem.md --repo https://github.com/org/project.git
+uv run factory run --problem problem.md --repo ../some-local-repo --ref main --no-questions
+uv run factory resume <run id>
+```
+
+`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. `resume` continues a stopped run from its last green commit with a fresh run budget.
 
 ## Commands
 
 ```
 uv run factory setup
 uv run factory proxy
-uv run factory run --request <request.md> [--coder openhands|aider] [--repo <path>]
-uv run factory eval [--only 01-pluck 02-between-query ...]
-uv run factory ui [--port 8765]
+uv run factory ui [--port 8765] [--host 127.0.0.1]
+uv run factory run --problem FILE [--repo URL_OR_PATH] [--ref REF] [--stack NAME]
+                   [--test-cmd "CMD"] [--coder openhands|aider] [--push]
+                   [--no-questions] [--run-id NAME] [--team NAME]
+uv run factory resume RUN_ID
+uv run factory eval [--only STEM ...]
 ```
 
-- `proxy` runs the LiteLLM proxy in the foreground on `127.0.0.1:4000`. **Keep it running in a second terminal** while you use `run` or `eval`.
-- `run` runs the pipeline on one feature request. `--coder` and `--repo` override `factory.toml` for that run only.
-- `eval` runs the requests in `evals/requests/`, copies in the hidden tests after each run and writes a results table.
-- `ui` serves a status page at `http://127.0.0.1:8765/`.
+| Command or flag | What it does |
+|---|---|
+| `proxy` | Runs the LiteLLM proxy in the foreground on `127.0.0.1:4000`. Keep it running while you use `run` or `eval`. |
+| `ui` | Serves the control screen. `--host 0.0.0.0` shows it to other laptops; it has no login, so use it only on a trusted network (the command warns you). |
+| `run` | Runs the whole flow on a problem statement. `--request` is an alias of `--problem`. Without `--repo` it uses `target_repo` from `factory.toml` (TinyDB). |
+| `--test-cmd` | Overrides the stack's test command. Put `{junit}` where the JUnit report path goes, for example `--test-cmd "npx vitest run --reporter=junit --outputFile={junit}"`. |
+| `--push` | Also push the result to the repo's URL (off by default). |
+| `--no-questions` | Do not wait for answers; use the Manager's assumptions. |
+| `--team` | Team name in the status report (default: `team_name` in `factory.toml`). |
+| `eval` | Runs the requests in `evals/requests/` and scores them with the hidden tests. Stems: `01-pluck`, `02-between-query`, `03-search-limit`, `04-read-only`, `05-multi-feature`, `11-ts-shipping`, `12-ts-cart-merge`. |
 
-## Where output goes
+`--coder`, `--stack`, `--test-cmd`, `--push`, `--no-questions` and `--team` apply to that run only; `factory.toml` is not changed.
 
-Run folders and reports go to a **sibling** folder `../factory-runs` (next to this repo), not inside it: `<run id>/` with `repo/`, `events.jsonl`, `status.json`, `report.md`; eval tables as `evals-<timestamp>.md`; `latest-status.json` for the UI. Override with the environment variable `FACTORY_RUNS_ROOT`. Other settings are in `factory.toml`.
+Exit codes of `run` and `resume`: `0` for `full_green` or `partial`, `2` for `no_progress` (nothing was delivered), `1` for anything else, `130` when you press Ctrl+C (the run stays resumable).
 
-## Model routing (`litellm.yaml`, proxy key `sk-factory-local`)
+## Where the results end up
 
-| Alias | Model | Fallback |
+Three places, so that any way the organisers collect the code finds it:
+
+1. **The run copy**: `<runs folder>/<run id>/repo`, at the last green commit, with the full commit trail. Commit messages start with `factory:` and name the feature (`f3/7 done: <title>`).
+2. **A local branch `factory/<run id>`** in the pristine repo (the clone in `workspace/`, or the local path you gave). It is updated after each finished feature. The branch you have checked out and its files are never touched. Check it out with `git -C <repo> checkout factory/<run id>`.
+3. **Pushed** to branch `factory/<run id>` on the original URL, only if you passed `--push` or ticked the push box. A failed push is logged and shown, never fatal.
+
+The runs folder is `../factory-runs` next to this repo (override with the environment variable `FACTORY_RUNS_ROOT`). A run folder holds:
+
+| File | Content |
+|---|---|
+| `repo/` | the run copy |
+| `report.md` | final report: verdict, features, delivery branch and sha, unresolved review points |
+| `status.md`, `status.json` | latest status report and the same data as JSON |
+| `events.jsonl` | every step, one JSON line each (no secret values) |
+| `state.json` | features and last green sha; what `resume` reads |
+| `questions.json`, `answers.json` | the Manager's questions and your answers |
+
+`<runs folder>/latest-status.md` always holds the newest status. If `status_export_path` is set in `factory.toml`, the status is also copied there on every update.
+
+## Models (`litellm.yaml`, proxy key `sk-factory-local`)
+
+Agents never call a provider directly; they use four aliases through the proxy. On Saturday, edit `litellm.yaml` to point them at the organisers' free models. Do not add aliases.
+
+| Alias | Used by | Trial model |
 |---|---|---|
-| `coder` | OpenRouter free `nvidia/nemotron-3-ultra-550b-a55b:free` | Groq `gpt-oss-120b` |
-| `planner` (also the test writer) | Groq `gpt-oss-120b` | OpenRouter Nemotron |
-| `reviewer` | Groq `qwen3.8-27b` | OpenRouter Nemotron |
-| `cheap` (analyst summary) | Groq `gpt-oss-20b` | OpenRouter Nemotron |
+| `coder` | Coder | OpenRouter free `nvidia/nemotron-3-ultra-550b-a55b:free`, fallback Groq `gpt-oss-120b` |
+| `planner` | Manager, planner, test writer | Groq `gpt-oss-120b`, fallback OpenRouter Nemotron |
+| `reviewer` | Reviewer | Groq `qwen3.8-27b`, fallback OpenRouter Nemotron |
+| `cheap` | Analyst summary | Groq `gpt-oss-20b`, fallback OpenRouter Nemotron |
 
-The default coder is `aider` (set in `factory.toml`). OpenHands is available with `--coder openhands`.
+## Settings
 
-## Exit codes of `factory run`
+`factory.toml`; an unknown key is an error. The ones you will touch on Saturday:
 
-- `0`: `full_green` or `partial`
-- `2`: `no_progress` (a warning is printed; nothing was delivered)
-- `1`: any other verdict (`baseline_red`, `error`) or a failure to start
+| Setting | Default | Meaning |
+|---|---|---|
+| `team_name` | `ai-factory` | Name in the status report |
+| `run_budget_s` | 10800 | Whole run, wall clock |
+| `feature_budget_s` | 2400 | One feature |
+| `status_interval_s` | 180 | How often `status.md` is rewritten |
+| `status_export_path` | unset | Also copy the status here |
+| `question_timeout_s` | 300 | How long to wait for answers |
+| `ask_questions` | true | false = never wait |
+| `push` | false | Push `factory/<run id>` to the repo URL |
+| `rules_dir` | `rules` | Folder of organiser rules, see [rules/README.md](rules/README.md) |
+| `stack` | `auto` | A profile name, or `auto` |
+| `test_cmd` | `[]` | Test command override, as a list of arguments |
+| `max_features` | 8 | Upper limit of features |
+| `coder` | `aider` | `aider` or `openhands` |
+| `coder_timeout_s` | 300 | One coder call |
 
-## Trial result
+## Trial result (before v2)
 
-4 requests, 29/29 hidden tests passed (3 `full_green`, 1 `partial` stopped by the 40-minute run budget). Details and lessons are in the Saturday guide; the raw trial log is in [NOTES-for-saturday.md](NOTES-for-saturday.md).
+On TinyDB the trial factory passed 29/29 hidden tests on 4 requests. Lessons are in the Saturday guide; the raw log is in [NOTES-for-saturday.md](NOTES-for-saturday.md).
