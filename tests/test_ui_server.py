@@ -107,6 +107,24 @@ def test_start_spawns_cli_with_flags(env):
     assert call_json(env.base, "/api/active")[1]["run_id"] == run_id
 
 
+def test_start_merge_and_deploy_become_cli_flags(env):
+    code, _ = start(env, push=True, merge=True, deploy=True)
+    assert code == 201
+    argv = env.spawn.calls[0][0]
+    assert "--push" in argv and "--merge" in argv and "--deploy" in argv
+
+
+def test_start_merge_without_deploy_and_prerequisite_errors_name_the_field(env):
+    assert start(env, push=True, merge=True)[0] == 201
+    argv = env.spawn.calls[0][0]
+    assert "--merge" in argv and "--deploy" not in argv
+    code, data = start(env, merge=True)
+    assert code == 400 and "merge needs push" in data["error"]
+    code, data = start(env, push=True, deploy=True)
+    assert code == 400 and "deploy needs merge" in data["error"]
+    assert len(env.spawn.calls) == 1
+
+
 def test_start_passes_dash_leading_free_text_as_one_argv_item(env):
     code, _ = start(env, test_cmd="-x pytest")
     assert code == 201
@@ -118,7 +136,8 @@ def test_start_passes_dash_leading_free_text_as_one_argv_item(env):
 def test_start_omits_optional_flags_by_default(env):
     start(env)
     argv = env.spawn.calls[0][0]
-    for flag in ("--ref", "--stack", "--test-cmd", "--coder", "--team", "--push", "--no-questions"):
+    for flag in ("--ref", "--stack", "--test-cmd", "--coder", "--team", "--push", "--merge", "--deploy",
+                 "--no-questions"):
         assert flag not in argv
 
 
@@ -136,6 +155,11 @@ def test_start_omits_optional_flags_by_default(env):
         {"coder": "gpt"},
         {"test_cmd": "pytest 'unclosed"},
         {"push": "yes"},
+        {"push": True, "merge": "yes"},
+        {"push": True, "merge": True, "deploy": 1},
+        {"merge": True},  # merge needs push
+        {"push": True, "deploy": True},  # deploy needs merge
+        {"deploy": True},
         {"ref": "a\nb"},
     ],
 )
@@ -449,6 +473,7 @@ def test_start_request_dataclass_defaults():
     req = StartRequest(problem="p", repo="r")
     assert (req.ref, req.stack, req.test_cmd, req.coder, req.push, req.team, req.no_questions) == (
         None, "auto", None, None, False, None, False)
+    assert (req.merge, req.deploy) == (False, False)
 
 
 def test_jobmanager_start_directly_raises(env):

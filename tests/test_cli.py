@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 from factory import cli
+from factory.config import Settings
 from factory.cli import parse_env_file
 
 
@@ -118,16 +119,18 @@ def test_run_flags_reach_run_problem(monkeypatch, tmp_path):
     url = "https://github.com/acme/shop.git"
     assert cli.main([
         "run", "--problem", "p.md", "--repo", url, "--ref", "v2", "--stack", "node-jest", "--test-cmd",
-        'npm test -- --reporters "jest-junit"', "--coder", "aider", "--push", "--no-questions", "--run-id", "mine",
-        "--team", "team-z",
+        'npm test -- --reporters "jest-junit"', "--coder", "aider", "--push", "--merge", "--deploy", "--no-questions",
+        "--run-id", "mine", "--team", "team-z",
     ]) == 0
     s = seen["settings"]
     assert seen["problem"] == Path("p.md") and seen["repo"] == url  # a URL is passed through untouched
     assert seen["kw"] == {"ref": "v2", "run_id": "mine", "overrides": {
         "coder": "aider", "stack": "node-jest", "test_cmd": ["npm", "test", "--", "--reporters", "jest-junit"],
-        "push": True, "ask_questions": False, "team_name": "team-z"}}  # saved so `factory resume` re-applies them
+        "push": True, "merge": True, "deploy": True, "ask_questions": False,
+        "team_name": "team-z"}}  # saved so `factory resume` re-applies them
     assert s.stack == "node-jest" and s.test_cmd == ["npm", "test", "--", "--reporters", "jest-junit"]
     assert s.coder == "aider" and s.push is True and s.ask_questions is False and s.team_name == "team-z"
+    assert s.merge is True and s.deploy is True
 
 
 def test_run_defaults_leave_settings_alone(monkeypatch, tmp_path):
@@ -137,6 +140,7 @@ def test_run_defaults_leave_settings_alone(monkeypatch, tmp_path):
     assert cli.main(["run", "--request", "req.md"]) == 0  # --request is an alias of --problem
     s = seen["settings"]
     assert s.push is False and s.ask_questions is True and s.stack == "auto" and s.test_cmd == []
+    assert s.merge is False and s.deploy is False
     assert seen["kw"] == {"ref": None, "run_id": None, "overrides": {}}
 
 
@@ -348,3 +352,24 @@ def test_guarded_error_text_hides_repo_credentials(capsys):
     assert cli._guarded(boom) == 1
     err = capsys.readouterr().err
     assert "s3cret" not in err and "bob" not in err and "https://example.com/a/b.git" in err
+
+
+def test_merge_and_deploy_need_their_prerequisites(monkeypatch, tmp_path, capsys):
+    ran = []
+    monkeypatch.setattr(cli, "run_problem", lambda *a, **kw: ran.append(1) or _outcome(tmp_path, "full_green"))
+    assert cli.main(["run", "--problem", "p.md", "--merge"]) == 2
+    assert "--merge needs --push" in capsys.readouterr().err
+    assert cli.main(["run", "--problem", "p.md", "--push", "--deploy"]) == 2
+    assert "--deploy needs --merge" in capsys.readouterr().err
+    assert cli.main(["run", "--problem", "p.md", "--deploy"]) == 2
+    assert ran == []
+    assert cli.main(["run", "--problem", "p.md", "--push", "--merge"]) == 0 and len(ran) == 1
+
+
+def test_merge_is_allowed_when_push_is_already_on_in_factory_toml(monkeypatch, tmp_path):
+    seen = {}
+    monkeypatch.setattr(cli, "load_settings", lambda path: Settings(push=True))
+    monkeypatch.setattr(cli, "run_problem", lambda problem, repo, settings, **kw: (
+        seen.update(settings=settings, kw=kw), _outcome(tmp_path, "full_green"))[1])
+    assert cli.main(["run", "--problem", "p.md", "--merge"]) == 0
+    assert seen["settings"].merge is True and seen["kw"]["overrides"] == {"merge": True}

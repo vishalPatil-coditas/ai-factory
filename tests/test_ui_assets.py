@@ -3,6 +3,8 @@
 import re
 from pathlib import Path
 
+import pytest
+
 UI = Path(__file__).resolve().parent.parent / "ui"
 FILES = ("index.html", "app.js", "app.css")
 
@@ -71,8 +73,22 @@ def test_new_run_form_fields_and_stack_list():
     for name in ("python-pytest", "node-jest", "node-vitest", "java-maven", "java-gradle", "go", "dotnet",
                  "rust-cargo", "ruby-rspec"):
         assert f'"{name}"' in js, name
-    for field in ("problem", "repo", "ref", "stack", "test_cmd", "coder", "push", "team", "no_questions"):
+    for field in ("problem", "repo", "ref", "stack", "test_cmd", "coder", "push", "merge", "deploy", "team",
+                  "no_questions"):
         assert field in js, field
+    assert "Merge when checks pass" in js and "Deploy after merge" in js
+
+
+def test_merge_and_deploy_checkboxes_depend_on_their_prerequisites():
+    js = read("app.js")
+    assert "merge.checked = false" in js and "deploy.checked = false" in js
+    assert "merge.disabled = !push.checked" in js and "deploy.disabled = !merge.checked" in js
+
+
+def test_run_view_shows_the_delivery_lines_with_safe_links():
+    js = read("app.js")
+    assert "run.delivery" in js and "function deliveryLines" in js
+    assert 'protocol !== "https:"' in js  # a link is only made for an https url
 
 
 def test_polled_lists_are_not_rerendered_when_unchanged():
@@ -99,3 +115,38 @@ def test_questions_empty_state_uses_unique_sentinel():
     js = read("app.js")
     assert 'shownQuestions !== ""' not in js and 'shownQuestions = ""' not in js
     assert "NO_QUESTIONS" in js
+
+
+def test_js_delivery_lines_match_the_python_ones():
+    """app.js mirrors reporter.delivery_lines; run the JS one under node on the same inputs (skipped without node)."""
+    import json
+    import shutil
+    import subprocess
+
+    from factory.reporter import delivery_lines
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    js = read("app.js")
+    source = js[js.index("function deliveryLines"):js.index("function safeLink")]
+    url = "https://github.com/acme/shop/pull/12"
+    infos = [
+        {"build": None, "pr": None, "pr_review": None, "checks": None, "merge": None, "deploy": None},
+        {"build": {"status": "passed", "cmd": ["npm", "run", "build"]}, "pr": {"ok": True, "number": 12, "url": url, "draft": True},
+         "pr_review": {"ok": True}, "checks": {"result": "passed", "failed": []},
+         "merge": {"ok": True, "sha": "abcdef1234"}, "deploy": {"ok": True, "url": "https://x/run/1"}},
+        {"build": {"status": "not_checked", "cmd": []}, "pr": {"ok": False, "skipped": True, "reason": "push failed"},
+         "pr_review": {"ok": False, "error": "HTTP 422"}, "checks": {"result": "failed", "failed": ["ci", "lint"]},
+         "merge": {"ok": False, "blocked": ["a", "b"]}, "deploy": {"ok": False, "reason": "not merged"}},
+        {"build": {"status": "failed", "cmd": ["mvn", "package"]}, "pr": {"ok": False, "error": "HTTP 401"},
+         "pr_review": None, "checks": {"result": "timeout"}, "merge": {"ok": False, "reason": "no pull request"},
+         "deploy": {"ok": False, "conclusion": "failure"}},
+        {"build": None, "pr": {"ok": True, "number": 4, "url": "", "draft": False}, "pr_review": None, "checks": {"result": "none"},
+         "merge": {"ok": True}, "deploy": None},
+    ]
+    script = source + "\nconst infos = " + json.dumps(infos) + ";\n" + (
+        "console.log(JSON.stringify(infos.map((i) => deliveryLines(i).map((l) => "
+        "l.text + (l.url || l.alt ? ' ' + (l.url || l.alt) : '') + (l.suffix || '')))));")
+    result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60, check=True)
+    assert json.loads(result.stdout) == [delivery_lines(i) for i in infos]

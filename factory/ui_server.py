@@ -63,6 +63,8 @@ class StartRequest:
     push: bool = False
     team: str | None = None
     no_questions: bool = False
+    merge: bool = False
+    deploy: bool = False
 
 
 def _one_line(name: str, value, limit: int, *, required: bool = False) -> str | None:
@@ -107,10 +109,15 @@ def validate(req: StartRequest) -> StartRequest:
                 shlex.split(test_cmd)
             except ValueError as exc:
                 raise ValueError(f"test_cmd is not valid: {exc}") from None
-    for name in ("push", "no_questions"):
+    for name in ("push", "no_questions", "merge", "deploy"):
         if not isinstance(getattr(req, name), bool):
             raise ValueError(f"{name} must be true or false")
-    return StartRequest(req.problem, repo, ref, req.stack, test_cmd, req.coder, req.push, team, req.no_questions)
+    if req.merge and not req.push:
+        raise ValueError("merge needs push")
+    if req.deploy and not req.merge:
+        raise ValueError("deploy needs merge")
+    return StartRequest(req.problem, repo, ref, req.stack, test_cmd, req.coder, req.push, team, req.no_questions,
+                        req.merge, req.deploy)
 
 
 def _slug(text: str, limit: int = 30) -> str:
@@ -285,6 +292,10 @@ class JobManager:
                 argv += ["--stack", req.stack]
             if req.push:
                 argv.append("--push")
+            if req.merge:
+                argv.append("--merge")
+            if req.deploy:
+                argv.append("--deploy")
             if req.no_questions:
                 argv.append("--no-questions")
             self._launch(run_id, argv, "wb")

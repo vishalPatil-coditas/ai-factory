@@ -163,6 +163,8 @@ function viewNew() {
     h("option", { value: "", text: "default" }), CODERS.map((c) => h("option", { value: c, text: c })));
   const team = h("input", { id: "f-team", type: "text", name: "team", autocomplete: "off", placeholder: "Team name (optional)" });
   const push = h("input", { id: "f-push", type: "checkbox", name: "push" });
+  const merge = h("input", { id: "f-merge", type: "checkbox", name: "merge", disabled: true });
+  const deploy = h("input", { id: "f-deploy", type: "checkbox", name: "deploy", disabled: true });
   const noQuestions = h("input", { id: "f-noq", type: "checkbox", name: "no_questions" });
   const submit = h("button", { class: "btn btn-cta", type: "submit", text: "Start run" });
 
@@ -180,17 +182,34 @@ function viewNew() {
       h("label", { class: "check" }, push,
         h("span", {}, "Push the delivery branch to the repo",
           h("small", { text: "Off by default. Nothing leaves this machine unless you tick it." }))),
+      h("label", { class: "check" }, merge,
+        h("span", {}, "Merge when checks pass",
+          h("small", { text: "Needs push. Squash-merges the pull request only if every gate and the repo's checks pass." }))),
+      h("label", { class: "check" }, deploy,
+        h("span", {}, "Deploy after merge",
+          h("small", { text: "Needs merge. Runs the repo's deploy workflow on the merged code." }))),
       h("label", { class: "check" }, noQuestions,
         h("span", {}, "Skip questions",
           h("small", { text: "The Manager uses its default assumptions instead of asking." })))),
     h("div", { class: "form-actions" }, submit,
       h("span", { class: "hint", text: "One run at a time. The run keeps going if you close this page." })));
 
+  // merge needs push, deploy needs merge: a ticked dependent is cleared when its prerequisite is unticked
+  const syncShip = () => {
+    if (!push.checked) merge.checked = false;
+    if (!merge.checked) deploy.checked = false;
+    merge.disabled = !push.checked;
+    deploy.disabled = !merge.checked;
+  };
+  push.addEventListener("change", syncShip);
+  merge.addEventListener("change", syncShip);
+
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     errorSlot.replaceChildren();
+    syncShip();
     const body = { problem: problem.value, repo: repo.value, stack: stack.value, push: push.checked,
-      no_questions: noQuestions.checked };
+      merge: merge.checked, deploy: deploy.checked, no_questions: noQuestions.checked };
     for (const [key, el] of [["ref", ref], ["test_cmd", testCmd], ["coder", coder], ["team", team]]) {
       if (el.value.trim()) body[key] = el.value.trim();
     }
@@ -327,6 +346,7 @@ function viewRun(id) {
 
   const statusPre = h("pre", { class: "status-block", text: "Waiting for the first status report..." });
   const humanEl = h("p", { class: "hint", text: "" });
+  const deliveryEl = h("div", { class: "hint", "aria-label": "Delivery" });
   const featureList = h("ul", { class: "feature-list" });
   const featureCount = h("span", { class: "hint" });
   const branchCard = h("section", { class: "card", hidden: true });
@@ -353,7 +373,7 @@ function viewRun(id) {
       tile("Commits", commitsEl, null), tile("Tokens", tokensEl, tokensSub)),
     h("div", { class: "cols" },
       h("div", { class: "stack" },
-        h("section", { class: "card" }, h("h2", { text: "Status report" }), statusPre, humanEl),
+        h("section", { class: "card" }, h("h2", { text: "Status report" }), statusPre, humanEl, deliveryEl),
         h("section", { class: "card" }, h("h2", {}, "Features", featureCount), featureList)),
       h("div", { class: "stack" },
         h("section", { class: "card" }, h("h2", { text: "Questions" }), questionsBody,
@@ -567,6 +587,7 @@ function viewRun(id) {
       ? "$" + run.cost_usd.toFixed(2) + " - " + (run.llm_calls || 0) + " model calls" : "";
 
     humanEl.textContent = humanInputText(run.human_input);
+    deliveryEl.replaceChildren(...deliveryNodes(run.delivery));
     stuckSlot.replaceChildren(run.stuck_on && run.stuck_on !== "nothing"
       ? alertBox("warning", h("strong", { text: "Stuck on: " }), run.stuck_on) : null);
     if (st.statusMd !== null) statusPre.textContent = st.statusMd;
@@ -690,4 +711,48 @@ function humanInputText(info) {
   let text = done.length ? done.join(", ") : (defaulted ? "no answers or resumes" : "none");
   if (defaulted) text += "; " + plural(defaulted, "question") + " used " + (defaulted === 1 ? "its" : "their") + " default assumption";
   return "Human input: " + text;
+}
+
+/* The delivery end of a run (build check, pull request, checks, merge, deploy); mirrors delivery_lines in reporter.py.
+   Each line is { text, url?, alt?, suffix? }; an https url is shown as a link after the text. */
+function deliveryLines(info) {
+  if (!info) return [];
+  const { build, pr, pr_review: review, checks, merge, deploy } = info;
+  const lines = [];
+  if (!build) lines.push({ text: "Build: not run" });
+  else if (build.status === "not_checked" || !build.status) lines.push({ text: "Build: not checked" });
+  else lines.push({ text: "Build: " + build.status + " (" + (build.cmd || []).join(" ") + ")" });
+  if (!pr) lines.push({ text: "PR: none" });
+  else if (pr.skipped) lines.push({ text: "PR: skipped (" + (pr.reason || "no reason given") + ")" });
+  else if (pr.ok) lines.push({ text: "PR:", url: pr.url || "", alt: "#" + pr.number, suffix: pr.draft ? " (draft)" : "" });
+  else lines.push({ text: "PR: failed (" + (pr.error || "unknown error") + ")" });
+  if (!review) lines.push({ text: "Review comment: not posted" });
+  else lines.push({ text: review.ok ? "Review comment: posted" : "Review comment: failed (" + (review.error || "") + ")" });
+  if (!checks) lines.push({ text: "Checks: not checked" });
+  else {
+    const failed = checks.failed || [];
+    lines.push({ text: "Checks: " + (checks.result || "unknown") + (checks.result === "failed" && failed.length ? " (" + failed.join(", ") + ")" : "") });
+  }
+  if (!merge) lines.push({ text: "Merge: off" });
+  else if (merge.ok) lines.push({ text: ("Merge: merged " + String(merge.sha || "").slice(0, 7)).trim() });
+  else lines.push({ text: "Merge: not merged: " + ((merge.blocked && merge.blocked.length ? merge.blocked.join("; ") : "") || merge.reason || merge.error || merge.conclusion || "unknown reason") });
+  if (!deploy) lines.push({ text: "Deploy: off" });
+  else if (deploy.ok) lines.push({ text: "Deploy: success", url: deploy.url || "" });
+  else lines.push({ text: "Deploy: failed: " + (deploy.reason || deploy.error || deploy.conclusion || "unknown reason") });
+  return lines;
+}
+
+function safeLink(url, label) {
+  try {
+    if (new URL(url).protocol !== "https:") return null;
+  } catch (err) { return null; }
+  return h("a", { href: url, target: "_blank", rel: "noopener noreferrer", text: label || url });
+}
+
+function deliveryNodes(info) {
+  if (!info || !Object.values(info).some((step) => step)) return [];  // nothing delivered yet: show nothing
+  return deliveryLines(info).map((line) => {
+    const target = line.url ? (safeLink(line.url) || line.url) : line.alt;
+    return h("div", {}, line.text, target ? " " : "", target || "", line.suffix || "");
+  });
 }

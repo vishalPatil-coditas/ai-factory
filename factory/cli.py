@@ -224,11 +224,21 @@ def cmd_run(args: argparse.Namespace) -> int:
         overrides["test_cmd"] = split_command(args.test_cmd)
     if args.push:
         overrides["push"] = True
+    if args.merge:
+        overrides["merge"] = True
+    if args.deploy:
+        overrides["deploy"] = True
     if args.no_questions:
         overrides["ask_questions"] = False
     if args.team:
         overrides["team_name"] = args.team
     apply_overrides(settings, overrides)
+    if settings.merge and not settings.push:
+        print("error: --merge needs --push (the PR to merge only exists once the branch is pushed)", file=sys.stderr)
+        return 2
+    if settings.deploy and not settings.merge:
+        print("error: --deploy needs --merge (a deploy runs on the merged code)", file=sys.stderr)
+        return 2
     source = args.repo or str(settings.target_repo)
     if not is_url(source):
         source = str(Path(source).resolve())  # a relative path means the cwd
@@ -301,6 +311,10 @@ def _main(argv: list[str] | None) -> int:
     run.add_argument("--test-cmd", help='test command, e.g. "npm test"; use {junit} for the JUnit report path')
     run.add_argument("--coder", choices=["openhands", "aider"], help="override the coder for this run")
     run.add_argument("--push", action="store_true", help="push factory/<run_id> to the repo URL after each feature")
+    run.add_argument("--merge", action="store_true",
+                     help="merge the PR when every gate and the repo's checks pass; needs --push")
+    run.add_argument("--deploy", action="store_true",
+                     help="run the repo's deploy workflow after the merge; needs --merge")
     run.add_argument("--no-questions", action="store_true", help="do not wait for answers; use the assumptions")
     run.add_argument("--run-id", help="name of the run folder (default: timestamp and problem file name)")
     run.add_argument("--team", help="team name for the status report")
