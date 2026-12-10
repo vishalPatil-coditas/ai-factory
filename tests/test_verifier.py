@@ -1,11 +1,13 @@
 import shutil
 import subprocess
 import sys
+import time
 from pathlib import Path
 
 from factory import verifier, workspace
 import pytest
 
+from factory.proc import ProcessOutcome
 from factory.stacks import BUILTIN, with_test_cmd
 from factory.verifier import (
     TestResult,
@@ -472,12 +474,12 @@ def test_run_tests_resolves_argv0_with_which(tmp_path, monkeypatch):
         seen.setdefault("which", []).append(cmd)
         return "C:/fake/bin/npx.CMD"
 
-    def fake_run(cmd, **kwargs):
-        seen["cmd"], seen["cwd"] = cmd, kwargs.get("cwd")
-        return subprocess.CompletedProcess(cmd, 0, "", "")
+    def fake_run(cmd, env, timeout, cwd=None):
+        seen["cmd"], seen["cwd"] = cmd, cwd
+        return ProcessOutcome(0, "", False)
 
     monkeypatch.setattr(shutil, "which", fake_which)
-    monkeypatch.setattr(verifier.subprocess, "run", fake_run)
+    monkeypatch.setattr(verifier, "run_with_timeout", fake_run)
     result = run_tests(tmp_path, JEST, tmp_path / "junit.xml", 60)
     assert seen["cmd"][0] == "C:/fake/bin/npx.CMD"
     assert seen["cmd"][1:3] == ["jest", "--ci"]
@@ -493,8 +495,8 @@ def test_run_tests_resolves_relative_argv0_against_repo(tmp_path, monkeypatch):
         return cmd
 
     monkeypatch.setattr(shutil, "which", fake_which)
-    monkeypatch.setattr(verifier.subprocess, "run", lambda cmd, **kw: seen.update(cmd=cmd)
-                        or subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(verifier, "run_with_timeout", lambda cmd, **kw: seen.update(cmd=cmd)
+                        or ProcessOutcome(0, "", False))
     run_tests(tmp_path, _fake_profile("./bin/tool", "test"), tmp_path / "junit.xml", 60)
     assert Path(seen["which"]) == tmp_path / "bin" / "tool"
     assert Path(seen["cmd"][0]) == tmp_path / "bin" / "tool"
@@ -504,8 +506,8 @@ def test_run_tests_resolves_relative_argv0_against_repo(tmp_path, monkeypatch):
 def test_run_tests_finds_gradlew_bat_in_repo_on_windows(tmp_path, monkeypatch):
     (tmp_path / "gradlew.bat").write_text("@exit /b 0\r\n", encoding="utf-8")
     seen = {}
-    monkeypatch.setattr(verifier.subprocess, "run", lambda cmd, **kw: seen.update(cmd=cmd)
-                        or subprocess.CompletedProcess(cmd, 0, "", ""))
+    monkeypatch.setattr(verifier, "run_with_timeout", lambda cmd, **kw: seen.update(cmd=cmd)
+                        or ProcessOutcome(0, "", False))
     run_tests(tmp_path, BUILTIN["java-gradle"], tmp_path / "junit.xml", 60)  # tokens: gradlew.bat cleanTest test
     assert Path(seen["cmd"][0]) == tmp_path / "gradlew.bat"
 
@@ -513,6 +515,36 @@ def test_run_tests_finds_gradlew_bat_in_repo_on_windows(tmp_path, monkeypatch):
 def test_run_tests_unresolvable_argv0_falls_back_to_raw_token(tmp_path):
     result = run_tests(tmp_path, _fake_profile("definitely-not-a-real-command-xyz"), tmp_path / "j.xml", 60)
     assert result.crashed and "definitely-not-a-real-command-xyz" in result.output
+
+
+def test_run_tests_timeout_kills_grandchild_and_returns_crashed(tmp_path):
+    # a shim (npx, mvn, gradlew.bat) whose child keeps the pipes open must not hang past the timeout
+    script = tmp_path / "shim.py"
+    script.write_text(
+        "import subprocess, sys, time\n"
+        "subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)'])\n"
+        "print('started', flush=True)\n"
+        "time.sleep(60)\n",
+        encoding="utf-8",
+    )
+    profile = _fake_profile("{python}", str(script))
+    start = time.monotonic()
+    result = run_tests(tmp_path, profile, tmp_path / "junit.xml", 3)
+    assert time.monotonic() - start < 20
+    assert result.crashed and not result.all_green
+    assert "[verifier] test command timed out after 3s" in result.output
+    assert "started" in result.output
+
+
+def test_run_tests_child_env_strips_api_keys(tmp_path, monkeypatch):
+    monkeypatch.setenv("SOME_API_KEY", "secret-value")
+    script = tmp_path / "env_check.py"
+    script.write_text(
+        "import os\nprint('KEY=' + os.environ.get('SOME_API_KEY', 'absent'))\nraise SystemExit(2)\n",
+        encoding="utf-8",
+    )
+    result = run_tests(tmp_path, _fake_profile("{python}", str(script)), tmp_path / "junit.xml", 60)
+    assert "KEY=absent" in result.output
 
 
 def test_empty_exit_code_is_empty_not_crash(tmp_path):

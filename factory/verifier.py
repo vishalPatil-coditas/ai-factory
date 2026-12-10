@@ -17,6 +17,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from factory.errors import FactoryError
+from factory.proc import run_with_timeout
 from factory.stacks import (
     BUILTIN,
     StackProfile,
@@ -253,29 +254,17 @@ def run_tests(
     env = _child_env()
     env.update(render_env(profile.test_env, junit_path, junit_path.parent, python))
     try:
-        proc = subprocess.run(
-            cmd,
-            cwd=repo,
-            capture_output=True,
-            text=True,
-            encoding="utf-8",
-            errors="replace",
-            timeout=timeout_s,
-            check=False,
-            env=env,
-        )
-    except subprocess.TimeoutExpired as exc:
-        partial = exc.stdout or ""
-        if isinstance(partial, bytes):
-            partial = partial.decode("utf-8", errors="replace")
-        return _crash(f"{partial}\n[verifier] test command timed out after {timeout_s}s")
+        outcome = run_with_timeout(cmd, env=env, timeout=timeout_s, cwd=repo)
     except OSError as exc:
         return _crash(f"[verifier] cannot run test command {cmd}: {exc}")
+    if outcome.timed_out:
+        return _crash(f"{outcome.output}\n[verifier] test command timed out after {timeout_s}s")
 
-    output = _tail((proc.stdout or "") + (proc.stderr or ""))
-    if proc.returncode in profile.empty_exit_codes:
+    output = _tail(outcome.output)
+    returncode = outcome.returncode
+    if returncode in profile.empty_exit_codes:
         return TestResult(set(), set(), False, output, empty=True)
-    if proc.returncode not in profile.ok_exit_codes:
+    if returncode not in profile.ok_exit_codes:
         return TestResult(set(), set(), True, output)
     reports = sorted(repo.glob(profile.junit_glob)) if profile.junit_glob else [junit_path]
     reports = [r for r in reports if r.is_file() and r.stat().st_size > 0]
@@ -286,7 +275,7 @@ def run_tests(
     except (ET.ParseError, OSError):
         return TestResult(set(), set(), True, output)
     # a non-zero exit means the runner saw failures; if junit shows none, the report is not to be trusted
-    if proc.returncode != 0 and not failed:
+    if returncode != 0 and not failed:
         return TestResult(passed, failed, True, output, failures)
     return TestResult(passed, failed, False, output, failures, empty=not passed and not failed)
 

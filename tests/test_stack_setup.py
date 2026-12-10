@@ -1,0 +1,267 @@
+import json
+import sys
+from pathlib import Path
+
+import pytest
+
+from factory import stack_setup
+from factory.config import Settings
+from factory.events import RunLog
+from factory.schemas import Question
+from factory.stack_setup import (
+    StackResolution,
+    StackUnknown,
+    exclude_artifacts,
+    install,
+    resolve_stack,
+    try_profile,
+)
+from factory.stacks import BUILTIN, StackProfile
+from factory.workspace import changed_files, head
+from tests.fakes import FakeLLM
+
+PYTEST = BUILTIN["python-pytest"]
+
+_PASS_SCRIPT = (
+    "import sys\n"
+    "open(sys.argv[1], 'w').write('<testsuite><testcase classname=\"C\" name=\"ok\"/></testsuite>')\n"
+)
+_FAIL_RUN_SCRIPT = "raise SystemExit(2)\n"  # crashes: not an ok exit code, no report
+
+
+def _fake(name: str = "fake", *, script: str = _PASS_SCRIPT, install_cmds=None, detect=None) -> StackProfile:
+    return StackProfile(
+        name=name,
+        detect=detect or ["marker.txt"],
+        install_cmds=install_cmds or [],
+        test_cmd=["{python}", "-c", script, "{junit}"],
+        test_globs=["test_*"],
+        test_dirs=["tests"],
+        skip_pattern="skip",
+        right_reason=["Error"],
+        test_decl="def test_",
+        source_exts=[".py"],
+    )
+
+
+def _settings(**kw) -> Settings:
+    return Settings(install_timeout_s=60, test_timeout_s=60, json_retries=1, **kw)
+
+
+def _no_ask(question: Question) -> str | None:
+    raise AssertionError(f"unexpected question: {question.question}")
+
+
+@pytest.fixture
+def env(tmp_path):
+    run_dir = tmp_path / "run"
+    run_dir.mkdir()
+    return run_dir, RunLog(run_dir / "events.jsonl")
+
+
+def _events(log: RunLog, kind: str) -> list[dict]:
+    return [e for e in log.read() if e["kind"] == kind]
+
+
+def _profile_json(profile: StackProfile) -> str:
+    return profile.model_dump_json()
+
+
+def test_override_used(mini_repo, env):
+    run_dir, log = env
+    res = resolve_stack(mini_repo, _settings(stack="python-pytest"), FakeLLM({}), log, run_dir, _no_ask)
+    assert isinstance(res, StackResolution)
+    assert res.source == "override" and res.profile.name == "python-pytest"
+    assert len(res.baseline.passed) == 2 and not res.baseline.crashed
+
+
+def test_test_cmd_override_applied(mini_repo, env):
+    run_dir, log = env
+    cmd = ["{python}", "-c", _PASS_SCRIPT, "{junit}"]
+    res = resolve_stack(mini_repo, _settings(test_cmd=cmd), FakeLLM({}), log, run_dir, _no_ask)
+    assert res.source == "override"
+    assert res.profile.test_cmd == cmd
+    assert res.baseline.passed == {"C::ok"}
+    ev = _events(log, "stack")[0]
+    assert ev["agent"] == "stack" and ev["source"] == "override"
+
+
+def test_detected_python_on_mini_repo(mini_repo, env):
+    run_dir, log = env
+    res = resolve_stack(mini_repo, _settings(), FakeLLM({}), log, run_dir, _no_ask)
+    assert res.source == "detected" and res.profile.name == "python-pytest"
+    assert len(res.baseline.passed) == 2
+    ev = _events(log, "stack")[0]
+    assert ev["name"] == "python-pytest" and ev["source"] == "detected"
+    assert ev["baseline"]["passed"] == 2 and ev["baseline"]["crashed"] is False
+    assert _events(log, "stack_try")[0]["ok"] is True
+
+
+def test_first_failing_profile_falls_through_to_next(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    bad, good = _fake("bad", script=_FAIL_RUN_SCRIPT), _fake("good")
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [bad, good])
+    res = resolve_stack(mini_repo, _settings(), FakeLLM({}), log, run_dir, _no_ask)
+    assert res.source == "detected" and res.profile.name == "good"
+    tries = _events(log, "stack_try")
+    assert [(t["name"], t["ok"]) for t in tries] == [("bad", False), ("good", True)]
+    assert tries[0]["reason"]
+
+
+def test_llm_profile_accepted_after_retry(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    llm = FakeLLM({"stack": [_profile_json(_fake("llm-bad", script=_FAIL_RUN_SCRIPT)), _profile_json(_fake("llm-good"))]})
+    seen_prompts = []
+    original = llm.complete
+
+    def spy(alias, messages, agent):
+        seen_prompts.append((alias, messages[0]["content"]))
+        return original(alias, messages, agent)
+
+    llm.complete = spy
+    res = resolve_stack(mini_repo, _settings(), llm, log, run_dir, _no_ask)
+    assert res.source == "llm" and res.profile.name == "llm-good"
+    assert [a for a, _ in seen_prompts] == ["planner", "planner"]
+    assert "calc.py" in seen_prompts[0][1]  # the file list is in the prompt
+    assert "{junit}" in seen_prompts[0][1] and "{{" not in seen_prompts[0][1]
+    assert "rejected" in seen_prompts[1][1].lower()  # the rejection reason is fed back
+
+
+def test_question_answer_used(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    llm = FakeLLM({"stack": ["not json", "still not json"]})
+    asked = []
+    script = run_dir / "runner.py"
+    script.write_text(_PASS_SCRIPT, encoding="utf-8")
+
+    def ask(question: Question) -> str | None:
+        asked.append(question)
+        return f"{Path(sys.executable).as_posix()} {script.as_posix()} {{junit}}"
+
+    res = resolve_stack(mini_repo, _settings(), llm, log, run_dir, ask)
+    assert res.source == "answer"
+    assert res.baseline.passed == {"C::ok"}
+    assert len(asked) == 1 and asked[0].id == "stack" and asked[0].blocking
+    assert "{junit}" in asked[0].question and asked[0].default_assumption == ""
+
+
+def test_all_fail_raises_stack_unknown(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [_fake("bad", script=_FAIL_RUN_SCRIPT)])
+    llm = FakeLLM({"stack": ["nope", "nope"]})
+    with pytest.raises(StackUnknown):
+        resolve_stack(mini_repo, _settings(), llm, log, run_dir, lambda q: None)
+    with pytest.raises(StackUnknown):  # an empty answer is no answer
+        resolve_stack(mini_repo, _settings(), FakeLLM({"stack": ["nope", "nope"]}), log, run_dir, lambda q: "  ")
+
+
+def test_zero_test_repo_empty_baseline_accepted(mini_repo, env):
+    run_dir, log = env
+    for p in (mini_repo / "tests").glob("*.py"):
+        p.unlink()
+    res = resolve_stack(mini_repo, _settings(), FakeLLM({}), log, run_dir, _no_ask)
+    assert res.source == "detected"
+    assert res.baseline.empty and not res.baseline.crashed
+    assert _events(log, "stack")[0]["baseline"]["empty"] is True
+
+
+def test_install_excludes_artifacts_from_git(mini_repo):
+    profile = BUILTIN["node-jest"]
+    base = head(mini_repo)
+    (mini_repo / "node_modules").mkdir()
+    (mini_repo / "node_modules" / "x.js").write_text("1", encoding="utf-8")
+    assert "node_modules/x.js" in changed_files(mini_repo, base)
+    exclude_artifacts(mini_repo, profile)
+    exclude_artifacts(mini_repo, profile)  # idempotent
+    assert "node_modules/x.js" not in changed_files(mini_repo, base)
+    text = (mini_repo / ".git" / "info" / "exclude").read_text(encoding="utf-8")
+    assert text.splitlines().count("node_modules/") == 1
+
+
+def test_install_failure_rejects_profile(mini_repo, env, tmp_path):
+    run_dir, _ = env
+    failing = _fake(install_cmds=[[sys.executable, "-c", "print('boom-output'); raise SystemExit(3)"]])
+    ok, output = install(mini_repo, failing, 60)
+    assert not ok and "boom-output" in output
+    result, reason = try_profile(mini_repo, failing, run_dir, _settings())
+    assert result is None and "install" in reason.lower()
+
+
+def test_install_runs_commands_in_order_in_repo(mini_repo):
+    profile = _fake(install_cmds=[
+        [sys.executable, "-c", "open('one.txt','w').write('1')"],
+        [sys.executable, "-c", "import os; assert os.path.exists('one.txt'); open('two.txt','w').write('2')"],
+    ])
+    ok, _ = install(mini_repo, profile, 60)
+    assert ok and (mini_repo / "two.txt").exists()
+
+
+def test_install_timeout_kills_tree_and_fails(mini_repo):
+    sleeper = "import subprocess, sys, time; subprocess.Popen([sys.executable, '-c', 'import time; time.sleep(60)']); time.sleep(60)"
+    import time
+    start = time.monotonic()
+    ok, output = install(mini_repo, _fake(install_cmds=[[sys.executable, "-c", sleeper]]), 3)
+    assert time.monotonic() - start < 25
+    assert not ok and "timed out after 3s" in output
+
+
+def test_try_profile_rejects_crashed_baseline(mini_repo, env):
+    run_dir, _ = env
+    result, reason = try_profile(mini_repo, _fake(script=_FAIL_RUN_SCRIPT), run_dir, _settings())
+    assert result is None and "crash" in reason.lower()
+
+
+def test_python_venv_fallback_on_import_error(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    marker = run_dir / "venv-created"
+    script = (
+        "import os, sys\n"
+        f"if not os.path.exists({str(marker)!r}):\n"
+        "    print('ModuleNotFoundError: No module named dep'); raise SystemExit(2)\n"
+        "open(sys.argv[1], 'w').write('<testsuite><testcase classname=\"C\" name=\"ok\"/></testsuite>')\n"
+    )
+    profile = _fake("python-pytest", script=script)
+    created = []
+
+    def fake_create(repo, venv_dir, timeout_s):
+        created.append(venv_dir)
+        marker.write_text("x", encoding="utf-8")
+        return sys.executable, ""
+
+    monkeypatch.setattr(stack_setup, "_create_venv", fake_create)
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [profile])
+    res = resolve_stack(mini_repo, _settings(), FakeLLM({}), log, run_dir, _no_ask)
+    assert len(created) == 1 and created[0] == run_dir / ".venv"
+    assert res.source == "detected" and res.baseline.passed == {"C::ok"}
+    assert "{python}" not in res.profile.test_cmd and sys.executable in res.profile.test_cmd
+
+
+def test_python_venv_not_attempted_for_other_crashes(mini_repo, env, monkeypatch):
+    run_dir, _ = env
+    monkeypatch.setattr(stack_setup, "_create_venv", lambda *a: pytest.fail("venv must not be created"))
+    result, _ = try_profile(mini_repo, _fake("python-pytest", script=_FAIL_RUN_SCRIPT), run_dir, _settings())
+    assert result is None
+
+
+def test_python_venv_attempted_once_even_if_still_crashing(mini_repo, env, monkeypatch):
+    run_dir, _ = env
+    script = "print('ImportError: nope'); raise SystemExit(2)\n"
+    calls = []
+    monkeypatch.setattr(stack_setup, "_create_venv", lambda *a: calls.append(a) or (sys.executable, ""))
+    result, reason = try_profile(mini_repo, _fake("python-pytest", script=script), run_dir, _settings())
+    assert result is None and len(calls) == 1
+
+
+def test_manifest_contents_in_llm_prompt(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    (mini_repo / "package.json").write_text(json.dumps({"name": "x" * 10, "pad": "y" * 6000}), encoding="utf-8")
+    prompts = []
+    llm = FakeLLM({"stack": [_profile_json(_fake("llm-good"))]})
+    original = llm.complete
+    llm.complete = lambda alias, messages, agent: prompts.append(messages[0]["content"]) or original(alias, messages, agent)
+    resolve_stack(mini_repo, _settings(), llm, log, run_dir, _no_ask)
+    assert '"name": "xxxxxxxxxx"' in prompts[0]
+    assert "y" * 4500 not in prompts[0]  # truncated to 4k chars

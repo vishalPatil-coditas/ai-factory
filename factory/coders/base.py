@@ -1,14 +1,12 @@
 """Coder adapter interface, the coder prompt, and subprocess helpers."""
 
 import os
-import signal
-import subprocess
-import sys
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
 
 from factory.config import Settings
+from factory.proc import ProcessOutcome, kill_tree as _kill_tree, run_with_timeout  # noqa: F401  (re-exported)
 from factory.prompts import load
 from factory.schemas import Plan, Task
 
@@ -44,49 +42,3 @@ def child_env(settings: Settings, extra: dict[str, str]) -> dict[str, str]:
     env = {k: v for k, v in os.environ.items() if k != "GROQ_API_KEY" and not k.upper().endswith("_API_KEY")}
     env.update(extra)
     return env
-
-
-@dataclass
-class ProcessOutcome:
-    returncode: int | None  # None when the process was killed on timeout
-    output: str  # stdout and stderr, interleaved
-    timed_out: bool
-
-
-def _kill_tree(proc: subprocess.Popen) -> None:
-    if sys.platform == "win32":
-        subprocess.run(
-            ["taskkill", "/T", "/F", "/PID", str(proc.pid)], capture_output=True, check=False
-        )
-    else:
-        try:
-            os.killpg(proc.pid, signal.SIGKILL)
-        except OSError:
-            pass
-    proc.kill()
-
-
-def run_with_timeout(cmd: list[str], env: dict[str, str], timeout: float, cwd: Path | None = None) -> ProcessOutcome:
-    """Run `cmd`; on timeout kill the whole process tree so no orphan is left behind."""
-    proc = subprocess.Popen(
-        cmd,
-        cwd=cwd,
-        env=env,
-        stdin=subprocess.DEVNULL,
-        stdout=subprocess.PIPE,
-        stderr=subprocess.STDOUT,
-        text=True,
-        encoding="utf-8",
-        errors="replace",
-        start_new_session=sys.platform != "win32",
-    )
-    try:
-        output, _ = proc.communicate(timeout=timeout)
-    except subprocess.TimeoutExpired:
-        _kill_tree(proc)
-        try:
-            output, _ = proc.communicate(timeout=10)
-        except subprocess.TimeoutExpired:
-            output = ""
-        return ProcessOutcome(returncode=None, output=output or "", timed_out=True)
-    return ProcessOutcome(returncode=proc.returncode, output=output or "", timed_out=False)

@@ -1,0 +1,21 @@
+You set up the test run for a repository in any language. Describe how to install its dependencies and how to run its tests so that a JUnit XML report is written.
+
+Rules:
+- "name" is a short label for the stack, e.g. "go" or "php-phpunit".
+- "detect" lists root-level glob patterns that identify this stack, e.g. ["composer.json"].
+- "install_cmds" is a list of commands, each one a list of argv tokens (no shell syntax, no pipes, no "&&"). Use an empty list when nothing needs installing. Commands must be non-interactive.
+- "test_cmd" is one argv token list that runs the whole test suite once and exits. It must write a JUnit XML report. Use the token "{{junit}}" for the report file path the factory chooses, and "{{junit_dir}}" for its folder; use "{{python}}" for a Python interpreter. If the runner picks its own report location, set "junit_glob" to a repo-relative glob that finds the report files instead.
+- "ok_exit_codes" are the exit codes that still produce a valid report (usually [0, 1]); "empty_exit_codes" are exit codes that mean "no tests found".
+- "test_globs", "test_dirs", "protected_files": how to recognise test files, test folders and runner config files that must not be edited.
+- "skip_pattern" is a regex matching a line that disables a test (skip, ignore, xfail). "test_decl" is a regex matching one test declaration per line. "right_reason" is a list of regexes matching failure messages that mean "the feature is missing". "source_exts" lists source file extensions.
+- "excludes" lists build output paths to ignore in git, e.g. ["target/", "node_modules/"].
+- Base your answer only on the files and manifests below. Do not invent tools the repository does not use.
+
+{feedback}Files in the repository (first entries):
+{files}
+
+Manifest files at the repository root:
+{manifests}
+
+Respond with JSON matching this schema:
+{schema}
