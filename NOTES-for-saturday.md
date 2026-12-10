@@ -1,7 +1,9 @@
+> **Read [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUILD-GUIDE.md) first.** This file is the raw trial log; the guide is the distilled version.
+
 # Notes for Saturday
 
-`factory.toml` has `coder = "aider"` (the trial default). The code for the OpenHands coder is kept and unit-tested
-(`factory/coders/openhands_coder.py`, `openhands_worker.py`); switch with `coder = "openhands"`.
+`factory.toml` has `coder = "aider"` (the trial default). The code for the OpenHands coder is kept (`factory/coders/openhands_coder.py`, `openhands_worker.py`); only the adapter
+is unit-tested, the worker itself was not (it was exercised live on Windows only). Switch with `coder = "openhands"` or `--coder openhands`.
 
 Models: `coder` -> OpenRouter free Nemotron (needs `OPENROUTER_API_KEY` in `.env`); `planner`, `reviewer`, `cheap` -> Groq free; LiteLLM falls back across the two providers (coder -> Groq gpt-oss-120b, others -> OpenRouter Nemotron).
 
@@ -33,7 +35,8 @@ the `Table.pluck` task. No file was changed. The blocker is the model quota, not
 curl -LsSf https://astral.sh/uv/install.sh | sh
 uv python install 3.12
 uv sync
-# 2. proxy (needs GROQ_API_KEY in .env; copy .env.example first). Keep it running in a second terminal.
+# 2. proxy: create .env first, with GROQ_API_KEY and OPENROUTER_API_KEY. Keep it running in a second terminal.
+cp .env.example .env   # then edit .env
 uv tool install "litellm[proxy]"
 uv run factory proxy
 # 3. in another terminal: clone and test TinyDB v4.9.0
@@ -44,7 +47,7 @@ uv run python -c "from pathlib import Path; from factory.config import load_sett
 
 Expected: `CoderResult(ok=True, timed_out=False, ...)` and `tinydb/table.py` in the diff stat. On macOS the terminal tool
 uses tmux if installed (`brew install tmux`), otherwise a subprocess backend. If it fails, `tail` of the log is in the printed
-`log_tail` and in `runs_root/oh-mac/events.jsonl`. The `runs_root` default is a Windows path; edit it in `factory.toml` first.
+`log_tail` and in `runs_root/oh-mac/events.jsonl`. `runs_root` now defaults to a sibling `../factory-runs` folder (override with `FACTORY_RUNS_ROOT`), so no edit is needed on the Mac.
 
 ## Trial observations
 
@@ -56,3 +59,20 @@ First real end-to-end run (Table.pluck smoke request, coder = aider, run `202612
 - The coder (aider via the OpenRouter free Nemotron alias) made exactly 1 coder call and edited `tinydb/table.py` correctly on the first loop (aider reported 10k tokens sent, 1.5k received). Coder tokens go straight through the proxy and are not logged as `llm_call` events, so the report's token total and the status page undercount them.
 - OpenRouter free tier is limited to 50 requests/day; one run used a small fraction, but several fix loops with multi-task plans will add up. The planner only needs a request that touches a single file for this to stay cheap.
 - On Windows the reporter subprocess shows up as two processes (the venv python launcher plus the real python child), so it is stopped with a process-tree kill (`taskkill /T`).
+
+## Eval results (4 requests, 29/29 hidden tests)
+
+Free models: coder = OpenRouter free Nemotron 3 Ultra via Aider; other agents = Groq free `gpt-oss-120b` / `qwen3.8-27b`.
+Sources: `factory-runs/evals-20261210-001829.md` (01), `factory-runs/evals-20261210-072803.md` (02-04).
+
+| Request | Verdict | Hidden tests | Loops | Wall time |
+|---|---|---|---|---|
+| 01-pluck | full_green | 7/7 | 2 | 23 min |
+| 02-between-query | full_green | 7/7 | 5 | 9 min |
+| 03-search-limit | full_green | 8/8 | 2 | 9 min |
+| 04-read-only | partial | 7/7 | 3 | 44 min |
+
+- The Reviewer, not the Coder, was the bottleneck: green by loop 1-2 everywhere; extra loops were Reviewer rejections (4 on 02). 04 was stopped by the 40-minute run budget (`partial`) with all hidden tests passing.
+- The right-reason check caught broken Test Writer tests live on 01 (`MemoryStorage` instance vs class) and the repair worked.
+- Free-model Coder latency up to about 5 min per call (04: 6 of 16 calls hit the 300 s timeout). Free providers can hang (504s).
+- Fix wave after the first evals (38d798c..2216db2): sibling `runs_root` + `FACTORY_RUNS_ROOT`, proxy bound to 127.0.0.1, reviewer/revision errors non-fatal, 20k reviewer diff cap with marker, `run_budget_s = 2400`, `test/` and `testing/` protected, `coder_timeout_s = 300` and `test_timeout_s = 600`, unknown settings keys rejected, Aider tokens logged, `factory run` exit 2 on `no_progress` plus `--repo`, `OPENHANDS_*` worker limits, mid-run revision acceptance guards.
