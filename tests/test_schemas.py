@@ -54,3 +54,63 @@ def test_review_result_and_test_files():
     with pytest.raises(ValidationError):
         TestFiles(files=[])
     assert TestFiles(files=[TestFile(path="tests/test_a.py", content="x")]).files[0].path
+
+
+def _feat(id_: str, **over) -> dict:
+    return {
+        "id": id_,
+        "title": "t",
+        "description": "d",
+        "acceptance_criteria": ["c"],
+        **over,
+    }
+
+
+def test_feature_id_must_match_pattern():
+    from factory.schemas import Feature
+
+    with pytest.raises(ValidationError):
+        Feature(**_feat("feature-1"))
+    assert Feature(**_feat("f12")).id == "f12"
+
+
+def test_feature_needs_acceptance_criteria():
+    from factory.schemas import Feature
+
+    with pytest.raises(ValidationError):
+        Feature(**_feat("f1", acceptance_criteria=[]))
+
+
+def test_feature_title_max_60():
+    from factory.schemas import Feature
+
+    with pytest.raises(ValidationError):
+        Feature(**_feat("f1", title="x" * 61))
+
+
+def test_manager_plan_unique_ids_and_ordering():
+    from factory.schemas import ManagerPlan
+
+    ok = ManagerPlan(
+        summary="s",
+        features=[_feat("f1"), _feat("f2", depends_on=["f1"])],
+    )
+    assert len(ok.features) == 2
+    with pytest.raises(ValidationError):
+        ManagerPlan(summary="s", features=[_feat("f1"), _feat("f1")])
+    with pytest.raises(ValidationError):
+        ManagerPlan(summary="s", features=[_feat("f1", depends_on=["f1"])])
+    with pytest.raises(ValidationError):
+        ManagerPlan(summary="s", features=[_feat("f1", depends_on=["f9"])])
+    q = {"id": "q1", "question": "?", "default_assumption": "x"}
+    with pytest.raises(ValidationError):
+        ManagerPlan(summary="s", features=[_feat("f1")], questions=[q, q])
+
+
+def test_manager_plan_limits():
+    from factory.schemas import ManagerPlan
+
+    with pytest.raises(ValidationError):
+        ManagerPlan(summary="s", features=[])
+    with pytest.raises(ValidationError):
+        ManagerPlan(summary="s", features=[_feat(f"f{i}") for i in range(1, 10)])

@@ -2,7 +2,7 @@
 
 import re
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 _DRIVE = re.compile(r"^[A-Za-z]:")
 
@@ -51,3 +51,44 @@ class TestFiles(BaseModel):
     __test__ = False
 
     files: list[TestFile] = Field(min_length=1)
+
+
+class Feature(BaseModel):
+    id: str = Field(pattern=r"^f\d+$")
+    title: str = Field(max_length=60)
+    description: str
+    acceptance_criteria: list[str] = Field(min_length=1)
+    contract: list[str] = []
+    depends_on: list[str] = []
+
+
+class Question(BaseModel):
+    id: str
+    question: str
+    default_assumption: str
+    blocking: bool = False
+
+
+class ManagerPlan(BaseModel):
+    summary: str
+    features: list[Feature] = Field(min_length=1, max_length=8)
+    questions: list[Question] = Field(default_factory=list, max_length=5)
+    assumptions: list[str] = []
+
+    @model_validator(mode="after")
+    def _check_structure(self) -> "ManagerPlan":
+        feature_ids = [f.id for f in self.features]
+        if len(feature_ids) != len(set(feature_ids)):
+            raise ValueError("feature ids must be unique")
+        question_ids = [q.id for q in self.questions]
+        if len(question_ids) != len(set(question_ids)):
+            raise ValueError("question ids must be unique")
+        seen: set[str] = set()
+        for feature in self.features:
+            unknown = [d for d in feature.depends_on if d not in seen]
+            if unknown:
+                raise ValueError(
+                    f"feature {feature.id} depends_on must name earlier features only: {unknown}"
+                )
+            seen.add(feature.id)
+        return self
