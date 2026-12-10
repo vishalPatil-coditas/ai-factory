@@ -557,7 +557,8 @@ def test_sunset_component_docs_go_to_the_coder_by_plan_words(mini_repo, tmp_path
     assert out.status == "done"
     names = [p.name for p in coder.read_files]
     assert names[0] == "RULES.md"
-    assert names[1:] == ["page.md", "date-picker.md", "button.md", "card.md", "dialog.md"]  # plan order, max 5
+    # exact component names (Button) first, then plain words in plan order; max 5
+    assert names[1:] == ["button.md", "page.md", "date-picker.md", "card.md", "dialog.md"]
     assert "badge.md" not in names
     [logged] = [e for e in events(fc) if e["kind"] == "sunset_docs"]
     assert logged["files"] == names[1:]

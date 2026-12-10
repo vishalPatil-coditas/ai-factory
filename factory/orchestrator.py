@@ -293,15 +293,21 @@ def sunset_docs(repo: Path, plan: Plan) -> list[Path]:
         return []
     text = "\n".join([plan.summary, *plan.acceptance_criteria, *plan.test_plan,
                       *(f"{t.description} {' '.join(t.files)}" for t in plan.tasks)])
-    found: list[tuple[int, Path]] = []
+    found: list[tuple[int, int, Path]] = []
     for doc in sorted(folder.glob("*.md")):
-        words = [re.escape(w) for w in re.split(r"[-_\s]+", doc.stem) if w]
-        if not words:
+        parts = [w for w in re.split(r"[-_\s]+", doc.stem) if w]
+        if not parts:
             continue
-        match = re.search(r"\b" + "[\\s_-]?".join(words) + r"s?\b", text, re.IGNORECASE)
+        # an exact component name (DataTable, <Page, date-picker) ranks before a plain word ("the page")
+        exact = re.search(r"\b(?:" + re.escape("".join(w.capitalize() for w in parts)) + "|"
+                          + re.escape(doc.stem) + r")s?\b", text)
+        if exact and not (exact.group(0)[0].isupper() or "-" in exact.group(0)):
+            exact = None  # a lowercase one-word hit ("the page") is only a loose match
+        loose = re.search(r"\b" + "[\\s_-]?".join(re.escape(w) for w in parts) + r"s?\b", text, re.IGNORECASE)
+        match = exact or loose
         if match:
-            found.append((match.start(), doc))
-    return [doc for _, doc in sorted(found, key=lambda f: (f[0], f[1].name))[:SUNSET_DOCS_MAX]]
+            found.append((0 if exact else 1, match.start(), doc))
+    return [doc for _, _, doc in sorted(found, key=lambda f: (f[0], f[1], f[2].name))[:SUNSET_DOCS_MAX]]
 
 
 def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, total: int,
