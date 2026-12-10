@@ -275,11 +275,12 @@ class JobManager:
             problem_file = inbox / f"{run_id}.md"
             problem_file.write_text(req.problem, encoding="utf-8", newline="\n")
             argv = [sys.executable, "-m", "factory.cli", "run", "--problem", str(problem_file),
-                    "--repo", req.repo, "--run-id", run_id]
+                    f"--repo={req.repo}", "--run-id", run_id]
+            # `--flag=value` keeps a free-text value that starts with "-" from being read as a flag.
             for flag, value in (("--ref", req.ref), ("--test-cmd", req.test_cmd), ("--coder", req.coder),
                                 ("--team", req.team)):
                 if value:
-                    argv += [flag, value]
+                    argv.append(f"{flag}={value}")
             if req.stack != "auto":
                 argv += ["--stack", req.stack]
             if req.push:

@@ -18,7 +18,7 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 
 from factory.errors import FactoryError
-from factory.proc import run_with_timeout
+from factory.proc import is_secret_env_name, run_with_timeout
 from factory.stacks import (
     BUILTIN,
     StackProfile,
@@ -68,7 +68,7 @@ class TestResult:
 
 
 def _child_env() -> dict[str, str]:
-    return {k: v for k, v in os.environ.items() if not k.upper().endswith("_API_KEY")}
+    return {k: v for k, v in os.environ.items() if not is_secret_env_name(k)}
 
 
 def _tail(text: str, limit: int = OUTPUT_TAIL_CHARS) -> str:

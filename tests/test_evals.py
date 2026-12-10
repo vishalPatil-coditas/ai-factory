@@ -373,9 +373,25 @@ def test_eval_rows_have_features(mini_repo, tmp_path, monkeypatch):
 def test_a_spec_repo_is_resolved_against_the_project_root(mini_repo, tmp_path, monkeypatch):
     _one_request(tmp_path, monkeypatch)
     (tmp_path / "evals" / "requests" / "01-a.toml").write_text('repo = "workspace/ts-shop"\n', encoding="utf-8")
-    settings = Settings(runs_root=tmp_path / "runs root", target_repo=mini_repo)
+    settings = Settings(runs_root=tmp_path / "runs root", target_repo=mini_repo, workspace_root=tmp_path / "workspace")
     seen = []
     monkeypatch.setattr(evals, "run_problem", lambda problem, repo, settings, **kw: (
         seen.append(repo), finished_run(mini_repo, tmp_path, run_id=kw["run_id"])[0])[1])
     run_evals(settings)
     assert Path(seen[0]) == tmp_path / "workspace" / "ts-shop"
+
+
+def test_a_workspace_spec_repo_resolves_against_workspace_root(tmp_path):
+    settings = Settings(workspace_root=tmp_path / "custom ws")
+    spec = EvalSpec(repo="workspace/ts-shop")
+    assert Path(evals._repo_source(spec, settings)) == tmp_path / "custom ws" / "ts-shop"
+
+
+def test_loops_sum_across_attempts_of_a_feature():
+    events = [
+        {"kind": "loop_start", "feature": "f1"}, {"kind": "coder", "feature": "f1", "loop": 1},
+        {"kind": "coder", "feature": "f1", "loop": 2},
+        {"kind": "loop_start", "feature": "f1"}, {"kind": "coder", "feature": "f1", "loop": 1},
+        {"kind": "coder", "feature": "f2", "loop": 1},
+    ]
+    assert evals._loops(events) == 4

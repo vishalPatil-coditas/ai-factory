@@ -43,6 +43,17 @@ def test_child_env_strips_keys(monkeypatch):
     assert env["LLM_MODEL"] == "m"
 
 
+def test_child_env_scrubs_token_and_secret_names(monkeypatch):
+    from factory.verifier import _child_env
+
+    for name in ("GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "db_password", "my_secret_value"):
+        monkeypatch.setenv(name, "leak")
+    monkeypatch.setenv("PATH_KEEP", "yes")
+    for env in (child_env(Settings(), {"LLM_API_KEY": "sk-factory-local"}), _child_env()):
+        assert not {"GH_TOKEN", "AWS_SECRET_ACCESS_KEY", "db_password", "my_secret_value"} & set(env)
+        assert env["PATH_KEEP"] == "yes"
+
+
 def test_get_coder_selects(tmp_path):
     log = RunLog(tmp_path / "events.jsonl")
     assert isinstance(get_coder(Settings(coder="openhands"), log), OpenHandsCoder)

@@ -102,13 +102,17 @@ def _rate_limited(events: list[dict]) -> bool:
 
 
 def _loops(events: list[dict]) -> int:
-    """Fix loops over the whole run: the highest loop number of each feature, summed."""
-    per_feature: dict[object, int] = {}
+    """Fix loops over the whole run: per feature, the highest loop of each attempt, summed over attempts.
+    Each attempt of a feature starts with a `loop_start` event and numbers its loops from 1 again."""
+    total = 0
+    current: dict[object, int] = {}  # feature -> highest loop of its current attempt
     for e in events:
-        if isinstance(e.get("loop"), int):
-            key = e.get("feature")
-            per_feature[key] = max(per_feature.get(key, 0), e["loop"])
-    return sum(per_feature.values())
+        key = e.get("feature")
+        if e.get("kind") == "loop_start":
+            total += current.pop(key, 0)
+        elif isinstance(e.get("loop"), int):
+            current[key] = max(current.get(key, 0), e["loop"])
+    return total + sum(current.values())
 
 
 def _feature_counts(features: list[FeatureState]) -> tuple[int, int]:
@@ -262,11 +266,15 @@ def _scoring_profile(run_dir: Path, repo: Path, settings: Settings) -> StackProf
 
 
 def _repo_source(spec: EvalSpec, settings: Settings) -> str:
-    """The spec's repo (a relative path is relative to the project root), else `settings.target_repo`."""
+    """The spec's repo, else `settings.target_repo`. `workspace/...` resolves under `settings.workspace_root`;
+    other relative paths are relative to the project root."""
     if spec.repo is None:
         return str(settings.target_repo)
     if is_url(spec.repo) or Path(spec.repo).is_absolute():
         return spec.repo
+    parts = Path(spec.repo).parts
+    if parts and parts[0] == "workspace":
+        return str(Path(settings.workspace_root, *parts[1:]))
     return str(EVALS_DIR.parent / spec.repo)
 
 

@@ -6,7 +6,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from factory.config import Settings
-from factory.proc import ProcessOutcome, kill_tree as _kill_tree, run_with_timeout  # noqa: F401  (re-exported)
+from factory.proc import ProcessOutcome, is_secret_env_name, kill_tree as _kill_tree, run_with_timeout  # noqa: F401
 from factory.prompts import load
 from factory.schemas import Plan, Task
 
@@ -49,6 +49,6 @@ def coder_prompt(task: Task, plan: Plan, feedback: str | None, read_files: list[
 
 def child_env(settings: Settings, extra: dict[str, str]) -> dict[str, str]:
     """Environment for child processes: no API keys inherited, only what `extra` adds."""
-    env = {k: v for k, v in os.environ.items() if k != "GROQ_API_KEY" and not k.upper().endswith("_API_KEY")}
+    env = {k: v for k, v in os.environ.items() if k != "GROQ_API_KEY" and not is_secret_env_name(k)}
     env.update(extra)
     return env

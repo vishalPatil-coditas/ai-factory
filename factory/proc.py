@@ -13,6 +13,12 @@ from dataclasses import dataclass
 from pathlib import Path
 
 
+def is_secret_env_name(name: str) -> bool:
+    """Env names never passed to child processes: API keys, tokens, secrets and passwords."""
+    upper = name.upper()
+    return upper.endswith(("_API_KEY", "_TOKEN")) or "SECRET" in upper or "PASSWORD" in upper
+
+
 @dataclass
 class ProcessOutcome:
     returncode: int | None  # None when the process was killed on timeout

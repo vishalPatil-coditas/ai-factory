@@ -87,13 +87,13 @@ def test_start_spawns_cli_with_flags(env):
     inbox = env.settings.runs_root / "_inbox" / f"{run_id}.md"
     assert inbox.read_text(encoding="utf-8") == "Build a todo app\nwith tags"
     assert argv[argv.index("--problem") + 1] == str(inbox)
-    assert argv[argv.index("--repo") + 1] == "https://example.com/r.git"
+    assert "--repo=https://example.com/r.git" in argv
     assert argv[argv.index("--run-id") + 1] == run_id
-    assert argv[argv.index("--ref") + 1] == "main"
+    assert "--ref=main" in argv
     assert argv[argv.index("--stack") + 1] == "python-pytest"
-    assert argv[argv.index("--test-cmd") + 1] == "pytest -q"
-    assert argv[argv.index("--coder") + 1] == "aider"
-    assert argv[argv.index("--team") + 1] == "blue"
+    assert "--test-cmd=pytest -q" in argv
+    assert "--coder=aider" in argv
+    assert "--team=blue" in argv
     assert "--push" in argv and "--no-questions" in argv
     assert kwargs["cwd"] == env.root
     assert kwargs["stdout"].name == str(env.settings.runs_root / f"{run_id}.console.log")
@@ -105,6 +105,14 @@ def test_start_spawns_cli_with_flags(env):
     active = json.loads((env.settings.runs_root / "active.json").read_text(encoding="utf-8"))
     assert active["run_id"] == run_id and active["pid"] == os.getpid()
     assert call_json(env.base, "/api/active")[1]["run_id"] == run_id
+
+
+def test_start_passes_dash_leading_free_text_as_one_argv_item(env):
+    code, _ = start(env, test_cmd="-x pytest")
+    assert code == 201
+    argv, _ = env.spawn.calls[0]
+    assert "--test-cmd=-x pytest" in argv
+    assert "--test-cmd" not in argv
 
 
 def test_start_omits_optional_flags_by_default(env):
