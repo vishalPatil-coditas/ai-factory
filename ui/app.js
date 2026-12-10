@@ -238,6 +238,7 @@ function viewRuns() {
     h("p", { class: "lede", text: "Newest first. Click a run to open it." })),
     h("a", { class: "btn btn-primary", href: "#/new", text: "New run" })), body);
   let alive = true;
+  let shown = null; // what the list currently shows; an unchanged list is not re-rendered, so keyboard focus stays put
   addCleanup(() => { alive = false; });
 
   async function load() {
@@ -245,6 +246,9 @@ function viewRuns() {
       const [res] = await Promise.all([api("GET", "/api/runs"), refreshActive()]);
       if (!alive) return;
       if (!res.ok || !Array.isArray(res.data)) throw new Error(errorText(res));
+      const key = JSON.stringify([res.data, activeRun && activeRun.run_id]);
+      if (key === shown) return;
+      shown = key;
       body.replaceChildren(res.data.length ? runsTable(res.data) : h("div", { class: "card empty-state" },
         h("h2", { text: "No runs yet" }), h("p", { text: "Start one from the New run page." })));
     } catch (err) {
@@ -397,6 +401,7 @@ function viewRun(id) {
 
   /* questions: one card per question, kept between polls so typed answers survive */
   const qCards = new Map();
+  let shownQuestions = null; // ids of the cards currently in the panel; the panel is only re-ordered when they change
   function qCard(qid) {
     let card = qCards.get(qid);
     if (card) return card;
@@ -424,7 +429,10 @@ function viewRun(id) {
     const ids = asked.map((q) => q.id);
     for (const oid of openIds) if (!ids.includes(oid)) ids.push(oid);
     if (!ids.length) {
-      questionsBody.replaceChildren(h("p", { class: "empty", text: "The Manager has not asked any questions." }));
+      if (shownQuestions !== "") {
+        questionsBody.replaceChildren(h("p", { class: "empty", text: "The Manager has not asked any questions." }));
+        shownQuestions = "";
+      }
       sendBtn.hidden = true;
       return;
     }
@@ -447,7 +455,11 @@ function viewRun(id) {
       if (answered) card.answered.textContent = "Answer: " + answers[qid];
       nodes.push(card.root);
     }
-    questionsBody.replaceChildren(...nodes);
+    const order = ids.join("\n");
+    if (order !== shownQuestions) { // re-attaching a card would drop focus from a textarea being typed in
+      questionsBody.replaceChildren(...nodes);
+      shownQuestions = order;
+    }
     sendBtn.hidden = !anyOpen;
     updateCountdowns();
   }

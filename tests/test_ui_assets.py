@@ -73,3 +73,14 @@ def test_new_run_form_fields_and_stack_list():
         assert f'"{name}"' in js, name
     for field in ("problem", "repo", "ref", "stack", "test_cmd", "coder", "push", "team", "no_questions"):
         assert field in js, field
+
+
+def test_polled_lists_are_not_rerendered_when_unchanged():
+    """Re-attaching nodes every poll drops keyboard focus; the answer panel and runs list must skip unchanged renders."""
+    js = read("app.js")
+    assert "shownQuestions" in js and "order !== shownQuestions" in js
+    assert "key === shown" in js
+    # questionsBody is only rebuilt behind the guard (the empty message and the card list), never bare
+    for m in re.finditer(r"questionsBody\.replaceChildren", js):
+        before = js[max(0, m.start() - 160):m.start()]
+        assert "shownQuestions" in before, "questionsBody.replaceChildren must sit behind the shownQuestions guard"
