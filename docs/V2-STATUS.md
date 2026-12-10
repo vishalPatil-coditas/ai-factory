@@ -34,7 +34,7 @@ Build log (every review result, every ruling and every deferred finding): [docs/
 | 14 | Control screen front end (`ui/`) | merged |
 | 15a | Eval assets: TypeScript practice repo `evals/repos/ts-shop`, TS requests 11/12, 3-feature TinyDB problem 05, validator | merged |
 | 15b | Eval scoring for any stack, `factory setup` for ts-shop | to do (needs 11) |
-| 16 | Docs: README, Saturday guide, `rules/README.md` | in progress; branch `v2-t16` |
+| 16 | Docs: README, Saturday guide, `rules/README.md` | merged (re-check the Resume text after 11 merges) |
 | 17 | End-to-end runs on free models | to do |
 
 The latest full suite on the merged branch passed: 499 tests (before Tasks 14 and 9+10 merged; a new run is due).
