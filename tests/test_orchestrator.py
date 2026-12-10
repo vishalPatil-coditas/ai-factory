@@ -914,3 +914,119 @@ def test_holdout_wrong_reason_is_repaired(mini_repo, tmp_path):
     wrong = [e for e in events(fc) if e["kind"] == "tests_wrong_reason"]
     assert len(wrong) == 1 and any("holdout" in t for t in wrong[0]["tests"])
     assert (out.holdout_passed, out.holdout_total) == (1, 1)
+
+
+# --- review fix round 1 ------------------------------------------------------------------
+
+
+def test_reverted_manifest_change_reinstalls_at_reset_sha(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    calls: list[tuple[str, bool]] = []
+
+    def fake_install(repo, profile, timeout_s):
+        calls.append((head(repo), (repo / "requirements.txt").exists()))
+        return True, "installed"
+
+    monkeypatch.setattr(orchestrator, "install", fake_install)
+
+    def dep_and_regression(repo):  # declares a dependency, then breaks an old test: reverted
+        write("calc.py", "def add(a, b): return 0\ndef mul(a, b): return a * b\n")(repo)
+        (repo / "requirements.txt").write_text("tinydb\n", encoding="utf-8")
+
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), FakeCoder([dep_and_regression, add_mul]))
+    assert out.status == "done"
+    tests_sha = git_out(fc.repo, "log", "--format=%H", "--grep=^factory: f1/1 tests: ").split()[0]
+    # loop 1 installs with the manifest, the revert installs again for the checkpoint without it
+    assert calls == [(tests_sha, True), (tests_sha, False)]
+    [ev] = [e for e in events(fc) if e["kind"] == "reinstall_after_revert"]
+    assert ev["to_sha"] == tests_sha and ev["reason"] == "regression" and ev["ok"] is True
+
+
+def test_dependency_kept_at_checkpoint_needs_no_reinstall(mini_repo, tmp_path, monkeypatch):
+    from factory import orchestrator
+
+    calls: list[bool] = []
+
+    def fake_install(repo, profile, timeout_s):
+        calls.append((repo / "requirements.txt").exists())
+        return True, "installed"
+
+    monkeypatch.setattr(orchestrator, "install", fake_install)
+
+    def dep_only(repo):  # old tests pass, no new test passes yet: a checkpoint that keeps the dependency
+        (repo / "requirements.txt").write_text("tinydb\n", encoding="utf-8")
+
+    two = "import calc\n\n\ndef test_mul():\n    assert calc.mul(2, 3) == 6\n"
+    out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(two)), FakeCoder([dep_only] + [noop] * 4))
+    assert out.status == "partial"  # the dependency commit is a checkpoint
+    assert calls == [True]  # kept at the checkpoint: no reinstall needed
+    assert "reinstall_after_revert" not in kinds(fc)
+
+
+def test_zero_test_repo_without_valid_tests_never_done(mini_repo, tmp_path):
+    _git(mini_repo, "rm", "-q", "tests/test_calc.py")
+    _git(mini_repo, "commit", "--no-verify", "-m", "no tests")
+    bad = "def test_mul(:\n"
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(bad, bad, bad)),
+                  FakeCoder([add_mul] * 5))
+    [baseline] = [e for e in events(fc) if e["kind"] == "baseline"]
+    assert baseline["empty"] is True
+    assert "no_valid_tests" in kinds(fc)
+    assert out.status != "done"
+    assert "review" not in kinds(fc)
+
+
+TRACE = "factory_holdout_trace.txt"
+HOLDOUT_TRACING = (
+    "from pathlib import Path\n\n"
+    f"(Path(__file__).resolve().parent.parent / '{TRACE}').write_text('x')\n\n\n"
+    "def test_mul_negative():\n    from calc import mul\n    assert mul(-2, 3) == -6\n"
+)
+
+
+def test_holdout_byproducts_never_stay_in_repo(mini_repo, tmp_path):
+    seen: list[list[str]] = []
+
+    def look_then(edit):
+        def run_edit(repo):
+            seen.append(sorted(p.name for p in repo.rglob("*holdout*") if ".git" not in p.parts))
+            edit(repo)
+
+        return run_edit
+
+    coder = FakeCoder([look_then(abs_mul)] * 5)
+    out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(MUL_TEST, holdout=HOLDOUT_TRACING)), coder)
+    assert out.status == "partial"
+    assert seen == [[]] * 5  # no hold-out file, trace file or cached bytecode while the Coder runs
+    assert not (fc.repo / TRACE).exists()
+    assert not [p for p in fc.repo.rglob("*holdout*") if ".git" not in p.parts]
+    assert "holdout" not in git_out(fc.repo, "log", "--all", "--name-only")
+    assert git_out(fc.repo, "status", "--porcelain") == ""
+
+
+def test_holdout_without_own_ids_is_dropped(mini_repo, tmp_path):
+    no_tests = "import calc\n"  # collects, but adds no test id the visible run lacks
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(MUL_TEST, holdout=no_tests)),
+                  FakeCoder([add_mul]))
+    assert out.status == "done"
+    [ev] = [e for e in events(fc) if e["kind"] == "holdout_dropped"]
+    assert ev["files"] == [HOLDOUT_REL] and ev["reason"]
+    assert "holdout_check" not in kinds(fc)
+    assert (out.holdout_passed, out.holdout_total) == (0, 0)
+    assert not (fc.repo / HOLDOUT_REL).exists()
+    assert not (fc.run_dir / "holdout" / "f1").exists()
+
+
+def test_holdout_compile_crash_without_symbols_has_fallback_text(mini_repo, tmp_path):
+    vague = (
+        "import calc\n\n"
+        "if not hasattr(calc, 'square'):\n"
+        "    raise ImportError('not there yet')\n\n\n"
+        "def test_square():\n    assert calc.square(3) == 9\n"
+    )
+    coder = FakeCoder([add_mul, add_mul_square])
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(MUL_TEST, holdout=vague)),
+                  coder, profile=compiled_profile())
+    assert out.status == "done"
+    assert coder.feedbacks[1] == "hidden checks do not compile"

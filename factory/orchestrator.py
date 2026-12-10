@@ -9,6 +9,7 @@ them; the Coder hears their names, never their code.
 """
 
 import fnmatch
+import os
 import shutil
 import subprocess
 import sys
@@ -47,6 +48,7 @@ from factory.verifier import (
 )
 from factory.workspace import (
     RunPaths,
+    _untracked,
     changed_files,
     commit_all,
     diff_text,
@@ -219,6 +221,23 @@ def _remove(repo: Path, rels: list[str]) -> None:
     remove_tests([repo / rel for rel in rels])
 
 
+_PRUNE_DIRS = {".git", "node_modules", ".venv", "venv"}
+
+
+def _remove_holdout_byproducts(repo: Path, holdout: list[str]) -> None:
+    """Delete files named after a hold-out file (`__pycache__/*.pyc`, compiled test classes, ...).
+
+    Hold-out file names contain "factory" and "holdout", so their stems are specific. Ignored
+    by-products are never committed, but they would still let the Coder read the hidden checks.
+    """
+    stems = {PurePosixPath(rel).name.split(".", 1)[0] for rel in holdout}
+    for root, dirs, files in os.walk(repo):
+        dirs[:] = [d for d in dirs if d not in _PRUNE_DIRS]
+        for name in files:
+            if any(name.startswith(stem) for stem in stems):
+                Path(root, name).unlink(missing_ok=True)
+
+
 def _static_count(root: Path, rels: list[str], profile: StackProfile) -> int:
     return sum(count_test_decls(profile, (root / rel).read_text(encoding="utf-8")) for rel in rels)
 
@@ -287,6 +306,26 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         return FeatureOutcome(feature_id, status, start_sha, head(repo), loops, checkpoint_new, new_total,
                               holdout_passed, holdout_total, approved, _one_line(summary))
 
+    env_dirty = False  # an install ran for a working tree that is not committed
+    env_sha: str | None = None  # the commit whose manifests the last install matched
+
+    def restore(sha: str, why: str) -> None:
+        """reset_hard to `sha`; if dependencies were installed for other manifests, install again
+        (best-effort, logged) so a reverted dependency can never make a later loop falsely green."""
+        nonlocal env_dirty, env_sha
+        reset_hard(repo, sha)
+        stale = env_dirty or (env_sha is not None and env_sha != sha
+                              and bool(_manifests(_changed(repo, env_sha, profile), profile)))
+        if not stale:
+            return
+        try:
+            ok, _ = install(repo, profile, settings.install_timeout_s)
+            error = None
+        except Exception as exc:
+            ok, error = False, f"{type(exc).__name__}: {exc}"[:500]
+        log("reinstall_after_revert", to_sha=sha, reason=why, ok=ok, error=error)
+        env_dirty, env_sha = False, sha
+
     if started > stop_at:  # no time left: do not spend model calls on a feature that cannot run
         log("budget_exceeded", loop=0, where="before_feature", reason="deadline", elapsed_s=0,
             budget_s=settings.feature_budget_s)
@@ -328,12 +367,23 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 _copy_tree_files(repo, stash, holdout)
                 _remove(repo, holdout)
                 log("holdout_stashed", attempt=attempt, files=holdout)
+                _remove_holdout_byproducts(repo, holdout)
                 r_vis = tests(f"tests-{attempt}-visible")
+                # by-products of the runs (files the hidden checks wrote) must not reach the tests commit
+                keep = set(visible_rel)
+                _remove(repo, [p for p in _untracked(repo) if p not in keep and not is_artifact(profile, p)])
+                _remove_holdout_byproducts(repo, holdout)
                 if r.crashed or r_vis.crashed:
                     holdout_total = _static_count(stash, holdout, profile)
                 else:
                     holdout_total = len(r.ids - r_vis.ids)
                 check = _check_new_tests(r_vis, baseline, visible_rel, profile)
+                if check.ok and not r.crashed and not r_vis.crashed and holdout_total == 0:
+                    # e.g. a runner whose ids are not file-qualified: the hold-out could never be told apart
+                    log("holdout_dropped", attempt=attempt, files=holdout,
+                        reason="the hold-out tests have no test ids of their own")
+                    shutil.rmtree(stash, ignore_errors=True)
+                    holdout = []
             if check.new_ids:
                 count = len(check.new_ids)
             else:
@@ -423,10 +473,10 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             return True
 
         def visible_green(result: TestResult) -> bool:
-            # An empty or crashed run is never "new tests green": the new tests must exist and pass,
-            # unless the Test Writer explicitly produced no valid tests.
-            return (not static and result.green_except(known_failing) and new_ids <= result.passed
-                    and (bool(new_ids) or no_valid_tests))
+            # An empty or crashed run is never green; the new tests must exist and pass, unless the
+            # Test Writer explicitly produced no valid tests (then the existing, non-empty suite decides).
+            return (not static and not result.empty and result.green_except(known_failing)
+                    and new_ids <= result.passed and (bool(new_ids) or no_valid_tests))
 
         def holdout_check(loop: int, r: TestResult) -> str | None:
             """Copy the hold-out in, run the suite, remove it again. Coder feedback, or None when green."""
@@ -435,7 +485,10 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 _copy_tree_files(stash, repo, holdout)
                 hr = tests(f"holdout-{loop}")
             finally:
+                # back to exactly the checkpoint: no hold-out file or by-product stays for the Coder or a commit
                 _remove(repo, holdout)
+                reset_hard(repo, checkpoint_sha)
+                _remove_holdout_byproducts(repo, holdout)
             h_ids = hr.ids - r.ids
             failing = sorted(hr.failed - known_failing)
             names = [_test_name(i) for i in failing]
@@ -447,7 +500,10 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 failed_names=names, holdout_passed=holdout_passed, holdout_total=holdout_total)
             if hr.crashed:
                 if compile_crash_right_reason(hr.output, holdout, profile):
-                    return "hidden checks do not compile: missing " + ", ".join(missing_symbols(hr.output, profile))
+                    symbols = missing_symbols(hr.output, profile)
+                    if symbols:
+                        return "hidden checks do not compile: missing " + ", ".join(symbols)
+                    return "hidden checks do not compile"
                 return "hidden checks crash the test run (no usable test report)"
             if failing:
                 return f"{len(failing)} hidden checks fail: " + ", ".join(names)
@@ -472,17 +528,18 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
 
             violations = protected_violations(repo, tests_sha, profile)
             if violations:
-                reset_hard(repo, checkpoint_sha)
+                restore(checkpoint_sha, "protected_violation")
                 feedback = "Protected files changed: " + "; ".join(violations)
                 log("revert", loop=loop, reason="protected_violation", violations=violations, to_sha=checkpoint_sha)
                 continue
 
             manifests = _manifests(_changed(repo, checkpoint_sha, profile), profile)
             if manifests:
+                env_dirty = True
                 ok, install_out = install(repo, profile, settings.install_timeout_s)
                 log("reinstall", loop=loop, files=manifests, ok=ok)
                 if not ok:
-                    reset_hard(repo, checkpoint_sha)
+                    restore(checkpoint_sha, "install_failed")
                     feedback = (f"Installing dependencies failed after your change to {', '.join(manifests)}:\n"
                                 + install_out[-FEEDBACK_INSTALL_CHARS:])
                     log("revert", loop=loop, reason="install_failed", files=manifests, to_sha=checkpoint_sha)
@@ -502,7 +559,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 feedback = summarize_failures(r)
                 if not lint_ok:
                     feedback += f"\nLint failed:\n{lint_out}"
-                reset_hard(repo, checkpoint_sha)
+                restore(checkpoint_sha, "regression")
                 log("revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
                     new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
                 continue
@@ -510,7 +567,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             if _changed(repo, checkpoint_sha, profile):
                 hits = scan(repo, checkpoint_sha)
                 if hits:  # a failed verify: back to the checkpoint, never committed
-                    reset_hard(repo, checkpoint_sha)
+                    restore(checkpoint_sha, "secrets")
                     feedback = ("Remove these secrets; read them from configuration or environment instead:\n"
                                 + format_hits(hits))
                     log("secrets_found", loop=loop, hits=[f"{h.path}:{h.line} ({h.kind})" for h in hits])
@@ -518,6 +575,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     continue
                 checkpoint_sha = commit_all(repo, f"factory: {tag} green after loop {loop}")
                 checkpoint_moved = True
+                if env_dirty:  # the installed dependencies now match this checkpoint
+                    env_dirty, env_sha = False, checkpoint_sha
             checkpoint_new = now_new
             log("checkpoint", loop=loop, sha=checkpoint_sha, new_passed=now_new)
 
@@ -554,7 +613,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 break
             feedback = "Reviewer requires: " + "; ".join(result.required_changes)
 
-        reset_hard(repo, checkpoint_sha)  # discard anything after the last verified checkpoint
+        restore(checkpoint_sha, "loop_end")  # discard anything after the last verified checkpoint
         if status == "done":
             if holdout:
                 _copy_tree_files(stash, repo, holdout)
@@ -568,14 +627,14 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         summary = feedback or ("feature budget or deadline reached" if end_reason == "budget" else "no progress")
         if checkpoint_moved:
             return outcome("partial", summary)
-        reset_hard(repo, start_sha)
+        restore(start_sha, "feature_failed")
         checkpoint_sha = start_sha
         return outcome("failed", summary)
     except BaseException:
         # never leave a half-applied tree behind: restore the last verified checkpoint, then propagate
         # the ORIGINAL error (a failing reset must not mask it)
         try:
-            reset_hard(repo, checkpoint_sha)
+            restore(checkpoint_sha, "error")
         except Exception as reset_exc:
             try:
                 log("reset_failed", to_sha=checkpoint_sha, error=f"{type(reset_exc).__name__}: {reset_exc}")
