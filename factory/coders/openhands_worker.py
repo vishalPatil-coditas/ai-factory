@@ -12,6 +12,9 @@ import threading
 import traceback
 from pathlib import Path
 
+from collections.abc import Mapping
+from dataclasses import dataclass
+
 MAX_ITERATIONS = 30
 
 
@@ -38,6 +41,40 @@ MAX_OUTPUT_TOKENS = 2048
 MAX_MESSAGE_CHARS = 6000  # truncates each tool observation (~1.5k tokens)
 CONDENSER_MAX_EVENTS = 14
 CLOSE_WAIT_S = 20
+
+
+@dataclass(frozen=True)
+class WorkerLimits:
+    max_iterations: int = MAX_ITERATIONS
+    max_output_tokens: int = MAX_OUTPUT_TOKENS
+    max_message_chars: int = MAX_MESSAGE_CHARS
+    condenser_events: int = CONDENSER_MAX_EVENTS
+
+
+_LIMIT_ENV = {
+    "max_iterations": "OPENHANDS_MAX_ITERATIONS",
+    "max_output_tokens": "OPENHANDS_MAX_OUTPUT_TOKENS",
+    "max_message_chars": "OPENHANDS_MAX_MESSAGE_CHARS",
+    "condenser_events": "OPENHANDS_CONDENSER_EVENTS",
+}
+
+
+def worker_limits(env: Mapping[str, str] | None = None) -> WorkerLimits:
+    """Limits from OPENHANDS_* env vars; unset or blank means the default, a bad value raises ValueError."""
+    env = os.environ if env is None else env
+    values = {}
+    for field, name in _LIMIT_ENV.items():
+        raw = (env.get(name) or "").strip()
+        if not raw:
+            continue
+        try:
+            value = int(raw)
+        except ValueError:
+            raise ValueError(f"{name} must be a positive integer, got {raw!r}") from None
+        if value <= 0:
+            raise ValueError(f"{name} must be a positive integer, got {raw!r}")
+        values[field] = value
+    return WorkerLimits(**values)
 
 
 def _kill_children() -> None:
@@ -69,24 +106,25 @@ def run(repo: Path, prompt: str) -> int:
     from openhands.tools.file_editor import FileEditorTool
     from openhands.tools.terminal import TerminalTool
 
+    limits = worker_limits()
     llm = LLM(
         model=os.environ["LLM_MODEL"],
         base_url=os.environ["LLM_BASE_URL"],
         api_key=os.environ["LLM_API_KEY"],
         # Groq rejects OpenAI's prompt_cache_key ("property 'prompt_cache_key' is unsupported").
         capability_overrides={"supports_prompt_cache_key": False},
-        max_output_tokens=MAX_OUTPUT_TOKENS,
-        max_message_chars=MAX_MESSAGE_CHARS,
+        max_output_tokens=limits.max_output_tokens,
+        max_message_chars=limits.max_message_chars,
     )
     agent = Agent(
         llm=llm,
         tools=[Tool(name=TerminalTool.name), Tool(name=FileEditorTool.name)],
         system_prompt=system_prompt(sys.platform),
         condenser=LLMSummarizingCondenser(
-            llm=llm.model_copy(update={"usage_id": "condenser"}), max_size=CONDENSER_MAX_EVENTS, keep_first=2
+            llm=llm.model_copy(update={"usage_id": "condenser"}), max_size=limits.condenser_events, keep_first=2
         ),
     )
-    conversation = Conversation(agent=agent, workspace=str(repo), max_iteration_per_run=MAX_ITERATIONS)
+    conversation = Conversation(agent=agent, workspace=str(repo), max_iteration_per_run=limits.max_iterations)
     try:
         conversation.send_message(prompt)
         conversation.run()

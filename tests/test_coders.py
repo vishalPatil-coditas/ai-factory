@@ -4,6 +4,8 @@ import sys
 import time
 from pathlib import Path
 
+import pytest
+
 from factory.coders import get_coder
 from factory.coders.aider_coder import AiderCoder
 from factory.coders.base import (
@@ -14,7 +16,7 @@ from factory.coders.base import (
     run_with_timeout,
 )
 from factory.coders.openhands_coder import OpenHandsCoder
-from factory.coders.openhands_worker import system_prompt
+from factory.coders.openhands_worker import WorkerLimits, system_prompt, worker_limits
 from factory.config import Settings
 from factory.events import RunLog
 from factory.schemas import Plan, Task
@@ -66,6 +68,7 @@ def _fake_run(captured, outcome):
         captured["cmd"] = cmd
         captured["env"] = env
         captured["timeout"] = timeout
+        captured["cwd"] = cwd
         return outcome
 
     return run
@@ -86,6 +89,7 @@ def test_openhands_coder_invocation(monkeypatch, tmp_path):
     assert cmd[:3] == [sys.executable, "-m", "factory.coders.openhands_worker"]
     assert cmd[cmd.index("--repo") + 1] == str(tmp_path / "my repo")
     assert captured["timeout"] == 42
+    assert captured["cwd"] == Path(__file__).resolve().parent.parent  # the project root, so `-m factory...` resolves
     env = captured["env"]
     assert "GROQ_API_KEY" not in env
     assert env["LLM_MODEL"] == "litellm_proxy/coder"
@@ -266,3 +270,26 @@ def test_aider_without_token_lines_logs_no_llm_call(monkeypatch, tmp_path):
     log = RunLog(tmp_path / "events.jsonl")
     AiderCoder(Settings(), log).run(TASK, PLAN, tmp_path, None)
     assert [e["kind"] for e in log.read()] == ["coder"]
+
+
+def test_worker_limits_defaults():
+    assert worker_limits({}) == WorkerLimits(30, 2048, 6000, 14)
+    assert worker_limits({"OPENHANDS_MAX_ITERATIONS": "  "}) == WorkerLimits()
+
+
+def test_worker_limits_from_env():
+    env = {
+        "OPENHANDS_MAX_ITERATIONS": "50",
+        "OPENHANDS_MAX_OUTPUT_TOKENS": "4096",
+        "OPENHANDS_MAX_MESSAGE_CHARS": "9000",
+        "OPENHANDS_CONDENSER_EVENTS": "20",
+        "UNRELATED": "x",
+    }
+    assert worker_limits(env) == WorkerLimits(50, 4096, 9000, 20)
+    assert worker_limits({"OPENHANDS_MAX_ITERATIONS": "7"}) == WorkerLimits(7, 2048, 6000, 14)
+
+
+@pytest.mark.parametrize("bad", ["abc", "0", "-3", "1.5"])
+def test_worker_limits_reject_bad_values(bad):
+    with pytest.raises(ValueError, match="OPENHANDS_MAX_OUTPUT_TOKENS"):
+        worker_limits({"OPENHANDS_MAX_OUTPUT_TOKENS": bad})

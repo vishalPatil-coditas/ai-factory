@@ -16,6 +16,8 @@ from factory.config import Settings
 from factory.events import RunLog
 from factory.schemas import Plan, Task
 
+PROJECT_ROOT = Path(__file__).resolve().parent.parent.parent
+
 
 class OpenHandsCoder(CoderAdapter):
     def __init__(self, settings: Settings, log: RunLog):
@@ -46,7 +48,7 @@ class OpenHandsCoder(CoderAdapter):
                 "--prompt-file",
                 str(prompt_file),
             ]
-            outcome = run_with_timeout(cmd, env=env, timeout=self.settings.coder_timeout_s)
+            outcome = run_with_timeout(cmd, env=env, timeout=self.settings.coder_timeout_s, cwd=PROJECT_ROOT)
         result = CoderResult(
             ok=outcome.returncode == 0 and not outcome.timed_out,
             timed_out=outcome.timed_out,
