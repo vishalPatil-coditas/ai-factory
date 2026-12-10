@@ -26,16 +26,20 @@ from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.orchestrator import FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
-from factory.reporter import _duration, _test_quality_lines, build_status, human_input_line, write_status
+from factory.reporter import (
+    _duration, _test_quality_lines, build_status, delivery_info, delivery_lines, human_input_line, write_status,
+)
 from factory.schemas import ManagerPlan, Question
+from factory.ship import ShipInput, github_repo
 from factory.state import FeatureState, RunState, load_state, save_state
+from factory.verifier import BuildResult
 from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
 
 AGENT = "orchestrator"
 _now = time.monotonic  # patched in tests
 
 Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error"]
-OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "ask_questions", "team_name")  # settable per run from the CLI
+OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "team_name")  # settable per run from the CLI
 ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
 
 
@@ -56,6 +60,14 @@ class RunOutcome:
     delivery_branch: str
 
 
+def _no_build_check(repo: Path, profile: Any, settings: Settings) -> BuildResult:
+    return BuildResult("not_checked", [], "")
+
+
+def _no_ship(inp: ShipInput) -> None:
+    return None
+
+
 @dataclass
 class RunHooks:
     """The stages of a run. Real ones come from `_default_hooks`; tests pass fakes."""
@@ -70,13 +82,18 @@ class RunHooks:
     wait_for_answers: Callable[..., Any]  # (run_dir, questions, timeout_s, log) -> AnswerSet
     make_feature_context: Callable[..., Any]  # FeatureContext(**fields)
     stack_unknown_error: type[BaseException]  # raised by resolve_stack when no test command can be found
+    # the delivery end; the defaults do nothing, so fakes need not know about them
+    build_check: Callable[..., BuildResult] = _no_build_check  # (repo, profile, settings) -> BuildResult
+    ship: Callable[[ShipInput], Any] = _no_ship  # the GitHub steps (PR, review, checks, merge, deploy)
 
 
 def _default_hooks() -> RunHooks:
     from factory import questions
     from factory.agents import analyst, manager
     from factory.orchestrator import FeatureContext, run_feature
+    from factory.ship import deliver
     from factory.stack_setup import StackUnknown, resolve_stack
+    from factory.verifier import run_build
 
     return RunHooks(
         resolve_stack=resolve_stack,
@@ -89,6 +106,8 @@ def _default_hooks() -> RunHooks:
         wait_for_answers=questions.wait_for_answers,
         make_feature_context=FeatureContext,
         stack_unknown_error=StackUnknown,
+        build_check=lambda repo, profile, settings: run_build(repo, profile, settings.build_timeout_s),
+        ship=deliver,
     )
 
 
@@ -471,12 +490,62 @@ def _conclude(s: _Session, verdict: Verdict) -> RunOutcome:
     if pristine_changed:
         s.log.log(AGENT, "pristine_changed", pristine=str(s.pristine))
         verdict = "error"
+    # before the verdict is saved: an interrupt during the (slow) GitHub steps leaves a run `resume` can finish
+    _best_effort(s.log, "delivery_end", _delivery_end, s, verdict)
     s.state.verdict = verdict
     save_state(s.paths.run_dir, s.state)
     s.log.log(AGENT, "run_end", **_end_fields(s, verdict))
     outcome = RunOutcome(s.state.run_id, verdict, _final_sha(s), s.state.features, s.paths, s.state.delivery_branch)
     _best_effort(s.log, "report", lambda: write_report(s.paths, outcome, s.state, s.log.read()))
     return outcome
+
+
+def _build_check(s: _Session) -> BuildResult:
+    try:
+        build = s.hooks.build_check(s.paths.repo, s.state.profile, s.settings)
+    except Exception as exc:  # our own tooling failed, not the build: say so and go on
+        build = BuildResult("not_checked", [], redact_url(f"build check error: {type(exc).__name__}: {exc}")[:500])
+    s.log.log(AGENT, "build_check", status=build.status, cmd=build.cmd, tail=build.tail)
+    return build
+
+
+def _ship_skip_reason(s: _Session) -> str | None:
+    if not s.settings.pr:
+        return "pull requests are off (pr = false)"
+    if not s.state.url:
+        return "no repo URL (a local repo is never pushed)"
+    if github_repo(s.state.url) is None:
+        return "not a GitHub URL"
+    if not s.pushed_sha or s.pushed_sha != _final_sha(s):
+        return "push failed"
+    return None
+
+
+def _delivery_end(s: _Session, verdict: str) -> None:
+    """After the pristine check, before `run_end`: build the code, then PR / review / checks / merge / deploy.
+    Never changes the verdict; the steps contain their own failures."""
+    settings, state = s.settings, s.state
+    if not any(f.status in ("done", "partial") for f in state.features):
+        return
+    build = _build_check(s) if settings.build_check and state.profile is not None else None
+    if not settings.push:
+        return
+    reason = _ship_skip_reason(s)
+    if reason:
+        s.log.log(AGENT, "pr", ok=False, skipped=True, reason=reason)
+        return
+    events = s.log.read()
+    outcome = RunOutcome(state.run_id, verdict, _final_sha(s), state.features, s.paths, state.delivery_branch)
+    inp = ShipInput(
+        settings=settings, url=state.url or "", branch=delivery_branch(state.run_id), run_id=state.run_id,
+        ref=state.ref, pushed_sha=s.pushed_sha, verdict=verdict, features=state.features, build=build, events=events,
+        body=render_report(s.paths, outcome, state, events, for_pr=True), problem=s.problem, run_dir=s.paths.run_dir,
+        log=s.log,
+    )
+    result = s.hooks.ship(inp)
+    if result is not None and getattr(result, "pr_number", None):
+        state.pr_number, state.pr_url = result.pr_number, result.pr_url
+        save_state(s.paths.run_dir, state)
 
 
 def _fail(s: _Session, exc: BaseException) -> None:
@@ -505,28 +574,42 @@ def _reviewer(fs: FeatureState) -> str:
 
 
 def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: list[dict]) -> None:
+    write_atomic(paths.report, render_report(paths, outcome, state, events))
+
+
+def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: list[dict],
+                  for_pr: bool = False) -> str:
+    """The report text. `for_pr` is the pull request body: no local paths, and no Delivery section (the PR is
+    opened after this is rendered)."""
     status = build_status(events, datetime.now(timezone.utc))
-    branch = outcome.delivery_branch
+    branch = outcome.delivery_branch or (delivery_branch(state.run_id) if for_pr else "")
     lines = [f"# Run report: {outcome.run_id}", "", f"Verdict: {outcome.verdict}"]
     built = any(f.status in ("done", "partial") for f in state.features)
     if branch:
-        lines += [f"Delivery branch: {branch}", f"Check it out: git -C {state.pristine} checkout {branch}"]
+        lines.append(f"Delivery branch: {branch}")
+        if not for_pr:
+            lines.append(f"Check it out: git -C {state.pristine} checkout {branch}")
     elif built:
-        lines += [f"Delivery branch: NOT created. Delivering the branch to the pristine repository failed (see the "
-                  f"delivery event in events.jsonl); the code is in the run copy: {paths.repo}"]
+        lines.append(f"Delivery branch: NOT created. Delivering the branch to the pristine repository failed (see the "
+                     f"delivery event in events.jsonl); the code is in the run copy: {paths.repo}")
     else:
         lines.append("Delivery branch: none (no feature went green, so there was nothing to deliver)")
     pushes = [e for e in events if e.get("kind") == "push"]
     if pushes and not pushes[-1].get("ok"):
-        lines.append(f"Push: FAILED ({pushes[-1].get('error', 'unknown error')}); the code is on the local branch "
+        lines.append(f"Push: FAILED ({pushes[-1].get('error', 'unknown error')})" if for_pr else
+                     f"Push: FAILED ({pushes[-1].get('error', 'unknown error')}); the code is on the local branch "
                      f"and in the run copy: {paths.repo}")
-    lines += [f"Final commit: {outcome.final_sha or 'n/a'}", f"Run copy: {paths.repo}",
-              human_input_line(status["human_input"]), ""]
+    lines += [f"Final commit: {outcome.final_sha or 'n/a'}"]
+    if not for_pr:
+        lines.append(f"Run copy: {paths.repo}")
+    lines += [human_input_line(status["human_input"]), ""]
     end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
     if end and end.get("error"):
         lines += [f"ERROR: {end['error']}", ""]
     if any(e.get("kind") == "pristine_changed" for e in events):
         lines += ["ERROR: the pristine repository's HEAD or working tree changed during the run", ""]
+    if not for_pr:
+        lines += ["## Delivery", "", *delivery_lines(delivery_info(events)), ""]
 
     baseline = next((e for e in reversed(events) if e.get("kind") == "stack_baseline"), None)
     lines += ["## Stack", ""]
@@ -572,7 +655,7 @@ def write_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events: 
     lines += ["## Usage", "", f"Total tokens: {status['tokens']}", f"LLM calls: {status['llm_calls']}",
               f"Rate limited (429): {status['rate_limited']}", f"Wall time: {_duration(status['elapsed_s'])}", ""]
     lines += _quality_section(state, events)
-    write_atomic(paths.report, "\n".join(lines))
+    return "\n".join(lines)
 
 
 def _plan_summary(paths: RunPaths, feature_id: str) -> str:

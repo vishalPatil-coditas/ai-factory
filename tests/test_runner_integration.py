@@ -7,11 +7,12 @@ import json
 import subprocess
 from pathlib import Path
 
-from factory import runner
+from factory import runner, ship
 from factory.config import Settings
 from factory.events import RunLog
 from factory.orchestrator import FeatureContext, FeatureOutcome
 from factory.schemas import Question
+from factory.ship import ShipInput
 from factory.stack_setup import StackUnknown
 from factory.stacks import BUILTIN
 from factory.state import load_state
@@ -43,6 +44,7 @@ def test_default_hooks_are_the_real_stages_and_fit_the_runners_calls(tmp_path):
                  "post_questions", "wait_for_answers", "make_feature_context"):
         assert callable(getattr(hooks, name)), name
     assert hooks.stack_unknown_error is StackUnknown and issubclass(StackUnknown, Exception)
+    assert callable(hooks.build_check) and hooks.ship is ship.deliver  # the delivery end is real, not the no-op defaults
     assert hooks.make_feature_context is FeatureContext
 
     repo = run_dir = tmp_path
@@ -56,6 +58,21 @@ def test_default_hooks_are_the_real_stages_and_fit_the_runners_calls(tmp_path):
     _bind(hooks.run_feature, object(), "request", "f1", 1, 2, 123.0, "feedback")
     _bind(hooks.post_questions, run_dir, [q], log)
     _bind(hooks.wait_for_answers, run_dir, [q], 0, log)
+    _bind(hooks.build_check, repo, BUILTIN["python-pytest"], Settings())
+    _bind(hooks.ship, ShipInput(settings=Settings(), url="u", branch="b", run_id="r", ref=None, pushed_sha="s",
+                                verdict="full_green", features=[], build=None, events=[], body="", problem="",
+                                run_dir=run_dir, log=log))
+
+
+def test_default_build_check_hook_builds_a_real_python_repo(mini_repo):
+    build = runner._default_hooks().build_check(mini_repo, BUILTIN["python-pytest"], Settings(build_timeout_s=120))
+    assert build.status == "passed" and build.cmd[1:3] == ["-m", "compileall"]
+
+
+def test_fake_hooks_without_the_delivery_hooks_do_nothing_real():
+    hooks = runner.RunHooks(*([lambda *a, **k: None] * 9), stack_unknown_error=StackUnknown)
+    assert hooks.build_check(Path("."), BUILTIN["python-pytest"], Settings()).status == "not_checked"
+    assert hooks.ship(None) is None
 
 
 def test_make_feature_context_builds_a_real_feature_context(tmp_path):

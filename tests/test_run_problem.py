@@ -966,3 +966,245 @@ def test_repo_url_credentials_are_not_logged_or_displayed(mini_repo, settings, p
     push_events = events_of(out, "push")
     assert push_events and all("s3cret" not in e["error"] and "bob" not in e["error"] for e in push_events)
     assert "denied" in push_events[0]["error"]
+
+
+# ---- the delivery end: build check, then the GitHub steps ----
+
+from factory.ship import ShipResult  # noqa: E402
+from factory.verifier import BuildResult  # noqa: E402
+
+GITHUB_URL = "https://github.com/acme/shop.git"
+PASSED = BuildResult("passed", ["npm", "run", "build"], "built")
+
+
+class Spy:
+    """A stand-in for the build_check / ship hooks that records its calls."""
+
+    def __init__(self, result=None, error: Exception | None = None, side_effect=None):
+        self.calls, self.result, self.error, self.side_effect = [], result, error, side_effect
+
+    def __call__(self, *args):
+        self.calls.append(args)
+        if self.side_effect:
+            self.side_effect(*args)
+        if self.error:
+            raise self.error
+        return self.result
+
+
+def _github(monkeypatch, mini_repo, push_error: Exception | None = None, url=GITHUB_URL):
+    monkeypatch.setattr(runner, "resolve_repo", lambda source, root, ref=None: Pristine(path=mini_repo, url=source))
+
+    def push(run_repo, url_, branch):
+        if push_error:
+            raise push_error
+
+    monkeypatch.setattr(runner, "push_branch", push)
+    return url
+
+
+def test_build_check_runs_without_push_and_never_changes_the_verdict(mini_repo, settings, problem):
+    build, ship_spy = Spy(BuildResult("failed", ["npm", "run", "build"], "boom")), Spy()
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), build_check=build,
+                                                      ship=ship_spy), n=1)
+    assert out.verdict == "full_green"
+    (repo, profile, seen_settings), = build.calls
+    assert repo == out.paths.repo and profile.name == "python-pytest" and seen_settings is settings
+    (event,) = events_of(out, "build_check")
+    assert (event["agent"], event["status"], event["cmd"], event["tail"]) == (
+        "orchestrator", "failed", ["npm", "run", "build"], "boom")
+    assert ship_spy.calls == []  # no push: no GitHub steps
+    assert events_of(out, "pr") == []
+    assert events_of(out, "build_check")[0]["ts"] <= events_of(out, "run_end")[0]["ts"]
+    assert [e["kind"] for e in events_of(out)].index("build_check") < [e["kind"] for e in events_of(out)].index("run_end")
+
+
+def test_build_check_off_or_nothing_built_does_not_run(mini_repo, settings, problem):
+    build = Spy(PASSED)
+    settings.build_check = False
+    go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), build_check=build), n=1)
+    assert build.calls == []
+    settings.build_check = True
+    out = go(problem, mini_repo, settings,
+             make_hooks(ScriptedFeatures({"f1": [failed(), failed()], "f2": [failed(), failed()]}), build_check=build),
+             run_id="r2")
+    assert out.verdict == "no_progress" and build.calls == [] and events_of(out, "build_check") == []
+
+
+def test_build_check_that_raises_is_logged_as_not_checked_and_the_run_goes_on(mini_repo, settings, problem):
+    build = Spy(error=RuntimeError("tool broke"))
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), build_check=build), n=1)
+    (event,) = events_of(out, "build_check")
+    assert out.verdict == "full_green" and event["status"] == "not_checked" and "tool broke" in event["tail"]
+
+
+def test_partial_runs_are_built_too(mini_repo, settings, problem):
+    build = Spy(PASSED)
+    out = go(problem, mini_repo, settings,
+             make_hooks(ScriptedFeatures({"f1": [done()], "f2": [failed(), failed()]}), build_check=build))
+    assert out.verdict == "partial" and len(build.calls) == 1
+
+
+def test_ship_runs_only_with_push_a_github_url_and_the_pushed_head(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    settings.push = True
+    ship_spy = Spy(ShipResult(pr_number=5, pr_url="https://github.com/acme/shop/pull/5"))
+    out = go(problem, url, settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [done()]}),
+                                                build_check=Spy(PASSED), ship=ship_spy))
+    (inp,) = ship_spy.calls[0]
+    assert len(ship_spy.calls) == 1
+    assert (inp.url, inp.branch, inp.run_id, inp.verdict, inp.ref) == (url, "factory/r1", "r1", "full_green", None)
+    assert inp.pushed_sha == out.final_sha == head(out.paths.repo)
+    assert inp.build == PASSED and [f.id for f in inp.features] == ["f1", "f2"] and inp.problem.startswith("Build a small shop")
+    assert inp.run_dir == out.paths.run_dir and inp.settings is settings
+    assert any(e["kind"] == "build_check" for e in inp.events) and not any(e["kind"] == "run_end" for e in inp.events)
+    state = load_state(out.paths.run_dir)
+    assert (state.pr_number, state.pr_url) == (5, "https://github.com/acme/shop/pull/5")
+    assert events_of(out, "pr") == []  # the hook logs its own events; the runner logs a `pr` event only to skip
+
+
+def test_ship_input_body_is_the_report_without_local_paths(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    settings.push = True
+    ship_spy = Spy()
+    out = go(problem, url, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), ship=ship_spy), n=1)
+    body = ship_spy.calls[0][0].body
+    assert body.startswith("# Run report: r1") and "Verdict: full_green" in body
+    assert "Delivery branch: factory/r1" in body and "| f1 | Feature 1 | done |" in body
+    for local in (str(mini_repo), str(out.paths.repo), str(out.paths.run_dir), "Check it out", "Run copy", "## Delivery"):
+        assert local not in body, local
+    report = out.paths.report.read_text(encoding="utf-8")  # the file report keeps them
+    assert "Run copy: " in report and "Check it out: git -C" in report and "## Delivery" in report
+
+
+@pytest.mark.parametrize("setup, reason", [
+    ("local", "no repo URL"),
+    ("gitlab", "not a GitHub URL"),
+    ("push_failed", "push failed"),
+    ("pr_off", "pull requests are off"),
+])
+def test_ship_is_skipped_with_a_reason_when_push_is_on(mini_repo, settings, problem, monkeypatch, setup, reason):
+    settings.push = True
+    source = str(mini_repo)
+    if setup == "gitlab":
+        source = _github(monkeypatch, mini_repo, url="https://gitlab.com/acme/shop.git")
+        source = "https://gitlab.com/acme/shop.git"
+    elif setup == "push_failed":
+        source = _github(monkeypatch, mini_repo, push_error=FactoryError("rejected"))
+    elif setup == "pr_off":
+        source = _github(monkeypatch, mini_repo)
+        settings.pr = False
+    ship_spy = Spy()
+    out = go(problem, source, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), ship=ship_spy), n=1)
+    assert ship_spy.calls == [] and out.verdict == "full_green"
+    (event,) = events_of(out, "pr")
+    assert event["ok"] is False and event["skipped"] is True and reason in event["reason"]
+    assert "PR: skipped (" in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_no_pr_event_and_no_ship_when_push_is_off(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    ship_spy = Spy()
+    out = go(problem, url, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), ship=ship_spy), n=1)
+    assert ship_spy.calls == [] and events_of(out, "pr") == []
+
+
+def test_no_ship_when_nothing_was_built(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    settings.push = True
+    ship_spy = Spy()
+    out = go(problem, url, settings, make_hooks(ScriptedFeatures({"f1": [failed(), failed()]}), ship=ship_spy), n=1)
+    assert out.verdict == "no_progress" and ship_spy.calls == [] and events_of(out, "pr") == []
+
+
+def test_a_ship_hook_that_raises_is_contained(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    settings.push = True
+    out = go(problem, url, settings,
+             make_hooks(ScriptedFeatures({"f1": [done()]}), ship=Spy(error=RuntimeError("gh exploded"))), n=1)
+    assert out.verdict == "full_green" and load_state(out.paths.run_dir).verdict == "full_green"
+    assert events_of(out, "run_end") and out.paths.report.exists()
+    assert any(e["what"] == "delivery_end" and "gh exploded" in e["error"] for e in events_of(out, "reporter_error"))
+
+
+def test_ship_never_changes_the_verdict_even_when_it_reports_trouble(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    settings.push = True
+
+    def trouble(inp):
+        inp.log.log("orchestrator", "pr", ok=False, error="HTTP 401")
+        inp.log.log("orchestrator", "merge", ok=False, blocked=["the build check failed"])
+
+    out = go(problem, url, settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [failed(), failed()]}),
+                                                ship=Spy(side_effect=trouble)))
+    assert out.verdict == "partial"
+
+
+def test_delivery_section_in_the_file_report_lists_every_step(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    settings.push = True
+
+    def delivered(inp):
+        log = inp.log
+        log.log("orchestrator", "pr", ok=True, action="created", number=5, url="https://github.com/acme/shop/pull/5",
+                draft=False, base="main")
+        log.log("orchestrator", "pr_review", ok=True)
+        log.log("orchestrator", "pr_checks", result="passed", failed=[], counts={"pass": 1})
+        log.log("orchestrator", "merge", ok=True, sha="abcdef1234")
+
+    out = go(problem, url, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), build_check=Spy(PASSED),
+                                                ship=Spy(side_effect=delivered)), n=1)
+    report = out.paths.report.read_text(encoding="utf-8")
+    section = report[report.index("## Delivery"):report.index("## Stack")]
+    assert section.splitlines()[2:8] == [
+        "Build: passed (npm run build)", "PR: https://github.com/acme/shop/pull/5", "Review comment: posted",
+        "Checks: passed", "Merge: merged abcdef1", "Deploy: off"]
+    status = json.loads((out.paths.run_dir / "status.json").read_text(encoding="utf-8"))
+    assert status["delivery"]["pr"]["number"] == 5 and status["delivery"]["merge"]["sha"] == "abcdef1234"
+
+
+def test_report_without_delivery_still_has_the_section(mini_repo, settings, problem):
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert report.index("Human input:") < report.index("## Delivery") < report.index("## Stack")
+    assert "PR: none" in report and "Merge: off" in report
+
+
+def test_an_aborted_run_neither_builds_nor_ships(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    settings.push = True
+    build, ship_spy = Spy(PASSED), Spy()
+    feats = ScriptedFeatures({"f1": [done()], "f2": [raising(KeyboardInterrupt())]})
+    with pytest.raises(KeyboardInterrupt):
+        go(problem, url, settings, make_hooks(feats, build_check=build, ship=ship_spy))
+    assert build.calls == [] and ship_spy.calls == []
+
+
+def test_resume_ships_again_and_the_overrides_include_merge_and_deploy(mini_repo, settings, problem, monkeypatch):
+    url = _github(monkeypatch, mini_repo)
+    overrides = {"push": True, "merge": True, "deploy": True}
+    settings.push = settings.merge = settings.deploy = True
+    first = Spy(ShipResult(pr_number=8, pr_url="https://github.com/acme/shop/pull/8"))
+    runner.run_problem(problem, url, settings, llm=FakeLLM({"manager": [manager_json(1)]}), coder=FakeCoder([]),
+                       run_id="r1", start_reporter=False, overrides=overrides,
+                       hooks=make_hooks(ScriptedFeatures({"f1": [done()]}), ship=first))
+    assert load_state(settings.runs_root / "r1").overrides == overrides
+    fresh = settings.model_copy(update={"push": False, "merge": False, "deploy": False})
+    second = Spy()
+    runner.resume_run("r1", fresh, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                      hooks=make_hooks(ScriptedFeatures({}), ship=second))
+    (inp,) = second.calls[0]
+    assert (inp.settings.push, inp.settings.merge, inp.settings.deploy) == (True, True, True)
+    assert inp.pushed_sha == head(settings.runs_root / "r1" / "repo")
+    assert load_state(settings.runs_root / "r1").pr_number == 8  # a ship that returns no PR keeps the known one
+
+
+def test_render_report_matches_write_report_and_for_pr_drops_local_paths(mini_repo, settings, problem):
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    state = load_state(out.paths.run_dir)
+    events = RunLog(out.paths.events).read()
+    file_text = runner.render_report(out.paths, out, state, events)
+    assert str(out.paths.repo) in file_text and "## Delivery" in file_text
+    pr_text = runner.render_report(out.paths, out, state, events, for_pr=True)
+    assert str(out.paths.repo) not in pr_text and str(mini_repo) not in pr_text and "## Delivery" not in pr_text
+    assert "# Features".lstrip("# ") in pr_text and "## Features" in pr_text
