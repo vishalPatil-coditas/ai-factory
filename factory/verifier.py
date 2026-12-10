@@ -6,6 +6,7 @@ empty report, an unexpected exit code, a timeout, or a command that cannot start
 and which failures mean "feature missing" all come from a StackProfile (factory/stacks.py).
 """
 
+import json
 import os
 import re
 import shutil
@@ -78,6 +79,21 @@ def _crash(message: str) -> TestResult:
 
 
 _LOCATION_TYPE = re.compile(r":\d+: (\S+)\s*$")
+_ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
+_ANSI_LITERAL = re.compile(r"\\u001b\[[0-9;]*[A-Za-z]")  # escaped colour codes left in text
+
+
+def _clean_text(text: str) -> str:
+    """Undo jest-junit's JSON quoting of suite errors and drop terminal colour codes."""
+    text = text.strip()
+    if len(text) >= 2 and text[0] == '"' and text[-1] == '"':
+        try:
+            decoded = json.loads(text)
+        except ValueError:
+            decoded = None
+        if isinstance(decoded, str):
+            text = decoded
+    return _ANSI_LITERAL.sub("", _ANSI.sub("", text))
 _SETUP_PREFIX = "failed on setup with"
 _TEARDOWN_PREFIX = "failed on teardown with"
 
@@ -93,12 +109,12 @@ def _failure_detail(element: ET.Element) -> str:
     (jest has only text); a runner that gives a bare message (gotestsum: "Failed") has its first
     text lines appended so the classifier sees the assertion text.
     """
-    text = (element.text or "").strip()
+    text = _clean_text(element.text or "")
     lines = [line.strip() for line in text.splitlines() if line.strip()]
     message = element.get("message")
     if message is None:
         message = lines[0] if lines else ""
-    message = message.strip()
+    message = _clean_text(message)
     if message.startswith(_SETUP_PREFIX):
         return f"SetupError: {message}"
     if message.startswith(_TEARDOWN_PREFIX):
@@ -146,7 +162,11 @@ def parse_junit_files(paths: list[Path]) -> tuple[set[str], set[str], dict[str, 
                 problem = case.find("error")
             if problem is not None:
                 failed.add(test_id)
-                failures[test_id] = _failure_detail(problem)
+                detail = _failure_detail(problem)
+                earlier = failures.get(test_id)
+                if earlier and detail not in earlier:  # jest-junit repeats a suite error under one id
+                    detail = f"{earlier}\n{detail}"[:DETAIL_MAX_CHARS]
+                failures[test_id] = earlier if earlier and detail in earlier else detail
             elif case.find("skipped") is not None:
                 continue
             else:

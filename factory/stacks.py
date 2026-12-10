@@ -53,6 +53,9 @@ _NODE_RIGHT_REASON = [
     r"Property '\w+' does not exist",
     r"AssertionError",
     r"expect\(",
+    # ts-jest type-checks: a missing export, name, argument or option is a compile error
+    r"has no exported member",
+    r"error TS(?:2304|2305|2307|2339|2353|2551|2554|2614|2724)\b",
 ]
 _NODE_TEST_DECL = r"(?<![\w.$])(?:it|test)(?:\.only)?\s*\("
 _NODE_SYMBOLS = [

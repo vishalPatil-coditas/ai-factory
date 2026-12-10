@@ -727,3 +727,26 @@ def test_missing_symbols_go_csharp_rust():
 def test_is_build_artifact_default_is_python():
     assert is_build_artifact("a/__pycache__/x.pyc")
     assert not is_build_artifact("node_modules/x.js")  # no profile: python rules only
+
+
+def test_parse_jest_ts_suite_error_is_clean_and_right_reason():
+    # Real jest-junit output: a TS compile error in a new test file is reported twice under one id,
+    # once as plain text and once JSON-quoted with ANSI colour codes.
+    passed, failed, failures = parse_junit_files([FIXTURES / "jest-ts-suite-error.xml"])
+    test_id = "Test suite failed to run::tests\\factory_shipping.test.ts"
+    assert failed == {test_id} and not passed
+    detail = failures[test_id]
+    assert "\x1b" not in detail and "\\u001b" not in detail
+    assert "has no exported member 'calculateShipping'" in detail
+    assert failed_for_right_reason(detail, BUILTIN["node-jest"])
+
+
+@pytest.mark.parametrize("detail, ok", [
+    ("Test suite failed to run\ntests/a.test.ts:1:10 - error TS2305: Module '\"../src\"' has no exported member 'foo'.", True),
+    ("Test suite failed to run\ntests/a.test.ts:3:5 - error TS2304: Cannot find name 'foo'.", True),
+    ("Test suite failed to run\ntests/a.test.ts:3:5 - error TS2724: '\"../src\"' has no exported member named 'fo'.", True),
+    ("Test suite failed to run\ntests/a.test.ts:3:5 - error TS1005: ';' expected.", False),
+    ("Test suite failed to run\ntests/a.test.ts:3:5 - error TS2322: Type 'string' is not assignable to type 'number'.", False),
+])
+def test_node_jest_right_reason_ts_compile_errors(detail, ok):
+    assert failed_for_right_reason(detail, BUILTIN["node-jest"]) is ok
