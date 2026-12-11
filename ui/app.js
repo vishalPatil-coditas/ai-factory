@@ -366,6 +366,9 @@ function viewRun(id) {
   const tailBody = h("div", { class: "tail-body", tabindex: "0", role: "log", "aria-label": "Event log, newest at the bottom" });
   const tailCount = h("span", { text: "" });
 
+  const wf = workflowPanel(id);
+  addCleanup(wf.destroy);
+
   const tile = (label, valueEl, subEl) =>
     h("div", { class: "stat-card" }, valueEl, h("div", { class: "stat-label", text: label }), subEl);
 
@@ -381,6 +384,7 @@ function viewRun(id) {
     h("section", { class: "tiles", "aria-label": "Run numbers" },
       tile("Station", stationEl, stationSub), tile("Tests passing", testsEl, null),
       tile("Commits", commitsEl, null), tile("Tokens", tokensEl, tokensSub)),
+    wf.root,
     h("div", { class: "cols" },
       h("div", { class: "stack" },
         h("section", { class: "card" }, h("h2", { text: "Status report" }), statusPre, humanEl, deliveryEl),
@@ -723,7 +727,7 @@ function viewRun(id) {
     st.busy = true;
     try {
       const results = await Promise.allSettled([api("GET", runUrl(id)), api("GET", runUrl(id, "status.md")),
-        pullEvents(), refreshActive()]);
+        pullEvents(), refreshActive(), wf.pull()]);
       if (!alive) return;
       const [runRes, mdRes, evRes] = results;
       st.failed = !(runRes.status === "fulfilled" && runRes.value.status < 500);
@@ -743,16 +747,12 @@ function viewRun(id) {
   }
 
   render();
+  wf.start();
   tick();
   every(tick, POLL_MS);
   every(() => { if (st.run) { renderHeader(); updateCountdowns(); } }, 1000);
 }
 
-/* ---------- start */
-window.addEventListener("hashchange", route);
-route();
-refreshActive();
-setInterval(refreshActive, 5000);
 
 function humanInputText(info) {
   if (!info) return "";
@@ -809,3 +809,349 @@ function deliveryNodes(info) {
     return h("div", {}, line.text, target ? " " : "", target || "", line.suffix || "");
   });
 }
+
+/* ---------- Workflow panel: the run as a graph (FlowGraph from flow.js), with metrics, health and an inspector.
+   Data comes from GET /api/runs/<id>/workflow; it is only fetched while the panel is open. */
+const WF_STATUS = ["idle", "pending", "running", "completed", "failed"];
+const WF_TABS = [["overview", "Overview"], ["logs", "Logs"], ["input", "Input"], ["output", "Output"],
+  ["errors", "Errors"], ["deps", "Dependencies"]];
+
+const wfStore = {
+  get(key, fallback) {
+    try {
+      const raw = localStorage.getItem("factory.wf." + key);
+      return raw === null ? fallback : JSON.parse(raw);
+    } catch (err) { return fallback; }
+  },
+  set(key, value) {
+    try { localStorage.setItem("factory.wf." + key, JSON.stringify(value)); } catch (err) { /* private mode */ }
+  },
+};
+
+function wfValue(value) {
+  if (value === null || value === undefined || value === "") return "-";
+  if (typeof value === "string" && /^https:\/\//.test(value)) return safeLink(value) || value;
+  if (typeof value === "object") {
+    return Object.entries(value).map(([k, v]) => k + " " + (typeof v === "object" && v !== null ? JSON.stringify(v) : v)).join(", ");
+  }
+  return String(value);
+}
+
+function wfKv(obj) {
+  const entries = Object.entries(obj || {}).filter(([, v]) => v !== null && v !== undefined && v !== "");
+  if (!entries.length) return h("p", { class: "none", text: "Nothing recorded." });
+  return h("dl", { class: "wf-kv" }, entries.flatMap(([k, v]) => [h("dt", { text: k.replace(/_/g, " ") }), h("dd", {}, wfValue(v))]));
+}
+
+function workflowPanel(runId) {
+  const prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  const st = {
+    open: wfStore.get("open", true), theme: wfStore.get("theme", prefersDark ? "dark" : "light"),
+    follow: wfStore.get("follow", false), feature: "", data: null, shown: null, selected: null, tab: "overview",
+    inspShown: null, featKey: null, busy: false, failed: false,
+  };
+
+  const btn = (text, label, onclick, extra) =>
+    h("button", Object.assign({ class: "wf-btn", type: "button", text, "aria-label": label, title: label, onclick }, extra || {}));
+  const featSel = h("select", { "aria-label": "Feature shown in the loop" });
+  const openBtn = btn("", "", () => setOpen(!st.open));
+  const zoomLabel = h("span", { class: "wf-zoom", text: "100%", "aria-live": "off" });
+  const followBtn = btn("Follow", "Follow the running stage", () => {
+    st.follow = !st.follow;
+    wfStore.set("follow", st.follow);
+    graph.setFollow(st.follow);
+    followBtn.setAttribute("aria-pressed", String(st.follow));
+    if (st.follow && st.data && st.data.current) graph.centerOn(st.data.current, false);
+  }, { "aria-pressed": String(st.follow) });
+  const themeBtn = btn("Dark", "Dark theme", () => setTheme(st.theme === "dark" ? "light" : "dark"));
+  const fullBtn = btn("Fullscreen", "Fullscreen", () => toggleFullscreen(), { "aria-pressed": "false" });
+  const metricsEl = h("div", { class: "wf-metrics", "aria-label": "Run metrics" });
+  const healthEl = h("div", { class: "wf-health", "aria-label": "Health" });
+  const canvas = h("div", { "aria-label": "Workflow graph. Arrow keys pan, plus and minus zoom, 0 fits." });
+  const inspector = h("aside", { class: "wf-inspector", "aria-label": "Stage details" });
+  const legend = h("div", { class: "wf-legend", "aria-label": "Legend" },
+    WF_STATUS.map((s) => h("span", {}, h("i", { class: s }), s)),
+    h("span", {}, h("i", { class: "dashed" }), "optional step"));
+  const body = h("div", { class: "wf-body" },
+    h("div", { class: "wf-toolbar", role: "toolbar", "aria-label": "Graph controls" },
+      btn("−", "Zoom out", () => graph.zoomBy(1 / 1.2)), zoomLabel, btn("+", "Zoom in", () => graph.zoomBy(1.2)),
+      btn("Fit", "Fit to view", () => graph.fit()), h("span", { class: "sep" }),
+      btn("Expand all", "Expand all groups", () => { graph.setAllGroups(false); saveCollapsed(); }),
+      btn("Collapse all", "Collapse all groups", () => { graph.setAllGroups(true); saveCollapsed(); }),
+      h("span", { class: "sep" }), followBtn, themeBtn, fullBtn,
+      h("span", { class: "hint", text: "Drag to pan · Ctrl + scroll to zoom · click a stage for details" })),
+    metricsEl, healthEl,
+    h("div", { class: "wf-main" }, canvas, inspector), legend);
+  const root = h("section", { class: "wf-card", "data-theme": st.theme, "aria-label": "Workflow" },
+    h("div", { class: "wf-head" }, h("h2", { text: "Workflow" }),
+      h("span", { class: "wf-subtitle", text: "One run: tests first, code until green, then deliver" }), featSel, openBtn),
+    body);
+
+  const graph = new window.FlowGraph(canvas, {
+    follow: st.follow, collapsed: wfStore.get("collapsed", []),
+    onSelect: (nodeId) => { st.selected = nodeId; renderInspector(true); },
+    onToggle: saveCollapsed,
+    onZoom: (k) => { zoomLabel.textContent = Math.round(k * 100) + "%"; },
+  });
+
+  function saveCollapsed() { wfStore.set("collapsed", [...graph.collapsed]); }
+
+  function setTheme(theme) {
+    st.theme = theme;
+    wfStore.set("theme", theme);
+    root.setAttribute("data-theme", theme);
+    themeBtn.setAttribute("aria-pressed", String(theme === "dark"));
+  }
+
+  function setOpen(open) {
+    st.open = open;
+    wfStore.set("open", open);
+    body.hidden = !open;
+    openBtn.textContent = open ? "Hide" : "Show";
+    openBtn.setAttribute("aria-expanded", String(open));
+    openBtn.setAttribute("aria-label", open ? "Hide the workflow" : "Show the workflow");
+    if (open) pull(true).then(() => graph.fit());
+  }
+
+  /* fullscreen: the browser's on the whole card (inspector included), else a fixed overlay */
+  const isFull = () => document.fullscreenElement === root || root.classList.contains("wf-max");
+  function fullChanged() {
+    const full = isFull();
+    fullBtn.setAttribute("aria-pressed", String(full));
+    fullBtn.textContent = full ? "Exit fullscreen" : "Fullscreen";
+    graph.opts.wheelZoom = full;  // fullscreen has no page to scroll: the wheel zooms
+    requestAnimationFrame(() => graph.fit());
+  }
+  function toggleFullscreen() {
+    if (document.fullscreenElement === root) { document.exitFullscreen(); return; }
+    if (root.classList.contains("wf-max")) { root.classList.remove("wf-max"); fullChanged(); return; }
+    const overlay = () => { root.classList.add("wf-max"); fullChanged(); };
+    if (root.requestFullscreen) root.requestFullscreen().catch(overlay); else overlay();
+  }
+  const onEsc = (ev) => { if (ev.key === "Escape" && root.classList.contains("wf-max")) { root.classList.remove("wf-max"); fullChanged(); } };
+  document.addEventListener("fullscreenchange", fullChanged);
+  document.addEventListener("keydown", onEsc);
+
+  featSel.addEventListener("change", () => {
+    st.feature = featSel.value;
+    pull(true);
+  });
+
+  /* data */
+  async function pull(force) {
+    if (!st.open || (st.busy && !force)) return null;
+    st.busy = true;
+    try {
+      const res = await api("GET", runUrl(runId, "workflow" + (st.feature ? "?feature=" + encodeURIComponent(st.feature) : "")));
+      if (res.ok && res.data && Array.isArray(res.data.nodes)) {
+        st.failed = false;
+        if (res.text !== st.shown) {  // an unchanged graph is not re-rendered
+          st.shown = res.text;
+          st.data = res.data;
+          render();
+        }
+      } else if (res.status !== 404) {
+        st.failed = true;
+        renderHealth();
+      }
+      return res;
+    } catch (err) {
+      st.failed = true;
+      renderHealth();
+      return null;
+    } finally {
+      st.busy = false;
+    }
+  }
+
+  function render() {
+    const data = st.data;
+    const groups = (data.groups || []).map((g) => {
+      const m = g.meta || {};
+      const parts = [];
+      if (m.feature) parts.push(m.feature + " · " + m.index + " of " + m.total + (m.title ? " · " + m.title : ""));
+      if (m.attempts && m.attempts > 1) parts.push("attempt " + m.attempts);
+      let text = parts.join(" · ");
+      if (text.length > 70) text = text.slice(0, 69) + "…";
+      return Object.assign({}, g, { metaText: text });
+    });
+    graph.update(Object.assign({}, data, { groups }));
+    if (st.selected) graph.select(st.selected);
+    renderFeatures();
+    renderMetrics();
+    renderHealth();
+    renderInspector(false);
+  }
+
+  function renderFeatures() {
+    const data = st.data;
+    const key = JSON.stringify([data.features, data.running_feature, st.feature]);
+    if (key === st.featKey) return;  // rebuilding the options would close an open dropdown
+    st.featKey = key;
+    const current = h("option", { value: "", text: "Current feature" + (data.feature && !st.feature ? " (" + data.feature + ")" : "") });
+    featSel.replaceChildren(current, ...(data.features || []).map((f) => h("option", { value: f.id,
+      text: f.id + " · " + (f.title || "untitled") + " — " + String(f.status).replace(/_/g, " ") })));
+    featSel.value = st.feature;
+    featSel.hidden = !(data.features || []).length;
+  }
+
+  function renderMetrics() {
+    const m = st.data.metrics || {};
+    const num = (v) => (typeof v === "number" ? v.toLocaleString() : "-");
+    const items = [
+      ["Elapsed", m.elapsed_s === null || m.elapsed_s === undefined ? "-" : fmtDur(m.elapsed_s)],
+      ["Features", m.features_total ? (m.features_done || 0) + " / " + m.features_total : "-"],
+      ["Tests", typeof m.tests_total === "number" ? m.tests_passed + " / " + m.tests_total : "not run"],
+      ["LLM calls", num(m.llm_calls)],
+      ["Tokens", num(m.tokens)],
+      ["Cost", typeof m.cost_usd === "number" ? "$" + m.cost_usd.toFixed(2) : "-"],
+      ["Errors", num(m.errors)],
+    ];
+    metricsEl.replaceChildren(...items.map(([label, value]) => h("div", { class: "wf-metric" }, h("b", { text: value }), h("span", { text: label }))));
+  }
+
+  function renderHealth() {
+    const hl = (st.data && st.data.health) || {};
+    const chips = [];
+    const chipEl = (kind, text, title) => h("span", { class: "hchip " + kind, text, title: title || text });
+    if (st.failed) chips.push(chipEl("bad", "Workflow data unavailable, retrying"));
+    if (st.data) {
+      chips.push(chipEl(hl.process === "running" ? "ok" : "", "Process " + (hl.process || "unknown")));
+      if (hl.heartbeat === "none") chips.push(chipEl("", "No events yet"));
+      else chips.push(chipEl(hl.heartbeat === "stale" ? "warn" : "ok", "Last event " + fmtDur(hl.last_event_s) + " ago",
+        hl.heartbeat === "stale" ? "No event for over two minutes" : "Heartbeat"));
+      if (hl.llm_error_rate === null || hl.llm_error_rate === undefined) chips.push(chipEl("", "LLM: no calls in 5 min"));
+      else chips.push(chipEl(hl.llm_error_rate > 0.2 ? "bad" : hl.llm_error_rate > 0 ? "warn" : "ok",
+        "LLM errors " + Math.round(hl.llm_error_rate * 100) + "% of " + hl.llm_recent_calls + " calls"));
+      if (typeof hl.disk_free_gb === "number") {
+        chips.push(chipEl(hl.disk_free_pct < 10 ? "bad" : hl.disk_free_pct < 20 ? "warn" : "ok",
+          "Disk " + hl.disk_free_gb + " GB free"));
+      }
+      if (typeof hl.server_uptime_s === "number") chips.push(chipEl("ok", "Server up " + fmtDur(hl.server_uptime_s)));
+    }
+    healthEl.replaceChildren(h("span", { class: "label", text: "Health" }), ...chips);
+  }
+
+  function labelOf(nodeId) {
+    const data = st.data || {};
+    const node = (data.nodes || []).find((n) => n.id === nodeId);
+    if (node) return node.label;
+    const group = (data.groups || []).find((g) => "group:" + g.id === nodeId);
+    return group ? group.label : nodeId;
+  }
+
+  function selectNode(nodeId) {
+    if (nodeId.startsWith("group:")) { graph.toggleGroup(nodeId.slice(6), false); return; }
+    st.selected = nodeId;
+    graph.select(nodeId);
+    graph.centerOn(nodeId, true);
+    renderInspector(true);
+  }
+
+  function renderInspector(force) {
+    const node = st.selected && st.data ? (st.data.nodes || []).find((n) => n.id === st.selected) : null;
+    if (!node) {
+      if (st.inspShown !== "") {
+        inspector.replaceChildren(h("p", { class: "empty", text: "Select a stage to see its status, timing, logs, inputs, outputs, errors and dependencies." }));
+        st.inspShown = "";
+      }
+      return;
+    }
+    const key = JSON.stringify(node) + st.tab;
+    if (!force && key === st.inspShown) return;
+    st.inspShown = key;
+    // the panel is rebuilt while a stage runs: keep keyboard focus and scroll where they were
+    const focusKey = document.activeElement && inspector.contains(document.activeElement)
+      ? document.activeElement.getAttribute("data-fk") : null;
+    const oldPane = inspector.querySelector(".wf-pane");
+    const scroll = oldPane ? oldPane.scrollTop : 0;
+
+    const status = WF_STATUS.includes(node.status) ? node.status : "idle";
+    const close = h("button", { class: "wf-btn", type: "button", text: "×", "aria-label": "Close details", "data-fk": "close",
+      onclick: () => { st.selected = null; graph.select(null); renderInspector(true); } });
+    const head = h("div", { class: "wf-insp-head" },
+      h("div", {}, h("h3", { text: node.label }), h("p", { text: node.sub || "" }),
+        h("span", { class: "wf-status " + status, text: status })), close);
+    const tabs = h("div", { class: "wf-tabs", role: "tablist", "aria-label": "Stage details" }, WF_TABS.map(([tid, label]) => {
+      const count = tid === "logs" ? (node.logs || []).length : tid === "errors" ? (node.errors || []).length : 0;
+      return h("button", { class: "wf-tab", type: "button", role: "tab", "aria-selected": String(st.tab === tid), "data-fk": "tab-" + tid,
+        onclick: () => { st.tab = tid; renderInspector(true); } }, label,
+      count && tid === "errors" ? h("span", { class: "count", text: String(count) }) : (count ? " " + count : ""));
+    }));
+    const pane = h("div", { class: "wf-pane", role: "tabpanel", tabindex: "0" }, ...inspectorPane(node));
+    inspector.replaceChildren(head, tabs, pane);
+    pane.scrollTop = scroll;
+    if (focusKey) {
+      const again = [...inspector.querySelectorAll("[data-fk]")].find((el) => el.getAttribute("data-fk") === focusKey);
+      if (again) again.focus();
+    }
+  }
+
+  function inspectorPane(node) {
+    if (st.tab === "logs") {
+      const logs = node.logs || [];
+      if (!logs.length) return [h("p", { class: "none", text: "No events for this stage yet." })];
+      return [h("div", { class: "wf-log", role: "log" }, logs.slice().reverse().map((e) => {
+        const bad = /error|fail|crash|rate_limit/i.test(e.kind) || !!(e.fields && e.fields.error);
+        return h("div", { class: "row" + (bad ? " bad" : "") }, h("span", { class: "t", text: fmtTime(e.ts) }),
+          h("span", { class: "k", text: e.kind + (e.agent ? "  · " + e.agent : "") }),
+          h("span", { class: "f", text: eventFields(e.fields || {}) }));
+      }))];
+    }
+    if (st.tab === "input") return [wfKv(node.inputs)];
+    if (st.tab === "output") return [wfKv(node.outputs)];
+    if (st.tab === "errors") {
+      const errors = node.errors || [];
+      return errors.length ? [h("ul", { class: "wf-errors" }, errors.map((t) => h("li", { text: t })))]
+        : [h("p", { class: "none", text: "No errors." })];
+    }
+    if (st.tab === "deps") {
+      const depButtons = (ids) => ids.length ? h("div", { class: "wf-deps" }, ids.map((d) => h("button", { class: "wf-btn", type: "button",
+        text: labelOf(d), "data-fk": "dep-" + d, onclick: () => selectNode(d) }))) : h("p", { class: "none", text: "None." });
+      const deps = node.deps || {};
+      const services = deps.services || [];
+      return [h("h4", { text: "Upstream" }), depButtons(deps.upstream || []),
+        h("h4", { text: "Downstream" }), depButtons(deps.downstream || []),
+        h("h4", { text: "Services" }),
+        services.length ? services.flatMap((sv) => [h("p", {}, h("strong", { text: sv.label })), wfKv(sv.metrics)])
+          : h("p", { class: "none", text: "No external services used." })];
+    }
+    const overview = {
+      status: node.status + (node.note ? " (" + node.note + ")" : ""),
+      started: node.started_ts ? fmtTime(node.started_ts) : null,
+      ended: node.ended_ts && node.status !== "running" ? fmtTime(node.ended_ts) : null,
+      processing_time: typeof node.duration_s === "number" ? fmtDur(node.duration_s) : null,
+      attempts: node.attempts || null,
+      group: node.group ? labelOf("group:" + node.group) : null,
+    };
+    const out = [wfKv(overview), h("h4", { text: "Metrics" }), wfKv(node.metrics)];
+    if (node.id === "trail") {
+      out.push(h("h4", { text: "Files" }), h("div", { class: "wf-deps" },
+        h("a", { class: "wf-btn", href: runUrl(runId, "status.md"), target: "_blank", rel: "noopener", text: "status.md" }),
+        h("a", { class: "wf-btn", href: runUrl(runId, "report.md"), target: "_blank", rel: "noopener", text: "report.md" })));
+    }
+    return out;
+  }
+
+  return {
+    root,
+    pull: () => pull(false),
+    start() {
+      setTheme(st.theme);
+      setOpen(st.open);
+      renderInspector(true);
+    },
+    destroy() {
+      document.removeEventListener("fullscreenchange", fullChanged);
+      document.removeEventListener("keydown", onEsc);
+      if (document.fullscreenElement === root) document.exitFullscreen().catch(() => {});
+      graph.destroy();
+    },
+  };
+}
+
+/* ---------- start: last, so every top-level const above is initialised before the first route */
+window.addEventListener("hashchange", route);
+route();
+refreshActive();
+setInterval(refreshActive, 5000);

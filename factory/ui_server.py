@@ -28,6 +28,7 @@ from factory.config import Settings
 from factory.events import RunLog
 from factory.fsutil import write_atomic
 from factory.stacks import BUILTIN
+from factory.workflow import build_workflow
 
 ROOT = Path(__file__).resolve().parent.parent
 UI_DIR = ROOT / "ui"
@@ -46,6 +47,8 @@ STATIC = {
     "/index.html": ("index.html", "text/html; charset=utf-8"),
     "/app.js": ("app.js", "text/javascript; charset=utf-8"),
     "/app.css": ("app.css", "text/css; charset=utf-8"),
+    "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
+    "/flow.css": ("flow.css", "text/css; charset=utf-8"),
     "/coditas-logo.png": ("coditas-logo.png", "image/png"),
 }
 
@@ -372,6 +375,7 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
                 jobs: JobManager | None = None) -> ThreadingHTTPServer:
     manager = jobs or JobManager(settings)
     bind_host = host
+    server_started = time.time()
 
     class Handler(BaseHTTPRequestHandler):
         timeout = REQUEST_TIMEOUT_S
@@ -538,6 +542,9 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
                 if rest == ["events"]:
                     self._events(run_dir, query)
                     return
+                if rest == ["workflow"]:
+                    self._workflow(run_id, run_dir, query)
+                    return
                 if rest in (["status.md"], ["report.md"]):
                     self._text_file(run_dir / rest[0])
                     return
@@ -569,6 +576,24 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
             events = RunLog(run_dir / "events.jsonl").read()
             page = events[after:after + EVENTS_PAGE]
             self._json({"events": page, "next": after + len(page)})
+
+        def _workflow(self, run_id: str, run_dir: Path, query: dict) -> None:
+            feature = query.get("feature", [None])[0] or None
+            if feature is not None and (len(feature) > 64 or not RUN_ID.fullmatch(feature)):
+                raise _HttpError(400, "feature must be a feature id such as F3")
+            status = _read_json(run_dir / "status.json", {})
+            current = manager.active()
+            graph = build_workflow(RunLog(run_dir / "events.jsonl").read(), status if isinstance(status, dict) else {},
+                                   active=bool(current and current["run_id"] == run_id), now=time.time(),
+                                   feature=feature)
+            try:
+                disk = shutil.disk_usage(settings.runs_root)
+                graph["health"]["disk_free_gb"] = round(disk.free / 1e9, 1)
+                graph["health"]["disk_free_pct"] = round(100 * disk.free / disk.total, 1)
+            except OSError:
+                graph["health"]["disk_free_gb"] = None
+            graph["health"]["server_uptime_s"] = round(time.time() - server_started)
+            self._json(graph)
 
         def _change(self, run_id: str, run_dir: Path) -> None:
             data = self._body()

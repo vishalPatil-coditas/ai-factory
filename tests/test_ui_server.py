@@ -611,3 +611,49 @@ def test_host_allowed_rules():
 def test_handler_has_socket_timeout(env):
     assert ui_server.REQUEST_TIMEOUT_S > 0
     assert env.server.RequestHandlerClass.timeout == ui_server.REQUEST_TIMEOUT_S
+
+
+WF_EVENTS = [
+    {"ts": 100.0, "agent": "orchestrator", "kind": "run_start", "run_id": "r1", "problem": "Add tags", "repo_source": "/r"},
+    {"ts": 101.0, "agent": "manager", "kind": "manager", "features": [{"id": "F1", "title": "Tags"},
+                                                                     {"id": "F2", "title": "Search"}]},
+    {"ts": 102.0, "agent": "orchestrator", "kind": "feature_start", "id": "F1", "title": "Tags", "index": 1, "total": 2},
+    {"ts": 103.0, "agent": "orchestrator", "kind": "checkpoint", "feature": "F1", "sha": "abc"},
+    {"ts": 104.0, "agent": "orchestrator", "kind": "feature_end", "id": "F1", "status": "done"},
+    {"ts": 105.0, "agent": "orchestrator", "kind": "feature_start", "id": "F2", "title": "Search", "index": 2, "total": 2},
+    {"ts": 106.0, "agent": "test_writer", "kind": "tests_written", "feature": "F2", "files": ["t.py"]},
+]
+
+
+def test_workflow_route_returns_the_graph(env):
+    make_run(env.settings, "r1", status={"cost_usd": 0.5}, events=WF_EVENTS)
+    code, data = call_json(env.base, "/api/runs/r1/workflow")
+    assert code == 200
+    assert {"nodes", "edges", "groups", "metrics", "health", "features"} <= set(data)
+    nodes = {n["id"]: n for n in data["nodes"]}
+    assert data["feature"] == "F2" and nodes["test_writer"]["status"] == "completed"  # the run is not active here
+    assert data["health"]["process"] == "stopped"
+    assert isinstance(data["health"]["server_uptime_s"], int)
+    assert data["metrics"]["cost_usd"] == 0.5
+
+
+def test_workflow_route_feature_filter_and_validation(env):
+    make_run(env.settings, "r1", events=WF_EVENTS)
+    code, data = call_json(env.base, "/api/runs/r1/workflow?feature=F1")
+    assert code == 200 and data["feature"] == "F1"
+    assert {n["id"]: n for n in data["nodes"]}["commit"]["status"] == "completed"
+    assert call_json(env.base, "/api/runs/r1/workflow?feature=..%2fx")[0] == 400
+
+
+def test_workflow_route_without_files_and_unknown_run(env):
+    make_run(env.settings, "r1")
+    code, data = call_json(env.base, "/api/runs/r1/workflow")
+    assert code == 200 and all(n["status"] == "idle" for n in data["nodes"])
+    assert call_json(env.base, "/api/runs/missing/workflow")[0] == 404
+    assert call(env.base, "/api/runs/..%2f../workflow")[0] in (400, 404)
+
+
+def test_workflow_static_files_are_served(env):
+    for path, ctype in (("/flow.js", "text/javascript"), ("/flow.css", "text/css")):
+        resp = urllib.request.urlopen(env.base + path)
+        assert resp.headers["Content-Type"].startswith(ctype)

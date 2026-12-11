@@ -7,11 +7,12 @@ from pathlib import Path
 import pytest
 
 UI = Path(__file__).resolve().parent.parent / "ui"
-FILES = ("index.html", "app.js", "app.css")
+FILES = ("index.html", "app.js", "app.css", "flow.js", "flow.css")
+SCRIPTS = ("app.js", "flow.js")
 
 # Task 13 routes: the literals app.js may use as /api/ prefixes, and the per-run suffixes it may append.
 API_PREFIXES = {"/api/active", "/api/runs", "/api/runs/"}
-RUN_SUFFIXES = {"", "events", "status.md", "report.md", "answers", "change", "stop", "resume"}
+RUN_SUFFIXES = {"", "events", "status.md", "report.md", "answers", "change", "stop", "resume", "workflow"}
 
 
 def read(name: str) -> str:
@@ -52,8 +53,9 @@ def test_posts_send_json_content_type():
     assert "application/json" in js
 
 
-def test_no_innerhtml_with_data():
-    js = read("app.js")
+@pytest.mark.parametrize("name", SCRIPTS)
+def test_no_innerhtml_with_data(name):
+    js = read(name)
     assert not re.search(r"innerHTML\s*[+]?=", js)
     assert "insertAdjacentHTML" not in js and "document.write" not in js
 
@@ -61,12 +63,16 @@ def test_no_innerhtml_with_data():
 # The brand fonts (Urbanist, Inter) are the only thing the control screen loads from outside; offline it falls back
 # to the system fonts. Nothing else may be fetched from, or sent to, another host.
 FONT_HOSTS = {"fonts.googleapis.com", "fonts.gstatic.com"}
+# XML namespace names are identifiers that are never fetched (createElementNS needs the SVG one).
+NAMESPACES = {"http://www.w3.org/2000/svg"}
 
 
 def test_no_external_urls_except_the_brand_fonts():
     for name in FILES:
         text = strip_comments(read(name))
         for url in re.findall(r"https?://[^\s\"'<>)]+", text):
+            if url in NAMESPACES:
+                continue
             assert url.startswith("https://") and urlparse(url).hostname in FONT_HOSTS, (name, url)
 
 
@@ -162,3 +168,35 @@ def test_js_delivery_lines_match_the_python_ones():
         "l.text + (l.url || l.alt ? ' ' + (l.url || l.alt) : '') + (l.suffix || '')))));")
     result = subprocess.run([node, "-e", script], capture_output=True, text=True, timeout=60, check=True)
     assert json.loads(result.stdout) == [delivery_lines(i) for i in infos]
+
+
+def test_index_loads_the_workflow_graph_before_app_js():
+    html = read("index.html")
+    assert re.search(r'<link[^>]+href="/flow\.css"', html)
+    assert html.index('src="/flow.js"') < html.index('src="/app.js"')
+
+
+def test_flow_js_makes_no_requests_and_exports_flowgraph():
+    """flow.js is a generic renderer: app.js fetches the data, flow.js only draws it."""
+    js = strip_comments(read("flow.js"))
+    assert "window.FlowGraph = FlowGraph" in js
+    assert "fetch(" not in js and "XMLHttpRequest" not in js and "/api/" not in js
+
+
+def test_run_view_has_the_workflow_panel():
+    js = read("app.js")
+    assert "function workflowPanel" in js and 'runUrl(runId, "workflow"' in js
+    assert "wf.pull()" in js  # polled with the rest of the run view
+    assert "res.text !== st.shown" in js  # an unchanged graph is not re-rendered
+
+
+def test_workflow_animations_respect_reduced_motion():
+    css = read("flow.css")
+    assert "prefers-reduced-motion" in css and "animation: none" in css
+    assert "prefers-reduced-motion" in read("flow.js")  # no travelling dots either
+
+
+def test_workflow_has_light_and_dark_themes():
+    css = read("flow.css")
+    assert ".wf-card[data-theme=dark]" in css
+    assert "prefers-color-scheme: dark" in read("app.js")
