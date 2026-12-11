@@ -455,6 +455,27 @@ def test_a_guessed_setup_accepts_assertion_failures_and_rejects_broken_files():
     assert _with_standard_reasons(fixed) == fixed
 
 
+def test_a_guessed_wrong_reason_cannot_reject_assertion_failures():
+    # run 20261211-231516: the guessed node-test setup listed assertion errors as wrong reasons, which are checked
+    # first, so every correct test of f2 and f3 was rejected three times
+    from factory.stack_setup import _BROKEN_TEST_FILE, _with_standard_reasons
+    from factory.verifier import failed_for_right_reason
+    guessed = PYTEST.model_copy(update={"name": "node-node-test", "right_reason": ["AssertionError"], "wrong_reason": [
+        "AssertionError", "ERR_ASSERTION", "actual.*expected", "require is not defined",
+        "Cannot use import statement outside a module", "is not defined in ES module scope",
+        "SyntaxError(?!.*does not provide an export named)"]})
+    fixed = _with_standard_reasons(guessed)
+    assert fixed.wrong_reason[:3] == ["require is not defined", "Cannot use import statement outside a module",
+                                      "is not defined in ES module scope"]
+    assert set(_BROKEN_TEST_FILE) <= set(fixed.wrong_reason)
+    for detail in ["AssertionError: Dashboard should render exactly one TaskStatusPieChart\n\n0 !== 1",
+                   "AssertionError: TaskStatusPieChart.jsx should exist",
+                   "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n+ actual - expected"]:
+        assert failed_for_right_reason(detail, fixed), detail
+    assert not failed_for_right_reason("ReferenceError: require is not defined in ES module scope", fixed)
+    assert _with_standard_reasons(fixed) == fixed
+
+
 def test_the_guessed_setup_in_use_has_the_standard_reasons(mini_repo, env, monkeypatch):
     run_dir, log = env
     monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
