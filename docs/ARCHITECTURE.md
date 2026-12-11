@@ -112,7 +112,7 @@ Each station has one job. The **model alias** is the name the factory sends to t
 | Test writer | Write tests before the code, in the repo's own style | Plan, context, example test | Visible test files and one hold-out file of edge cases | `planner` | `factory/agents/test_writer.py`, `prompts/test_writer.md` |
 | Coder | Change the source so the tests pass | One task, the plan, feedback from the last loop, rules files | Edited files in the run copy (no commits) | `coder` | `factory/coders/` (Aider by default, OpenHands optional) |
 | Verifier | Run the tests and decide pass or fail | The run copy | Passed and failed test ids, crash flag | none (a script) | `factory/verifier.py` |
-| Reviewer | Check the diff against the standards | Diff, `checklists/standards.md` plus rules, the plan | Approved, or a list of required changes | `reviewer` | `factory/agents/reviewer.py`, `prompts/reviewer.md` |
+| Reviewer | Check the diff against the standards | Diff, `checklists/standards.md` plus rules, the plan and its contract, the test status (visible and hidden tests pass) | Approved, or a list of required changes | `reviewer` | `factory/agents/reviewer.py`, `prompts/reviewer.md` |
 | Orchestrator | Keep the order, checkpoint, revert, commit | Everything above | Commits, events, outcome | none (a script) | `factory/orchestrator.py`, `factory/runner.py` |
 | Reporter | Write the status report | The event log and git | `status.json`, `status.md` | none (a script) | `factory/reporter.py` |
 
@@ -121,6 +121,7 @@ Notes:
 - The Test writer is also called once more mid-run to rewrite its own visible tests if they are wrong (`revise_tests`). It may not touch the hold-out file.
 - The Coder never sees the hold-out tests or the hidden-test code. It only hears the **names** of hold-out tests that fail.
 - The Coder gets the rules file path (`RULES.md`). Aider passes it as `--read`; the OpenHands prompt lists it as a read-only file to follow (`factory/coders/base.py`, `coder_prompt`).
+- Once the visible tests are committed, the Coder also gets them as read-only files (`CoderAdapter.test_files`, set per feature by `run_feature`; Aider `--read`, and the prompt says "Make these tests pass"). Hold-out files are never in that list: they are in `run_dir/holdout/` by then.
 - The Test writer does not get the rules text. The Planner does, and is told to put checkable rules into the acceptance criteria, which the Test writer then tests.
 - The models used in the trial are in the table in [README.md](../README.md#models-litellmyaml-proxy-key-sk-factory-local). On Saturday they are edited in `litellm.yaml` to the organisers' models.
 
@@ -175,7 +176,7 @@ A **run verdict** is `full_green` (all features done), `partial` (at least one d
 - **Analyst context** (`factory/agents/analyst.py`). `CONTEXT.md` holds the file list from `git ls-files`, an index of public symbols (Python by `ast`, other languages by regexes from the stack profile, capped at 300 lines), one existing test file as a style example (the smallest one that declares tests), the stack and test command, and a short summary from the `cheap` model. It is cached per commit and profile in `<runs folder>/.context-cache`.
 - **Rules collection** (`collect_rules`). The text of every file in the factory's `rules/` folder (except its own `README.md`) comes first, then the target repo's rules files: `AGENTS.md`, `CLAUDE.md`, `.cursorrules`, `.cursor/rules/**`, `.github/copilot-instructions.md`, `CONTRIBUTING.md`, `**/SKILL.md`, `skills/**`, `docs/**/*standard*`, `docs/**/*guideline*`. The result is cut at 12,000 characters and written to `RULES.md` in the run folder. See [rules/README.md](../rules/README.md).
 - **Example test.** The Test writer gets the example test so new tests follow the repo's own layout, imports and naming (`example_test`). New test files must have `factory` in the file name, and hold-out files `holdout` as well, so the factory's files are easy to identify (`factory/agents/test_writer.py`).
-- **Fixed contract.** The Manager copies names, signatures, routes and file paths from the problem statement into each feature's `contract`. The Planner and Test writer are told to use them exactly (`feature_request` in `factory/agents/manager.py`). This is the main defence against hidden tests that call names we guessed wrong.
+- **Fixed contract.** The Manager copies names, signatures, routes and file paths from the problem statement into each feature's `contract`. The Planner and Test writer are told to use them exactly (`feature_request` in `factory/agents/manager.py`). After planning, `run_feature` copies the feature's contract into `Plan.contract` itself (`contract_of`), so the Test writer, Coder and Reviewer prompts show it under "Fixed contract (use these names exactly)" whatever the Planner returned. This is the main defence against hidden tests that call names we guessed wrong.
 
 ### Stack profiles
 

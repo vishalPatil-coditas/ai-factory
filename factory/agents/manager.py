@@ -10,6 +10,7 @@ from factory.schemas import Feature, ManagerPlan
 
 MAX_PROBLEM_CHARS = 30_000
 _TRUNCATED = "\n[... problem truncated ...]"
+CONTRACT_HEADING = "## Fixed contract (use these names exactly)"
 
 
 def _limited_plan(max_features: int) -> type[ManagerPlan]:
@@ -56,7 +57,7 @@ def feature_request(feature: Feature, plan: ManagerPlan, answers: dict[str, str]
     lines += ["## Acceptance criteria", *(f"- {c}" for c in feature.acceptance_criteria), ""]
     if feature.contract:
         lines += [
-            "## Fixed contract (use these names exactly)",
+            CONTRACT_HEADING,
             *(f"- {c}" for c in feature.contract),
             "",
         ]
@@ -69,3 +70,24 @@ def feature_request(feature: Feature, plan: ManagerPlan, answers: dict[str, str]
         else:
             lines.append(f"- Q: {q.question} A (assumed): {q.default_assumption}")
     return "\n".join(lines) + "\n"
+
+
+def contract_of(request: str) -> list[str]:
+    """The Fixed contract items `feature_request` wrote into `request`; [] when it has none.
+
+    Each item starts with "- "; a line without it continues the item above (an item with a line break).
+    """
+    items: list[str] = []
+    lines = request.splitlines()
+    try:
+        start = lines.index(CONTRACT_HEADING) + 1
+    except ValueError:
+        return items
+    for line in lines[start:]:
+        if not line.strip() or line.startswith("## "):
+            break
+        if line.startswith("- "):
+            items.append(line[2:])
+        elif items:
+            items[-1] += "\n" + line
+    return items

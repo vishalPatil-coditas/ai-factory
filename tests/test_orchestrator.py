@@ -1300,3 +1300,88 @@ def _before_drop(repo, rel):
     rev = "HEAD~1" if "drop unfinished tests" in msg else "HEAD"
     return subprocess.run(["git", "-C", str(repo), "show", f"{rev}:{rel}"], capture_output=True, text=True,
                           check=True).stdout
+
+
+# --- Fixed contract, the Coder's read-only tests, the Reviewer's test status --------------------
+
+
+CONTRACT_REQUEST = REQUEST + "\n## Acceptance criteria\n- mul\n\n## Fixed contract (use these names exactly)\n" \
+    "- calc.mul(a, b) -> number\n- file: calc.py\n\n## Overall problem\nmath\n"
+
+
+def test_contract_comes_from_the_feature_not_the_planner(mini_repo, tmp_path):
+    plan = dict(PLAN, contract=["multiply(x, y)"])  # a model that "improves" the contract is ignored
+    llm = FakeLLM({"planner": [json.dumps(plan)], "test_writer": writer_reply(MUL_TEST), "reviewer": [APPROVED]})
+    coder = FakeCoder([add_mul])
+    fc = make_fc(mini_repo, tmp_path, llm, coder)
+    out = feature(fc, request=CONTRACT_REQUEST)
+    assert out.status == "done"
+    contract = ["calc.mul(a, b) -> number", "file: calc.py"]
+    saved = json.loads((fc.run_dir / "plans" / "f1.json").read_text(encoding="utf-8"))
+    assert saved["contract"] == contract
+    assert coder.plans[0].contract == contract
+    heading = "Fixed contract (use these names exactly):\n- calc.mul(a, b) -> number\n- file: calc.py"
+    for agent in ("test_writer", "reviewer"):
+        [prompt] = [text for a, text in llm.prompts if a == agent]
+        assert heading in prompt, agent
+        assert "multiply(x, y)" not in prompt
+
+
+def test_no_contract_renders_none(mini_repo, tmp_path):
+    llm = make_llm([APPROVED])
+    coder = FakeCoder([add_mul])
+    run(mini_repo, tmp_path, llm, coder)
+    assert coder.plans[0].contract == []
+    [prompt] = [text for a, text in llm.prompts if a == "test_writer"]
+    assert "Fixed contract (use these names exactly):\n(none)" in prompt
+
+
+def test_coder_reads_the_visible_tests_never_the_holdout(mini_repo, tmp_path):
+    seen: list[bool] = []
+
+    def check_then(edit):
+        def run_edit(repo):
+            seen.append((repo / HOLDOUT_REL).exists())
+            edit(repo)
+
+        return run_edit
+
+    coder = FakeCoder([check_then(abs_mul), check_then(add_mul)])
+    coder.read_files = [tmp_path / "RULES.md"]
+    coder.test_files = [tmp_path / "stale_from_an_earlier_feature.py"]
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(MUL_TEST, holdout=HOLDOUT)), coder)
+    assert out.status == "done" and out.loops == 2
+    assert seen == [False, False]
+    assert len(coder.test_files_seen) == 2
+    for files in coder.test_files_seen:
+        assert [p.relative_to(fc.repo).as_posix() for p in files] == ["tests/test_factory_mul.py"]
+    assert coder.read_files == [tmp_path / "RULES.md"]  # the rules files are untouched
+
+
+def test_coder_tests_helper_drops_holdout_names(tmp_path):
+    from factory.orchestrator import _coder_tests
+
+    visible = tmp_path / "tests" / "test_factory_a.py"
+    odd = tmp_path / "tests" / "test_factory_holdout_b.py"  # named like a hold-out: never shown
+    listed = tmp_path / "tests" / "test_factory_c.py"
+    gone = tmp_path / "tests" / "test_factory_gone.py"
+    for p in (visible, odd, listed):
+        p.parent.mkdir(parents=True, exist_ok=True)
+        p.write_text("x\n", encoding="utf-8")
+    assert _coder_tests(tmp_path, [visible, odd, listed, gone], ["tests/test_factory_c.py"]) == [visible]
+
+
+def test_no_valid_tests_gives_the_coder_no_test_files(mini_repo, tmp_path):
+    bad = "def test_mul(:\n"
+    coder = FakeCoder([add_mul])
+    coder.test_files = [tmp_path / "stale.py"]
+    run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(bad, bad, bad)), coder)
+    assert coder.test_files_seen == [[]]
+
+
+def test_reviewer_hears_the_test_status(mini_repo, tmp_path):
+    llm = make_llm([APPROVED], writer=writer_reply(MUL_TEST, holdout=HOLDOUT))
+    out, fc = run(mini_repo, tmp_path, llm, FakeCoder([add_mul]))
+    assert out.status == "done"
+    [prompt] = [text for a, text in llm.prompts if a == "reviewer"]
+    assert "All new tests for this feature pass (1 visible, 1 hidden), and the existing test suite is green." in prompt

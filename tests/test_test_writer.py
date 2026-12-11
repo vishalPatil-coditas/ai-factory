@@ -316,3 +316,18 @@ def test_revise_tests_rejects_holdout_files(mini_repo: Path):
     revise_tests(PLAN, "CTX", mini_repo, llm, files, "f", "d", retries=2, profile=PY)
     assert len(llm.calls) == 2
     assert not (mini_repo / "tests" / "test_factory_x_holdout.py").exists()
+
+
+def test_test_writer_prompts_show_the_contract_once(mini_repo: Path):
+    plan = PLAN.model_copy(update={"contract": ["subtract(a, b) -> int"]})
+    llm = FakeLLM({"test_writer": [reply("tests/test_factory_contract.py")]})
+    write_tests(plan, "CTX", mini_repo, llm, feedback=None, retries=1, profile=PY, example="")
+    prompt = llm.prompts[0][1]
+    assert "Fixed contract (use these names exactly):\n- subtract(a, b) -> int" in prompt
+    assert '"contract"' not in prompt.split("Respond with JSON")[0]  # not repeated inside the plan JSON
+    assert "public entry point" in prompt and "exact error message" in prompt
+
+    files = _owned(mini_repo)
+    llm = FakeLLM({"test_writer": [revision("tests/test_factory_feature.py")]})
+    revise_tests(plan, "CTX", mini_repo, llm, files, "FAIL", "DIFF", retries=1, profile=PY)
+    assert "Fixed contract (use these names exactly):\n- subtract(a, b) -> int" in llm.prompts[0][1]

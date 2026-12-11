@@ -33,6 +33,8 @@ class Plan(BaseModel):
     tasks: list[Task] = Field(min_length=1, max_length=6)
     test_plan: list[str]
     assumptions: list[str]
+    # the feature's Fixed contract (exact names); set by the orchestrator from the feature, never trusted from the model
+    contract: list[str] = []
 
 
 class ReviewResult(BaseModel):

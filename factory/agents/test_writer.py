@@ -90,7 +90,8 @@ def write_tests(
         test_cmd=" ".join(profile.test_cmd),
         hints=profile.test_writer_hints,
         example=example or "(the repository has no test file yet)",
-        plan=plan.model_dump_json(indent=2),
+        plan=plan.model_dump_json(indent=2, exclude={"contract"}),
+        contract=prompts.bullets(plan.contract),
         context=context,
         feedback=(
             f"\nPrevious attempt failed with this output. Fix the tests so this does not recur:\n{feedback}\n"
@@ -177,7 +178,8 @@ def revise_tests(
         stack=profile.name,
         test_cmd=" ".join(profile.test_cmd),
         hints=profile.test_writer_hints,
-        plan=plan.model_dump_json(indent=2),
+        plan=plan.model_dump_json(indent=2, exclude={"contract"}),
+        contract=prompts.bullets(plan.contract),
         context=context,
         tests=current,
         failures=failures,

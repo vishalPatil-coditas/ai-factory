@@ -20,9 +20,10 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from factory.agents.analyst import example_test
+from factory.agents.manager import contract_of
 from factory.agents.planner import make_plan
-from factory.agents.reviewer import review
-from factory.agents.test_writer import remove_tests, revise_tests, write_tests
+from factory.agents.reviewer import review, status_line
+from factory.agents.test_writer import HOLDOUT_MARKER, remove_tests, revise_tests, write_tests
 from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
 from factory.events import RunLog
@@ -286,6 +287,14 @@ def _without_sunset_docs(read_files: list[Path]) -> list[Path]:
     return [p for p in read_files if SUNSET_DOCS.as_posix() not in Path(p).as_posix()]
 
 
+def _coder_tests(repo: Path, visible: list[Path], holdout: list[str]) -> list[Path]:
+    """The visible test files the Coder reads (read-only). Never a hold-out file: those were moved to the
+    run's stash before this point, and anything named like one is left out as well."""
+    hidden = set(holdout)
+    return [p for p in visible if p.is_file() and Path(p).relative_to(repo).as_posix() not in hidden
+            and HOLDOUT_MARKER not in Path(p).name.lower()]
+
+
 def sunset_docs(repo: Path, plan: Plan) -> list[Path]:
     """Sunset component docs (installed with the package) whose component the plan mentions, at most 5."""
     folder = repo / SUNSET_DOCS
@@ -385,6 +394,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             return outcome("failed", "baseline crashed")
 
         plan = make_plan(request, fc.context, llm, settings.json_retries, rules=fc.rules)
+        plan.contract = contract_of(request)  # the feature's own contract, never the model's copy of it
         plans_dir = fc.run_dir / "plans"
         plans_dir.mkdir(parents=True, exist_ok=True)
         (plans_dir / f"{feature_id}.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8",
@@ -392,6 +402,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         log("plan", summary=plan.summary, tasks=[t.id for t in plan.tasks])
         docs = sunset_docs(repo, plan)
         fc.coder.read_files = [*_without_sunset_docs(fc.coder.read_files), *docs]
+        fc.coder.test_files = []  # this feature's visible tests are added once they are committed
         if docs:
             log("sunset_docs", files=[p.name for p in docs])
 
@@ -461,6 +472,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             return len(new_ids & result.passed)
 
         tests_sha = checkpoint_sha = commit_all(repo, f"factory: {tag} tests: {title}")
+        fc.coder.test_files = _coder_tests(repo, visible, holdout)
         checkpoint_new = new_passed(r_vis) if r_vis is not None and new_ids else 0
         checkpoint_result = r_vis
         checklist = fc.checklist
@@ -689,7 +701,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     continue
 
             try:
-                result = review(diff_text(repo, start_sha), checklist + waiver_note, plan, llm, settings.json_retries)
+                result = review(diff_text(repo, start_sha), checklist + waiver_note, plan, llm, settings.json_retries,
+                                tests=status_line(new_total, holdout_total if holdout else 0, len(known_failing)))
             except Exception as exc:  # a provider outage must not void a verified-green feature
                 log("review_unavailable", loop=loop, error=f"{type(exc).__name__}: {exc}"[:500])
                 approved, status = None, "done"
