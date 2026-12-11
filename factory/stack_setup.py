@@ -1,10 +1,13 @@
 """Stack resolution at the start of a run: how to install and test the target repo.
 
-Order (spec 5.2.1): explicit override, then a detected built-in profile, then a profile proposed by
-the planner model, then a question to the operator. A profile is accepted only if its install
-commands succeed and the baseline test run does not crash (a run with zero tests is accepted).
+Order (spec 5.2.1): explicit override, then the setup that last worked for this repository (remembered while its
+manifest and CI files stay the same), then a detected built-in profile, then a profile proposed by the planner model,
+then a question to the operator. A profile is accepted only if its install commands succeed and the baseline test run
+does not crash; a run with zero tests is accepted only for a repository without test files.
 """
 
+import fnmatch
+import hashlib
 import json
 import os
 import re
@@ -45,9 +48,25 @@ _MANIFEST_GLOBS = [
     "package.json", "pom.xml", "build.gradle*", "go.mod", "Cargo.toml", "*.csproj", "Gemfile",
     "pyproject.toml", "requirements*.txt", "Makefile",
 ]
+# What the model is shown besides the file list (run 20261212-000305: it saw only the root package.json, whose test
+# script chains `npm test --prefix ...`, and invented a `node -e` program that ran no test): manifest files in
+# sub-folders too, the CI files that show how the tests are really run, and the start of a few test files, whose
+# imports name the test runner.
+MAX_EVIDENCE_CHARS = 24000
+MAX_CI_CHARS = 3000
+MAX_TEST_SAMPLES = 2
+MAX_TEST_SAMPLE_LINES = 25
+MAX_MANIFEST_DEPTH = 2  # folders below the root
+_CI_GLOBS = [
+    ".github/workflows/*.yml", ".github/workflows/*.yaml", ".gitlab-ci.yml", ".circleci/config.yml",
+    "azure-pipelines.yml", "bitbucket-pipelines.yml", "Jenkinsfile",
+]
+_VENDOR_DIRS = {"node_modules", "vendor", "dist", "build", "target", ".venv", "venv", "__pycache__"}
+_TEST_WORKFLOW = re.compile(r"(?i)\bci\b|test|check|build|pr\b")
+MEMORY_DIR = ".stack-memory"  # next to the run folders: one file per repository
 _IMPORT_FAILURE = re.compile(r"ModuleNotFoundError|ImportError")
 _STACK_QUESTION = "What command runs the tests and writes a JUnit XML report? Use {junit} for the report path."
-Source = Literal["override", "detected", "llm", "answer"]
+Source = Literal["override", "remembered", "detected", "llm", "answer"]
 
 # Failures that mean the new test file itself cannot load, whatever the code under test does. The generic
 # right_reason accepts any "error", so without these a test that crashes on load counts as red for the right
@@ -257,20 +276,112 @@ def try_profile(
     return attempt.result, attempt.reason
 
 
+def _tracked(repo: Path) -> list[str]:
+    try:
+        return [p for p in _git(repo, "ls-files", "-z").split("\0") if p]
+    except FactoryError:
+        return []
+
+
+def _evidence_files(repo: Path) -> tuple[list[str], list[str]]:
+    """Repo-relative manifest files (root first, then up to MAX_MANIFEST_DEPTH folders down) and CI files."""
+    root = [p.name for pattern in _MANIFEST_GLOBS for p in sorted(Path(repo).glob(pattern)) if p.is_file()]
+    manifests, ci = [], []
+    for rel in dict.fromkeys([*root, *_tracked(repo)]):  # the root as it is on disk, then every tracked file
+        path = PurePosixPath(rel)
+        if any(fnmatch.fnmatchcase(rel, g) for g in _CI_GLOBS):
+            ci.append(rel)
+        elif (len(path.parts) - 1 <= MAX_MANIFEST_DEPTH and not _VENDOR_DIRS & set(path.parts[:-1])
+              and any(fnmatch.fnmatchcase(path.name, g) for g in _MANIFEST_GLOBS)):
+            manifests.append(rel)
+    manifests.sort(key=lambda r: (len(PurePosixPath(r).parts), r))
+    # the workflows that run the tests first, so a size cut drops release and housekeeping workflows instead
+    return manifests, sorted(ci, key=lambda r: (not _TEST_WORKFLOW.search(PurePosixPath(r).name), r))
+
+
+def _read(repo: Path, rel: str) -> str | None:
+    try:
+        return (Path(repo) / rel).read_text(encoding="utf-8", errors="replace")
+    except OSError:
+        return None
+
+
+def _test_samples(repo: Path) -> list[str]:
+    """Up to MAX_TEST_SAMPLES test files, from different folders where the repository has several."""
+    picked: list[str] = []
+    folders: set[str] = set()
+    for rel in _repo_test_files(repo, _GENERIC):
+        folder = PurePosixPath(rel).parts[0]
+        if folder not in folders:
+            folders.add(folder)
+            picked.append(rel)
+        if len(picked) == MAX_TEST_SAMPLES:
+            break
+    return picked
+
+
 def _manifests(repo: Path) -> str:
+    """The evidence the model works from: manifests, CI files and the start of a few test files, labelled by path."""
+    manifests, ci = _evidence_files(repo)
     chunks: list[str] = []
-    seen: set[Path] = set()
-    for pattern in _MANIFEST_GLOBS:
-        for path in sorted(Path(repo).glob(pattern)):
-            if path in seen or not path.is_file():
-                continue
-            seen.add(path)
-            try:
-                text = path.read_text(encoding="utf-8", errors="replace")
-            except OSError:
-                continue
-            chunks.append(f"--- {path.name} ---\n{text[:MANIFEST_MAX_CHARS]}")
-    return "\n\n".join(chunks) or "(none)"
+    for rels, limit, label in ((manifests, MANIFEST_MAX_CHARS, ""), (ci, MAX_CI_CHARS, "CI file ")):
+        for rel in rels:
+            text = _read(repo, rel)
+            if text is not None:
+                chunks.append(f"--- {label}{rel} ---\n{text[:limit]}")
+    for rel in _test_samples(repo):
+        text = _read(repo, rel)
+        if text is not None:
+            head = "\n".join(text.splitlines()[:MAX_TEST_SAMPLE_LINES])
+            chunks.append(f"--- start of test file {rel} ---\n{head}")
+    out = "\n\n".join(chunks) or "(none)"
+    return out if len(out) <= MAX_EVIDENCE_CHARS else out[:MAX_EVIDENCE_CHARS] + "\n... (cut)"
+
+
+def _fingerprint(repo: Path) -> str:
+    """A hash of the manifest and CI files: when it changes, a remembered setup may no longer fit."""
+    manifests, ci = _evidence_files(repo)
+    digest = hashlib.sha256()
+    for rel in sorted([*manifests, *ci]):
+        digest.update(rel.encode() + b"\0" + (_read(repo, rel) or "").encode() + b"\0")
+    return digest.hexdigest()
+
+
+def _memory_file(repo: Path, run_dir: Path) -> Path | None:
+    """Where this repository's last working setup is kept: keyed by its first commit, so every clone of it (with or
+    without a .git suffix on the URL) finds the same file. None for a repository without history."""
+    try:
+        roots = sorted(_git(repo, "rev-list", "--max-parents=0", "HEAD").split())
+    except FactoryError:
+        return None
+    if not roots:
+        return None
+    return Path(run_dir).parent / MEMORY_DIR / f"{hashlib.sha256(' '.join(roots).encode()).hexdigest()[:16]}.json"
+
+
+def _recall(memory: Path | None, fingerprint: str) -> StackProfile | None:
+    if memory is None or not memory.is_file():
+        return None
+    try:
+        saved = json.loads(memory.read_text(encoding="utf-8"))
+        if saved.get("fingerprint") != fingerprint:
+            return None
+        profile = StackProfile.model_validate(saved["profile"])
+    except (OSError, ValueError, KeyError, ValidationError):
+        return None
+    # a guessed setup gets today's standard reasons, which may have changed since it was saved
+    return _with_standard_reasons(profile) if saved.get("source") == "llm" else profile
+
+
+def _remember(memory: Path | None, fingerprint: str, profile: StackProfile, source: str) -> None:
+    if memory is None:
+        return
+    try:
+        memory.parent.mkdir(parents=True, exist_ok=True)
+        memory.write_text(json.dumps({"fingerprint": fingerprint, "source": source,
+                                      "profile": profile.model_dump(mode="json")}, indent=2), encoding="utf-8")
+    except OSError:
+        pass  # memory is a shortcut: without it the next run guesses again
 
 
 def _file_list(repo: Path) -> str:
@@ -308,7 +419,7 @@ def _llm_profile(repo: Path, llm: LLMClient, settings: Settings, feedback: str) 
     )
 
 
-_GUESSED: tuple[Source, ...] = ("detected", "llm")  # the factory's own guesses; the operator's are not second-guessed
+_GUESSED: tuple[Source, ...] = ("remembered", "detected", "llm")  # the factory's own guesses; the operator's are not second-guessed
 
 
 MAX_TEST_FILES_SHOWN = 3
@@ -362,6 +473,8 @@ def resolve_stack(
     ask: Callable[[Question], str | None],
 ) -> StackResolution:
     repo, run_dir = Path(repo), Path(run_dir)
+    fingerprint = _fingerprint(repo)  # before any install, which may rewrite a lockfile
+    memory = _memory_file(repo, run_dir)
 
     def attempt(profile: StackProfile, source: Source) -> StackResolution | str:
         outcome = _attempt(repo, profile, run_dir, settings)
@@ -373,6 +486,8 @@ def resolve_stack(
                 reason=outcome.reason)
         if outcome.result is None:
             return outcome.reason
+        if source in ("llm", "answer"):
+            _remember(memory, fingerprint, profile, source)
         exclude_artifacts(repo, outcome.profile)
         log.log("stack", "stack", name=outcome.profile.name, source=source, test_cmd=outcome.profile.test_cmd,
                 baseline=_describe(outcome.result))
@@ -391,6 +506,12 @@ def resolve_stack(
         if isinstance(resolved, str):
             raise StackUnknown(f"the configured stack {profile.name!r} was rejected: {resolved}")
         return resolved
+
+    remembered = _recall(memory, fingerprint)
+    if remembered is not None:
+        resolved = attempt(remembered, "remembered")
+        if not isinstance(resolved, str):
+            return resolved
 
     for profile in detected:
         resolved = attempt(profile, "detected")
