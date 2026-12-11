@@ -38,6 +38,7 @@ from factory.verifier import parse_junit_files, run_tests
 from factory.workspace import _git, commit_all, head, reset_hard
 
 AGENT = "change_impact"
+INITIAL = "problem"  # the name the initial problem statement is assessed under
 MAX_IDS_IN_PROMPT = 400
 MAX_CHANGE_CHARS = 12_000
 
@@ -48,6 +49,7 @@ class ChangeImpact(BaseModel):
     superseded_criteria: list[str] = []
     superseded_tests: list[str] = []
     replacement_feature: str = ""
+    evidence: str = ""  # the sentence of the change that replaces old behaviour, copied word for word
 
 
 @dataclass
@@ -89,6 +91,19 @@ class ImpactOutcome:
 
 def _lines(items: list[str], empty: str = "(none)") -> str:
     return "\n".join(f"- {i}" for i in items) if items else empty
+
+
+MIN_EVIDENCE_CHARS = 10
+
+
+def _norm(text: str) -> str:
+    return " ".join(text.replace("`", "").replace("\u201c", '"').replace("\u201d", '"').split()).lower()
+
+
+def quoted_in(evidence: str, text: str) -> bool:
+    """True when `evidence` (surrounding quotes and end punctuation ignored) appears word for word in `text`."""
+    quote = _norm(evidence).strip(" \"'.,;:")
+    return len(quote) >= MIN_EVIDENCE_CHARS and quote in _norm(text)
 
 
 def classify(change: str, planned: list[Feature], earlier: list[tuple[str, str, list[str]]],
@@ -423,18 +438,25 @@ def assess(inp: ImpactInput) -> ImpactOutcome:
     files = tracked_test_files(inp.repo, inp.profile)
     impact = classify(inp.text, inp.plan.features, inp.earlier, group_ids(known, inp.files_by_feature, files),
                       inp.llm, settings.json_retries)
+    downgraded = ""
+    if impact.kind == "modifies" and not quoted_in(impact.evidence, inp.text):
+        # a "modifies" must point at the words that replace old behaviour; without them it is a guess that would
+        # delete valid tests, so the change is treated as additive
+        downgraded = impact.evidence[:300] or "(none given)"
+        impact = ChangeImpact(kind="additive", reason=f"downgraded, quote not found in the change: {impact.reason}")
     named = list(dict.fromkeys(impact.superseded_tests))
     valid = [i for i in named if i in known]
     ignored = [i for i in named if i not in known]
     log.log(AGENT, "change_impact", name=inp.name, impact=impact.kind, reason=impact.reason[:300],
             superseded_criteria=impact.superseded_criteria[:20], superseded_tests=valid[:50], ignored=ignored[:50],
-            replacement_feature=impact.replacement_feature)
+            replacement_feature=impact.replacement_feature, **({"downgraded_evidence": downgraded} if downgraded else {}))
     record: dict[str, Any] = {"impact": impact.model_dump(), "retired": [], "sha": ""}
     if impact.kind != "modifies":
         write_atomic(inp.marker, json.dumps(record, indent=2))
         return ImpactOutcome(inp.plan)
 
-    cap = max(0, settings.supersede_max_tests)
+    # the original problem retires the repository's own tests, written by its maintainers: a tighter cap
+    cap = max(0, settings.supersede_initial_max_tests if inp.name == INITIAL else settings.supersede_max_tests)
     over = valid[cap:]
     if over:
         log.log(AGENT, "tests_supersede_capped", name=inp.name, cap=cap, not_retired=over[:100])

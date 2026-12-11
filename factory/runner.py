@@ -35,7 +35,7 @@ from factory.schemas import Feature, ManagerPlan, Question
 from factory.ship import ShipInput, github_repo
 from factory.state import FeatureState, RunState, load_state, save_state
 from factory.status_push import push_status
-from factory.supersede import ImpactInput
+from factory.supersede import INITIAL, ImpactInput
 from factory.verifier import BuildResult
 from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
 
@@ -305,7 +305,7 @@ def _prepare(s: _Session) -> bool:
 
     plan = hooks.make_features(s.problem, s.context, s.rules, s.llm, settings.json_retries, settings.max_features)
     if settings.supersede_initial and baseline.passed:  # does the problem change what the repo's own tests check?
-        plan = _assess_impact(s, "problem", s.problem, plan, paths.run_dir / "impact.json", test_ids=baseline.ids)
+        plan = _assess_impact(s, INITIAL, s.problem, plan, paths.run_dir / "impact.json", test_ids=baseline.ids)
     s.plan = plan
     write_atomic(paths.features, plan.model_dump_json(indent=2))
     log.log(AGENT, "manager", features=[{"id": f.id, "title": f.title} for f in plan.features],

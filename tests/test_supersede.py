@@ -27,9 +27,11 @@ def git(repo, *args) -> str:
     return subprocess.run(["git", *args], cwd=repo, check=True, capture_output=True, text=True).stdout
 
 
-def impact_json(kind="modifies", tests=(OLD_ID,), criteria=("discount is 10%",), feature="f2") -> str:
+def impact_json(kind="modifies", tests=(OLD_ID,), criteria=("discount is 10%",), feature="f2",
+                evidence="The discount is now 15%") -> str:
     return json.dumps({"kind": kind, "reason": "the discount is now 15%", "superseded_criteria": list(criteria),
-                       "superseded_tests": list(tests), "replacement_feature": feature if kind == "modifies" else ""})
+                       "superseded_tests": list(tests), "replacement_feature": feature if kind == "modifies" else "",
+                       "evidence": evidence if kind == "modifies" else ""})
 
 
 def change_json(title="Discount 15%") -> str:
@@ -148,6 +150,43 @@ def test_modifying_change_retires_the_old_test_in_a_commit_and_plans_replacement
     assert marker["retired"] == [OLD_ID] and marker["sha"] == retire_sha
 
 
+def test_a_modifies_answer_without_a_real_quote_retires_nothing(mini_repo, settings, problem):
+    """The model says "modifies" but quotes words that are not in the change: treated as additive."""
+    feats = ScriptedFeatures({"f1": [writes_discount_tests()], "f2": [done()]})
+    out, _ = run(problem, mini_repo, settings, feats, {
+        "manager": [manager_json(1), change_json()],
+        "change_impact": [impact_json(evidence="The discount must be removed entirely")]})
+    assert out.verdict == "full_green"
+    assert not events_of(out, "tests_superseded")
+    assert "test_discount_is_ten_percent" in (out.paths.repo / "tests" / "test_factory_discount.py").read_text()
+    assert "Replaces earlier behaviour" not in feats.calls[1]["request"]
+    event = events_of(out, "change_impact")[0]
+    assert event["impact"] == "additive" and event["downgraded_evidence"] == "The discount must be removed entirely"
+
+
+def test_quote_matching_ignores_case_spacing_quotes_and_end_punctuation():
+    text = "Rules:\n- The discount is now  15%,\n  not 10%.\n"
+    assert supersede.quoted_in('"the discount is now 15%, not 10%."', text)
+    assert supersede.quoted_in("`The discount` is now 15%", text)
+    assert not supersede.quoted_in("The discount is now 20%", text)
+    assert not supersede.quoted_in("15%", text)  # too short to be evidence
+    assert not supersede.quoted_in("", text)
+
+
+def test_the_problem_statement_retires_at_most_the_initial_cap(mini_repo, settings, problem):
+    settings.supersede_initial_max_tests = 1
+    feats = ScriptedFeatures({"f1": [done()]})
+    both = baseline(passed=("tests.test_calc::test_add", "tests.test_calc::test_add_negative"))
+    out, _ = run(problem, mini_repo, settings, feats, {
+        "manager": [manager_json(1)],
+        "change_impact": [impact_json(tests=["tests.test_calc::test_add_negative", "tests.test_calc::test_add"],
+                                      criteria=(), feature="f1", evidence="a cart and checkout")]},
+        initial=True, base=both)
+    assert out.verdict == "full_green"
+    assert events_of(out, "tests_supersede_capped")[0]["not_retired"] == ["tests.test_calc::test_add"]
+    assert events_of(out, "tests_superseded")[0]["tests"] == ["tests.test_calc::test_add_negative"]
+
+
 def test_additive_change_retires_nothing(mini_repo, settings, problem):
     feats = ScriptedFeatures({"f1": [writes_discount_tests("Add a coupon list.")], "f2": [done()]})
     out, _ = run(problem, mini_repo, settings, feats,
@@ -184,7 +223,8 @@ def test_retirement_that_breaks_the_suite_is_undone(mini_repo, settings, problem
     feats = ScriptedFeatures({"f1": [behave], "f2": [done()]})
     out, _ = run(problem, mini_repo, settings, feats, {
         "manager": [manager_json(1), change_json()],
-        "change_impact": [impact_json(tests=["tests.test_factory_helper::test_helper"])]})
+        "change_impact": [impact_json(tests=["tests.test_factory_helper::test_helper"],
+                                      evidence="Drop the helper tests.")]})
     assert not events_of(out, "tests_superseded")
     failed = events_of(out, "tests_supersede_failed")[-1]
     assert "crashed" in failed["reason"] or "disappeared" in failed["reason"]
@@ -234,7 +274,8 @@ def test_problem_statement_that_changes_repo_tests_retires_them_before_f1(mini_r
     both = baseline(passed=("tests.test_calc::test_add", "tests.test_calc::test_add_negative"))
     out, llm = run(problem, mini_repo, settings, feats, {
         "manager": [manager_json(1)],
-        "change_impact": [impact_json(tests=["tests.test_calc::test_add_negative"], criteria=(), feature="f1")]},
+        "change_impact": [impact_json(tests=["tests.test_calc::test_add_negative"], criteria=(), feature="f1",
+                                       evidence="a cart and checkout")]},
         initial=True, base=both)
     assert out.verdict == "full_green"
     assert "the repository's own tests:\n- tests.test_calc::test_add" in dict(llm.prompts)["change_impact"]

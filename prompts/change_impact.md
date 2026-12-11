@@ -9,6 +9,7 @@ Rules:
   - "superseded_tests" lists the test ids (copied character for character from the list below) whose assertions encode the old behaviour. Name only tests that would fail BECAUSE of the change. Never name a test only because it is in the same file or feature.
   - "replacement_feature" is the id of the planned feature (from "Planned features for this change") that builds the new behaviour.
 - For "additive": "superseded_criteria" and "superseded_tests" are empty and "replacement_feature" is "".
+- For "modifies", "evidence" is the sentence of the change that replaces the old behaviour, copied word for word from "The change" below. If no sentence of the change says the old behaviour is replaced, the answer is "additive". For "additive", "evidence" is "".
 - "reason" is one sentence that says what old behaviour is replaced, or why the change is additive.
 - Do not invent test ids. Do not ask questions.
 
