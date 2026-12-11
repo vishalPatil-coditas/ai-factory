@@ -76,12 +76,32 @@ _ASSERTION_FAILURE = [
 ]
 
 
+# Plain assertion failures, as each common runner reports them. A guessed wrong_reason pattern that matches one of
+# these would reject every correct new test, since wrong_reason is checked first (run 20261211-231516: the model
+# listed "AssertionError", "ERR_ASSERTION" and "actual.*expected" as wrong reasons, and f2 and f3 got no tests).
+_ASSERTION_SAMPLES = [
+    "AssertionError: Dashboard should render exactly one TaskStatusPieChart\n\n0 !== 1",
+    "AssertionError [ERR_ASSERTION]: Expected values to be strictly equal:\n+ actual - expected\n\n- 1\n+ 2",
+    "testCodeFailure: Expected values to be strictly deep-equal:\n+ actual - expected",
+    "Error: expect(received).toBe(expected)\n\nExpected: 2\nReceived: 1",
+    "AssertionError: expected 1 to equal 2",
+    "org.opentest4j.AssertionFailedError: expected: <3> but was: <2>",
+    "assert 2 == 3",
+]
+
+
+def _rejects_assertions(pattern: str) -> bool:
+    return any(re.search(pattern, sample) for sample in _ASSERTION_SAMPLES)
+
+
 def _with_standard_reasons(profile: StackProfile) -> StackProfile:
-    """A guessed profile that accepts assertion failures, rejects test files that cannot load, and lets the Coder
+    """A guessed profile that accepts assertion failures (dropping any guessed wrong_reason that would reject one),
+    rejects test files that cannot load, and lets the Coder
     edit dependency files: a guessed setup often protects package.json or a lockfile, and then the factory can never
     add a library (run 20261211-222201). The built-in setups protect only test-runner config."""
     right = list(dict.fromkeys([*profile.right_reason, *_ASSERTION_FAILURE]))
-    wrong = list(dict.fromkeys([*profile.wrong_reason, *_BROKEN_TEST_FILE]))
+    guessed_wrong = [p for p in profile.wrong_reason if not _rejects_assertions(p)]
+    wrong = list(dict.fromkeys([*guessed_wrong, *_BROKEN_TEST_FILE]))
     protected = [p for p in profile.protected_files if not is_dependency_file(PurePosixPath(p).name)]
     return profile.model_copy(update={"right_reason": right, "wrong_reason": wrong, "protected_files": protected})
 
