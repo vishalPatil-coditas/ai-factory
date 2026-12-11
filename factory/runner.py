@@ -33,6 +33,7 @@ from factory.reporter import (
 from factory.schemas import Feature, ManagerPlan, Question
 from factory.ship import ShipInput, github_repo
 from factory.state import FeatureState, RunState, load_state, save_state
+from factory.status_push import push_status
 from factory.supersede import ImpactInput
 from factory.verifier import BuildResult
 from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
@@ -271,8 +272,10 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
         return _conclude(s, verdict)
     finally:
         # the final snapshot includes run_end; the reporter would have written it too, but not if it never started
-        _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root, settings.team_name,
-                     settings.status_export_path, settings.prices_per_mtok)
+        status = _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root, settings.team_name,
+                              settings.status_export_path, settings.prices_per_mtok)
+        if status is not None:
+            _best_effort(log, "status_push", push_status, status, paths.run_dir, settings, log)
         if reporter is not None:
             _best_effort(log, "stop", _stop_reporter, reporter)
 
