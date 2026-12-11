@@ -272,6 +272,63 @@ def example_test(repo: Path, profile: StackProfile, max_lines: int = 60, near: l
     return rel + "\n" + "\n".join(text.splitlines()[:max_lines])
 
 
+MAX_RELATED_TESTS = 3  # existing test files shown to the Test Writer beside the example
+MAX_RELATED_CHARS = 6000  # one of them
+_IDENT = re.compile(r"[A-Za-z_$][\w$]*")
+
+
+def _terms(files: list[str], contract: list[str]) -> dict[str, int]:
+    """Words that name what a feature touches, with a weight: file stems and code-like identifiers (camelCase,
+    snake_case) are specific (2); a plain word such as "Tasks" also names UI text, so it counts less (1)."""
+    terms: dict[str, int] = {}
+    for rel in files:
+        stem = PurePosixPath(rel).stem.split(".")[0]
+        if len(stem) >= 4 and stem.lower() not in {"index", "main", "utils", "types", "style", "styles"}:
+            terms[stem] = 2
+    for entry in contract:
+        if "/" in entry or entry.count(".") == 1 and " " not in entry:
+            continue  # a path: its stem came in through `files` or names nothing a test would import
+        for word in _IDENT.findall(entry):
+            if len(word) < 4:
+                continue
+            specific = "_" in word or any(c.isupper() for c in word[1:])
+            terms.setdefault(word, 2 if specific else 1)
+    return terms
+
+
+def related_tests(repo: Path, profile: StackProfile, files: list[str], contract: list[str],
+                  skip: str = "") -> str:
+    """The existing test files that check what a feature touches, for the Test Writer: they record behaviour the
+    feature must keep. Run 20261212-005002: a new test expected a link order that 12 existing tests forbid, and
+    the Test Writer never saw them. A file needs a specific term (a file stem or identifier) or two plain words."""
+    terms = _terms(files + [c for c in contract if "/" in c], contract)
+    if not terms:
+        return ""
+    exts = tuple(profile.source_exts)
+    scored: list[tuple[int, str, str]] = []
+    for rel in _repo_files(Path(repo)):
+        if rel == skip or not rel.endswith(exts) or not is_test_path(profile, rel):
+            continue
+        try:
+            if (Path(repo) / rel).stat().st_size > MAX_SOURCE_BYTES:
+                continue
+        except OSError:
+            continue
+        text = _read_text(Path(repo) / rel)
+        if not text or count_test_decls(profile, text) == 0:
+            continue
+        score = sum(w for t, w in terms.items() if re.search(rf"(?<![\w$]){re.escape(t)}(?![\w$])", text))
+        if score >= 2:
+            scored.append((score, rel, text))
+    scored.sort(key=lambda c: (-c[0], c[1]))
+    parts = []
+    for _, rel, text in scored[:MAX_RELATED_TESTS]:
+        if len(text) > MAX_RELATED_CHARS:
+            text = text[:MAX_RELATED_CHARS] + "\n[file cut here]"
+        parts.append(f"File: {rel}\n```\n{text}\n```")
+    return "\n\n".join(parts)
+
+
 def build_context(repo: Path, llm: LLMClient, cache_dir: Path, profile: StackProfile) -> str:
     safe_name = re.sub(r"[^A-Za-z0-9._-]", "_", profile.name)  # an LLM-proposed name may hold "/" or ":"
     cache_file = cache_dir / f"{head(repo)}-{safe_name}.md"

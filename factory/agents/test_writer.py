@@ -83,6 +83,7 @@ def write_tests(
     profile: StackProfile,
     example: str,
     sources: str = "",
+    related: str = "",
 ) -> WrittenTests:
     """Ask the model for new test files, validate them, write them, return absolute paths."""
     prompt = prompts.load(
@@ -92,6 +93,7 @@ def write_tests(
         hints=profile.test_writer_hints,
         example=example or "(the repository has no test file yet)",
         sources=sources or "(none of the files the plan changes exists yet)",
+        related=related or "(none found)",
         plan=plan.model_dump_json(indent=2, exclude={"contract", "acceptance_criteria"}),
         contract=prompts.bullets(plan.contract),
         criteria=numbered_criteria(plan),

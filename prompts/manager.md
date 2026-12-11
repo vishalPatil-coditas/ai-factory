@@ -17,6 +17,7 @@ Rules:
 - "title" is a short title (60 characters or fewer) shown on a status line.
 - "description" says what to build, concretely enough that a planner can work from it. If the feature changes existing behaviour (rather than adding new behaviour), say so in the description and name what changes.
 - Reuse what the repository already has. Extend the existing code; do not build a second version of something that exists.
+- Ask only for the change the problem statement asks for. Where a criterion restates something the problem does not ask to change (for example the order, labels or routes of existing links), its exact output is what the code does now: read it in the repository context, never take it from the way the problem happens to list the items. A list in the problem is not an order unless the problem asks for that order.
 - "acceptance_criteria" are concrete, checkable behaviours (at least one per feature). Write each as an example with exact inputs and the exact output, for example "`pluck('a')` on `[{{a:1}},{{b:2}}]` returns `[1]`", not "pluck works".
 - "depends_on" lists the ids of earlier features this one needs. Only earlier ids are allowed.
 - Feature ids are "f1", "f2", ... in order. Question ids are "q1", "q2", ... in order.

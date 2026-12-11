@@ -52,3 +52,18 @@ def test_test_findings_list_each_failing_test_with_its_own_error():
     assert found[0].where == ["old: AssertionError: 1 != 2"] and found[1].where == ["new1: TypeError: f is not a function"]
     crashed = findings_of_tests(TestResult(passed=set(), failed=set(), crashed=True, output="SyntaxError: x"), set(), set())
     assert crashed[0].gate == "crash" and "SyntaxError: x" in crashed[0].evidence
+
+
+def test_repeat_counter_names_earlier_loops_that_ended_the_same_way():
+    # run 20261212-005002 went regression, tests, regression, tests: every message said "first time"
+    counter = RepeatCounter()
+    regression = [Finding("regression", "12 test(s) that passed before your change now fail")]
+    target = [Finding("tests", "1 of the 7 target test(s) fail")]
+    assert counter.note(regression, 1) == 1 and counter.earlier == []
+    assert counter.note(target, 2) == 1 and counter.earlier == []
+    assert counter.note(regression, 3) == 1 and counter.earlier == [1]
+    assert counter.note(target, 4) == 1 and counter.earlier == [2]
+    assert counter.note(target, 5) == 2 and counter.earlier == [2]  # in a row: loop 4 is not "earlier"
+    text = render(regression, 1, [1])
+    assert text.startswith("Loop 1 ended with this same problem (tests that passed before) too")
+    assert "Loop" not in render(regression, 1, [])

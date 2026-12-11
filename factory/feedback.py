@@ -38,6 +38,7 @@ _TITLES = {
     "collect": "Tests not run",
     "wrong_reason": "Tests failing for the wrong reason",
     "crash": "Test run crashed",
+    "conflict": "Target tests that contradict tests that passed before",
 }
 
 
@@ -99,32 +100,46 @@ def _section(finding: Finding, budget: int) -> str:
     return text[:budget]
 
 
-def render(findings: list[Finding], repeat: int = 1) -> str:
-    """One message for the model: a note when the same problem came back, then one section per finding."""
+def render(findings: list[Finding], repeat: int = 1, earlier: list[int] | None = None) -> str:
+    """One message for the model: a note when the same problem came back (in a row, or after other loops in
+    between: `earlier` lists those loops), then one section per finding."""
     if not findings:
         return ""
     parts = []
+    gates = ", ".join(dict.fromkeys(_TITLES.get(f.gate, f.gate).lower() for f in findings))
     if repeat >= REPEAT_NOTE_FROM:
-        gates = ", ".join(dict.fromkeys(_TITLES.get(f.gate, f.gate).lower() for f in findings))
         parts.append(f"This is loop {repeat} in a row that ends with the same problem ({gates}): what you tried "
                      "did not fix it. Read the output below again and try a different approach; check imports, "
                      "file paths and exact names.")
+    elif earlier:
+        named = ", ".join(map(str, earlier))
+        parts.append(f"Loop {named} ended with this same problem ({gates}) too: you went back to an approach that "
+                     "already failed. Do not undo what the loops since then fixed; change only what the findings "
+                     "below ask.")
     budget = (MAX_FEEDBACK_CHARS - sum(len(p) for p in parts)) // len(findings)
     parts += [_section(f, budget) for f in findings]
     return "\n\n".join(parts)
 
 
 class RepeatCounter:
-    """How many renders in a row had the same set of problems."""
+    """How many renders in a row had the same set of problems, and which earlier loops (not just the one before)
+    ended with it: run 20261212-005002 went A, B, A, B, A and every message said "first time"."""
 
     def __init__(self) -> None:
         self._last: tuple[str, ...] | None = None
+        self._seen: dict[tuple[str, ...], list[int]] = {}
         self.count = 0
+        self.earlier: list[int] = []  # loops before the current run of repeats that ended with the same problem
 
-    def note(self, findings: list[Finding]) -> int:
+    def note(self, findings: list[Finding], loop: int | None = None) -> int:
+        """Record that loop `loop` (the one that produced `findings`) ended this way; return the count in a row."""
         key = tuple(sorted(f.key() for f in findings))
         self.count = self.count + 1 if key == self._last else 1
         self._last = key
+        loops = self._seen.setdefault(key, [])
+        self.earlier = loops[:len(loops) - (self.count - 1)] if self.count > 1 else list(loops)
+        if loop is not None:
+            loops.append(loop)
         return self.count
 
 

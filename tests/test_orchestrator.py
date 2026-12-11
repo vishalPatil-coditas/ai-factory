@@ -963,6 +963,23 @@ def test_new_test_that_contradicts_old_tests_is_revised(mini_repo, tmp_path):
     assert out.status == "done" and (out.new_passed, out.new_total) == (2, 2)
     prompt = next(p for p in seen if "contradict tests that already pass" in p)
     assert "test_add_one" in prompt
+    coder = [e for e in events(fc) if e["kind"] == "feedback" and e["to"] == "coder"]
+    assert coder[0]["gates"] == ["regression", "conflict"]  # loop 1 broke test_add: the Coder hears why
+    assert "Target tests that contradict tests that passed before" in coder[0]["text"]
+    assert "do not repeat the change of loop 1" in coder[0]["text"]
+
+
+def test_coder_hears_of_the_conflict_when_the_revision_does_not_fix_it(mini_repo, tmp_path):
+    bad = revision_reply(("tests/test_factory_mul.py", "def test_mul(:\n"))  # rejected: does not collect
+    llm = make_llm([], writer=writer_reply(CONFLICTING) + [bad])
+    off_by_one = write("calc.py", "def add(a, b): return a + b + 1\ndef mul(a, b): return a * b\n")
+    out, fc = run(mini_repo, tmp_path, llm, FakeCoder([off_by_one, add_mul, off_by_one, noop, noop]))
+    assert "tests_revision_rejected" in kinds(fc)
+    coder = [e for e in events(fc) if e["kind"] == "feedback" and e["to"] == "coder"]
+    assert coder[1]["gates"] == ["tests", "conflict"]  # loop 2 kept old tests green; test_add_one still fails
+    assert "Loop 1 ended with this same problem" in coder[2]["text"]  # loop 3 went back to loop 1's change
+    assert out.status == "partial"
+    assert out.summary.startswith("kept loop 2: 1 of 2 target test(s) pass, tests that passed before still pass")
 
 
 def test_no_revision_when_coder_changed_nothing(mini_repo, tmp_path):

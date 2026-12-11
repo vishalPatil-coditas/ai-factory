@@ -20,7 +20,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from factory import guards
-from factory.agents.analyst import example_test
+from factory.agents.analyst import example_test, related_tests
 from factory.agents.manager import contract_of
 from factory.agents.planner import make_plan
 from factory.agents.reviewer import cited_only, review, status_line
@@ -225,7 +225,7 @@ def _one_line(text: str, limit: int = SUMMARY_MAX_CHARS) -> str:
     return " ".join(text.split())[:limit]
 
 
-def _conflict_note(conflicting: list[str], conflicts: dict[str, list[str]]) -> str:
+def _conflict_note(conflicting: list[str], conflicts: dict[str, tuple[int, list[str]]]) -> str:
     """Tell the Test Writer which of its tests pass only when tests that passed before break."""
     if not conflicting:
         return ""
@@ -233,8 +233,19 @@ def _conflict_note(conflicting: list[str], conflicts: dict[str, list[str]]) -> s
               "tests listed with them, and fail when those tests pass. The tests that passed before describe "
               "behaviour the task does not ask to change: rewrite these new tests so they agree with them.")]
     for nid in conflicting:
-        lines.append(f"- {nid}: passed only when these broke: " + "; ".join(conflicts[nid]))
+        lines.append(f"- {nid}: passed only when these broke: " + "; ".join(conflicts[nid][1]))
     return "\n".join(lines)
+
+
+def _conflict_finding(conflicting: list[str], conflicts: dict[str, tuple[int, list[str]]]) -> Finding:
+    """Tell the Coder that these target tests contradict tests that passed before, so it stops going back and forth
+    between them (run 20261212-005002: five loops between the old order and the new one)."""
+    loops = sorted({conflicts[nid][0] for nid in conflicting})
+    return Finding("conflict", "these target tests passed only when tests that passed before broke",
+                   where=[f"{nid} (passed in loop {conflicts[nid][0]}, which broke: "
+                          f"{'; '.join(_test_name(t) for t in conflicts[nid][1][:3])})" for nid in conflicting],
+                   rule="the tests that passed before win: keep their behaviour, even if these target tests then "
+                        f"fail; do not repeat the change of loop {', '.join(map(str, loops))}")
 
 
 def _test_name(test_id: str) -> str:
@@ -546,11 +557,13 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         tw_feedback: str | None = None
         example = example_test(repo, profile, near=[f for t in plan.tasks for f in t.files])
         sources = plan_sources(repo, plan, profile)
+        related = related_tests(repo, profile, [f for t in plan.tasks for f in t.files], plan.contract,
+                                skip=example.split("\n", 1)[0])
         for attempt in range(1, 2 + settings.test_writer_repairs):
             if tw_feedback:
                 log("feedback", to="test_writer", attempt=attempt, text=tw_feedback[:FEEDBACK_LOGGED])
             written = write_tests(plan, fc.context, repo, llm, tw_feedback, settings.json_retries, profile, example,
-                                  sources)
+                                  sources, related)
             visible, holdout = written.visible, _rel(repo, written.holdout)
             visible_rel = _rel(repo, visible)
             blocked = destructive(None, "tests", files=visible_rel + holdout, attempt=attempt)
@@ -633,6 +646,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         end_reason = "cap"
         unresolved: list[str] = []
         checkpoint_moved = False  # a loop produced a green checkpoint commit
+        checkpoint_loop = 0  # the loop whose result is the current checkpoint
         standards_reverted: set[tuple[str, str]] = set()  # (rule, path) pairs that already cost a revert
         standards_waived: set[str] = set()
         waiver_note = ""
@@ -640,7 +654,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         reassessed = False  # the single in-loop check of old tests that only the change breaks has been used
         # new test id -> old tests that broke in a reverted loop where that new test passed: a sign that the
         # new test contradicts tests that already pass (run 20261212-005002)
-        conflicts: dict[str, list[str]] = {}
+        conflicts: dict[str, tuple[int, list[str]]] = {}
         rejections = 0
         provider_errors = 0  # Coder calls in a row stopped by a model-provider error
         security = SecurityGate(settings, log) if settings.security_check else None
@@ -766,11 +780,12 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             budget_hit = False
             provider_error = ""
             if findings_fresh:
-                repeat, findings_fresh = repeats.note(findings), False
-            coder_feedback = "\n\n".join(part for part in (render(findings, repeat), revert_note) if part) or None
+                repeat, findings_fresh = repeats.note(findings, loop - 1), False
+            coder_feedback = "\n\n".join(part for part in (render(findings, repeat, repeats.earlier), revert_note)
+                                         if part) or None
             if coder_feedback:
                 log("feedback", loop=loop, to="coder", gates=[f.gate for f in findings], repeat=repeat,
-                    text=coder_feedback[:FEEDBACK_LOGGED])
+                    earlier=repeats.earlier, text=coder_feedback[:FEEDBACK_LOGGED])
             revert_note = ""
             for task_index, task in enumerate(plan.tasks):
                 if task_index and over_budget(loop, "between_tasks"):
@@ -868,8 +883,11 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     findings.append(Finding("tests", f"only {now_new} target test(s) pass; {checkpoint_new} passed "
                                                      "before this change"))
                 findings_fresh = True
-                for nid in new_ids & r.passed:
-                    conflicts.setdefault(nid, broken[:5])
+                gained = new_ids & r.passed - (checkpoint_result.passed if checkpoint_result is not None else set())
+                if broken and gained:  # target tests that pass only with old tests broken: they contradict them
+                    for nid in gained:
+                        conflicts.setdefault(nid, (loop, broken[:5]))
+                    findings.append(_conflict_finding(sorted(gained), conflicts))
                 restore(checkpoint_sha, "regression")
                 log("revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
                     new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
@@ -931,7 +949,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     log("revert", loop=loop, reason="security", to_sha=checkpoint_sha)
                     continue
                 checkpoint_sha = commit_all(repo, f"factory: {tag} green after loop {loop}")
-                checkpoint_moved = True
+                checkpoint_moved, checkpoint_loop = True, loop
                 if env_dirty:  # the installed dependencies now match this checkpoint
                     env_dirty, env_sha = False, checkpoint_sha
             checkpoint_new, checkpoint_result = now_new, r
@@ -947,6 +965,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             if not visible_green(r):
                 findings, findings_fresh = findings_of_tests(r, new_ids, baseline.passed - retired_ids,
                                                          known_failing), True
+                if still := sorted(i for i in new_ids & r.failed if i in conflicts):  # the revision did not fix them
+                    findings.append(_conflict_finding(still, conflicts))
                 continue
 
             if holdout:
@@ -1009,7 +1029,12 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 dropped_names.clear()
                 return outcome("failed", "dropping the unfinished tests left the suite red; the partial work was "
                                          "reset to the feature's start. " + summary)
-            return outcome("partial", summary)
+            # what is delivered is the checkpoint, not the last loop (run 20261212-005002 reported a reverted
+            # loop's regression as if it were the result)
+            names = "; ".join(dropped_names[:3]) + (" ..." if len(dropped_names) > 3 else "")
+            kept = (f"kept loop {checkpoint_loop}: {checkpoint_new} of {new_total} target test(s) pass, tests that "
+                    "passed before still pass" + (f"; dropped the unfinished: {names}" if dropped_names else ""))
+            return outcome("partial", f"{kept}. Last loop: {summary}")
         restore(start_sha, "feature_failed")
         checkpoint_sha = start_sha
         return outcome("failed", summary)

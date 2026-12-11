@@ -229,3 +229,18 @@ def test_the_shipped_sunset_rules_carry_the_condition():
     from pathlib import Path
     text = (Path(__file__).resolve().parent.parent / "rules" / "coditas-sunset-ui.md").read_text(encoding="utf-8")
     assert text.startswith("<!-- factory: only-if-repo-uses @coditas-ai/sunset-ui -->")
+
+
+def test_related_tests_shows_existing_tests_of_what_the_feature_touches(mini_repo):
+    # run 20261212-005002: 12 tests fixed the nav order and the Test Writer never saw them
+    from factory.agents.analyst import related_tests
+
+    _write(mini_repo, "src/Sidebar.jsx", "export const navItems = []\n")
+    _write(mini_repo, "tests/test_nav_order.py", "def test_order():\n    assert navItems == ['Dashboard', 'Tasks']\n")
+    _write(mini_repo, "tests/test_words.py", "def test_words():\n    assert 'Tasks' in page\n")
+    _commit(mini_repo, "nav")
+    out = related_tests(mini_repo, PY, ["src/Topbar.jsx"], ["navItems", "Tasks"], skip="tests/test_calc.py")
+    assert "File: tests/test_nav_order.py" in out and "['Dashboard', 'Tasks']" in out
+    assert "test_words" not in out  # one plain word is not enough
+    assert "test_calc" not in out
+    assert related_tests(mini_repo, PY, ["src/Other.jsx"], []) == ""

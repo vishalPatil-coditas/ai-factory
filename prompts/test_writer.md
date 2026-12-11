@@ -9,6 +9,9 @@ Example of an existing test file in this repo (copy its style, imports and layou
 Current contents of the files the plan changes (read them: your tests must match their real structure, names and module style, not a guess):
 {sources}
 
+Existing tests that check the code this feature touches (they record behaviour the feature must keep):
+{related}
+
 Plan:
 {plan}
 
@@ -26,6 +29,7 @@ Stack notes:
 {feedback}
 Rules:
 - Test only the behaviour described by the acceptance criteria and the test plan. Do not test internals.
+- Everything the feature does not set out to change keeps its current behaviour, and the existing tests above decide what that is. Never write a test that contradicts an existing test: where a criterion restates existing behaviour (for example the order, names or routes of existing links) and differs from what an existing test expects, follow the existing test. A list of items in the problem is not an order unless the problem asks for that order.
 - Use every Fixed contract name (function, class, endpoint, file name, signature) EXACTLY as written above, so that tests written now match the code written later.
 - Import the code under test the same way the existing tests do: through the public entry point the example test uses (for example the package itself or `src/index.ts`), not through internal files.
 - Assert an exact error message or status code only when the problem or the acceptance criteria state it. Otherwise assert only the kind of error (for example that it throws or raises, the error type, or a 4xx status).
@@ -43,6 +47,7 @@ Before you answer, check:
 3. No exact error message or status code that the problem or criteria do not state.
 4. Exactly one hold-out file, with "factory" and "holdout" in its name.
 5. Every test name starts with its AC tag (visible and hold-out tests).
+6. No test contradicts an existing test shown above.
 
 Respond with JSON matching this schema:
 {schema}
