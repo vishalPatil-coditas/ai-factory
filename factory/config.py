@@ -28,6 +28,10 @@ class Settings(BaseModel):
     json_retries: int = 3
     status_interval_s: int = 180
     coder_timeout_s: int = 300
+    coder_map_tokens: int = 1024  # Aider's repo map size; smaller keeps Coder requests under a free tier's TPM cap
+    coder_typecheck: bool = True  # TypeScript repos: Aider type-checks after each edit and fixes errors in-session
+    provider_wait_s: int = 60  # after a Coder stopped on a rate limit or too-large request: wait before the next loop
+    provider_error_cap: int = 3  # this many Coder provider errors in a row end the feature's loop
     test_timeout_s: int = 600  # one test run (baseline, verify, scoring)
     install_timeout_s: int = 900  # one dependency install command
     run_budget_s: int = 10800  # wall-clock budget for a whole run

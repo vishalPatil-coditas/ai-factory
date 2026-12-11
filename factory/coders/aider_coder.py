@@ -1,12 +1,15 @@
 """Coder that runs the Aider CLI against a repo, through the LiteLLM proxy."""
 
+import shlex
 import shutil
 import subprocess
+import sys
 import tempfile
 from pathlib import Path
 
 from factory.coders.base import (
     LOG_TAIL_CHARS,
+    PROVIDER_ERROR,
     CoderAdapter,
     CoderResult,
     child_env,
@@ -44,6 +47,20 @@ def _exclude_aider_files(repo: Path) -> None:
             f.write(("" if existing.endswith("\n") or not existing else "\n") + ".aider*\n")
 
 
+MAX_PROVIDER_EVENTS = 20  # provider error lines logged per Coder call
+
+
+def lint_args(repo: Path, enabled: bool = True) -> list[str]:
+    """`--lint-cmd` for a TypeScript repo: after each edit Aider type-checks the project (`factory.typecheck`, which
+    shows only the edited file's errors) and the model fixes a compile error in the same session, instead of a
+    whole loop and a revert. Python needs nothing: Aider's own linter already compiles .py files."""
+    if not enabled or not (repo / "tsconfig.json").is_file():
+        return []
+    cmd = subprocess.list2cmdline([sys.executable]) if sys.platform == "win32" else shlex.quote(sys.executable)
+    check = f"{cmd} -m factory.typecheck"
+    return ["--lint-cmd", f"typescript: {check}", "--lint-cmd", f"tsx: {check}", "--auto-lint"]
+
+
 class AiderCoder(CoderAdapter):
     def __init__(self, settings: Settings, log: RunLog):
         self.settings = settings
@@ -51,7 +68,8 @@ class AiderCoder(CoderAdapter):
 
     def run(self, task: Task, plan: Plan, repo: Path, feedback: str | None) -> CoderResult:
         prompt = coder_prompt(task, plan, feedback, self.read_files, self.test_files, repo)
-        env = child_env(self.settings, {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
+        # unbuffered, so a provider error line reaches the watcher at once and the Coder stops there
+        env = child_env(self.settings, {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8", "PYTHONUNBUFFERED": "1"})
         _exclude_aider_files(repo)
         with tempfile.TemporaryDirectory(prefix="factory-coder-") as tmp:
             message_file = Path(tmp) / "prompt.md"
@@ -76,20 +94,31 @@ class AiderCoder(CoderAdapter):
                 "--line-endings",
                 "lf",
                 "--map-tokens",
-                "1024",
+                str(self.settings.coder_map_tokens),
                 "--edit-format",
                 "diff",
                 "--message-file",
                 str(message_file),
+                *lint_args(repo, self.settings.coder_typecheck),
                 *[arg for path in [*self.read_files, *self.test_files] for arg in ("--read", str(path))],
                 *task.files,
             ]
-            outcome = run_with_timeout(cmd, env=env, timeout=self.settings.coder_timeout_s, cwd=repo)
+            outcome = run_with_timeout(cmd, env=env, timeout=self.settings.coder_timeout_s, cwd=repo,
+                                       abort_on=PROVIDER_ERROR)
         result = CoderResult(
-            ok=outcome.returncode == 0 and not outcome.timed_out,
+            ok=outcome.returncode == 0 and not outcome.timed_out and not outcome.aborted,
             timed_out=outcome.timed_out,
             log_tail=outcome.output[-LOG_TAIL_CHARS:],
+            provider_error=outcome.aborted,
         )
+        # every provider error Aider printed (also the ones it got past) counts as a failed model call, so the
+        # status's rate-limit counter sees the Coder's too
+        errors = [line.strip()[:500] for line in outcome.output.splitlines() if PROVIDER_ERROR.search(line)]
+        if outcome.aborted and outcome.aborted not in errors:
+            errors.append(outcome.aborted)
+        for error in errors[:MAX_PROVIDER_EVENTS]:
+            self.log.log("coder", "llm_call", alias="coder", ok=False, task=task.id, source="aider",
+                         error=f"rate limit or request too large: {error}")
         sent, received = parse_aider_tokens_split(outcome.output)  # full output, not just the logged tail
         if sent or received:
             self.log.log("coder", "llm_call", alias="coder", prompt_tokens=sent, completion_tokens=received,
@@ -101,6 +130,7 @@ class AiderCoder(CoderAdapter):
             task=task.id,
             ok=result.ok,
             timed_out=result.timed_out,
+            provider_error=result.provider_error or None,
             returncode=outcome.returncode,
             log_tail=result.log_tail,
         )

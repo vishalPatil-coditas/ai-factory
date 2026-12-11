@@ -84,6 +84,7 @@ def _crash(message: str) -> TestResult:
 
 
 _LOCATION_TYPE = re.compile(r":\d+: (\S+)\s*$")
+MIN_DEDUP_CHARS = 12  # shorter lines (brackets, "PASSED") repeat for a reason and are kept
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _ANSI_LITERAL = re.compile(r"\\u001b\[[0-9;]*[A-Za-z]")  # escaped colour codes left in text
 
@@ -452,4 +453,19 @@ def summarize_failures(result: TestResult, max_chars: int = 4000) -> str:
     room = max_chars - len(text)
     if room <= 0:
         return text[:max_chars]
-    return text + result.output[-room:]
+    return text + compact_output(result.output)[-room:]
+
+
+def compact_output(text: str) -> str:
+    """Runner output made shorter for the Coder: no colour codes, and a line already shown is not shown again
+    (the same compile error printed once per test file, the same stack frame under every failure)."""
+    seen: set[str] = set()
+    kept: list[str] = []
+    for line in _ANSI_LITERAL.sub("", _ANSI.sub("", text)).splitlines():
+        key = line.strip()
+        if len(key) >= MIN_DEDUP_CHARS:
+            if key in seen:
+                continue
+            seen.add(key)
+        kept.append(line.rstrip())
+    return "\n".join(kept)

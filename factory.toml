@@ -10,6 +10,9 @@ test_revision_after_loops = 2
 json_retries = 3
 status_interval_s = 180
 coder_timeout_s = 300
+coder_map_tokens = 512       # Aider's repo map (default 1024): smaller Coder requests fit a free tier's per-minute cap
+provider_wait_s = 60         # a Coder call stopped on a rate limit or too-large request: wait, then the next loop
+provider_error_cap = 3       # that many in a row end the feature's loop (the retry pass gets another go)
 test_timeout_s = 600         # one test run (baseline, verify, scoring)
 run_budget_s = 10800         # longest a run (or a resume) may work: 3 h
 stop_at = "2026-12-12 16:25" # wind up at this local time whenever the run started (factories stop at 4:30); "" = off

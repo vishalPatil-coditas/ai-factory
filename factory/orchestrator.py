@@ -64,12 +64,25 @@ from factory.workspace import (
 
 AGENT = "orchestrator"
 _now = time.monotonic  # patched in tests
+_sleep = time.sleep  # patched in tests
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 Verdict = Literal["full_green", "partial", "baseline_red", "no_progress", "error"]
 FeatureStatus = Literal["done", "partial", "failed"]
 SUMMARY_MAX_CHARS = 300
 FEEDBACK_INSTALL_CHARS = 3000
+LOG_TAIL_LOGGED = 2000  # of the Coder's output, in the loop's `coder` event
+# reverts of the Coder's own change: its next call hears what was undone
+_CODER_REVERTS = {"destructive", "protected_violation", "install_failed", "regression", "secrets", "standards",
+                  "security", "provider_error"}
+
+
+def _revert_note(gone: list[str]) -> str:
+    note = ("Your previous change was undone: every file is back as it was at the last green checkpoint, so read "
+            "the files again before editing.")
+    if gone:
+        note += " These files you created no longer exist: " + ", ".join(sorted(gone)[:20]) + "."
+    return note
 
 
 @dataclass
@@ -336,13 +349,16 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
     tag = f"f{index}/{total}"
     title = _feature_title(request, feature_id)
     junit_dir = fc.run_dir / "junit" / feature_id
+    # a retry or resume of the feature keeps the earlier pass's reports: pass2-loop-1.xml next to loop-1.xml
+    passes = len(list(junit_dir.glob("*baseline.xml"))) if junit_dir.is_dir() else 0
+    junit_prefix = f"pass{passes + 1}-" if passes else ""
     stash = fc.run_dir / "holdout" / feature_id
 
     def log(kind: str, **fields) -> None:
         fc.log.log(AGENT, kind, feature=feature_id, **fields)
 
     def tests(name: str) -> TestResult:
-        return run_tests(repo, profile, junit_dir / f"{name}.xml", settings.test_timeout_s)
+        return run_tests(repo, profile, junit_dir / f"{junit_prefix}{name}.xml", settings.test_timeout_s)
 
     def destructive(base: str | None, stage: str, files: list[str] | None = None, **fields) -> list[guards.GuardHit]:
         """Destructive operations the agents added since `base` (or in new `files`), found before anything runs
@@ -373,12 +389,21 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
 
     env_dirty = False  # an install ran for a working tree that is not committed
     env_sha: str | None = None  # the commit whose manifests the last install matched
+    revert_note = ""  # told to the Coder on its next call: what the last revert undid
 
     def restore(sha: str, why: str) -> None:
         """reset_hard to `sha`; if dependencies were installed for other manifests, install again
         (best-effort, logged) so a reverted dependency can never make a later loop falsely green."""
-        nonlocal env_dirty, env_sha
+        nonlocal env_dirty, env_sha, revert_note
+        touched: list[str] = []
+        if why in _CODER_REVERTS:
+            try:  # only for the note: never in the way of the reset
+                touched = changed_files(repo, sha)
+            except Exception:
+                pass
         reset_hard(repo, sha)
+        if why in _CODER_REVERTS:
+            revert_note = _revert_note([p for p in touched if not (repo / p).exists()])
         stale = env_dirty or (env_sha is not None and env_sha != sha
                               and bool(_manifests(_changed(repo, env_sha, profile), profile)))
         if not stale:
@@ -510,6 +535,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         waiver_note = ""
         revision_done = False  # the single mid-run test revision has been used (accepted or rejected)
         rejections = 0
+        provider_errors = 0  # Coder calls in a row stopped by a model-provider error
         security = SecurityGate(settings, log) if settings.security_check else None
 
         def revise(loop: int, r: TestResult) -> TestResult | None:
@@ -628,15 +654,35 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 break
             loops = loop
             budget_hit = False
+            provider_error = ""
+            coder_feedback = "\n\n".join(part for part in (feedback, revert_note) if part) or None
+            revert_note = ""
             for task_index, task in enumerate(plan.tasks):
                 if task_index and over_budget(loop, "between_tasks"):
                     budget_hit = True
                     break
-                res = fc.coder.run(task, plan, repo, feedback)
+                res = fc.coder.run(task, plan, repo, coder_feedback)
                 log("coder", loop=loop, task=task.id, ok=res.ok, timed_out=res.timed_out,
-                    log_tail=res.log_tail[-500:])
+                    provider_error=res.provider_error or None, log_tail=res.log_tail[-LOG_TAIL_LOGGED:])
+                if res.provider_error:  # the next task would hit the same wall
+                    provider_error = res.provider_error
+                    break
             if budget_hit:  # half-applied work is discarded by the reset to the last checkpoint below
                 break
+
+            if provider_error:  # nothing to verify: the model never answered; the feedback stays as it was
+                provider_errors += 1
+                restore(checkpoint_sha, "provider_error")
+                log("revert", loop=loop, reason="provider_error", error=provider_error, in_a_row=provider_errors,
+                    to_sha=checkpoint_sha)
+                if provider_errors >= settings.provider_error_cap:
+                    end_reason = "provider"
+                    break
+                wait = max(0.0, min(settings.provider_wait_s, stop_at - _now()))
+                log("provider_wait", loop=loop, seconds=round(wait))
+                _sleep(wait)
+                continue
+            provider_errors = 0
 
             blocked = destructive(checkpoint_sha, "coder", loop=loop)
             if blocked:  # before install or tests run any of it: never run, never committed, never waived
@@ -772,7 +818,11 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             return outcome("done", f"done after {loops} loop(s){note}")
         if holdout:
             log("holdout_not_committed", reason=end_reason, files=holdout)
-        summary = feedback or ("feature budget or deadline reached" if end_reason == "budget" else "no progress")
+        if end_reason == "provider":
+            summary = (f"the model provider failed {settings.provider_error_cap} times in a row "
+                       "(rate limit or request too large)")
+        else:
+            summary = feedback or ("feature budget or deadline reached" if end_reason == "budget" else "no progress")
         if checkpoint_moved:
             if not drop_unfinished_tests():
                 restore(start_sha, "partial_drop_failed")

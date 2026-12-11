@@ -93,7 +93,9 @@ def feature_tests(run_dir: Path, fid: str) -> list[tuple[str, bool]]:
     folder = run_dir / "junit" / fid
     reports = [p for p in folder.glob("*.xml") if p.is_file() and p.stat().st_size > 0] if folder.is_dir() else []
     base = folder / "baseline.xml"
-    latest = max((p for p in reports if p != base), key=lambda p: p.stat().st_mtime, default=None)
+    # a retry pass writes pass2-baseline.xml and so on: a baseline is never the feature's latest result
+    latest = max((p for p in reports if not p.name.endswith("baseline.xml")), key=lambda p: p.stat().st_mtime,
+                 default=None)
     if latest is None:
         return []
     base_passed, base_failed = _ids(base)

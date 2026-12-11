@@ -57,6 +57,21 @@ class LLMClient(ABC):
         )
 
 
+def served_by(resp, headers) -> dict:
+    """Which model really answered (the proxy may have fallen back to another provider) and how many retries and
+    fallbacks the proxy needed, from the reply and LiteLLM's response headers; only the fields that are there."""
+    fields: dict = {}
+    # the reply's own `model` is only the alias asked for; LiteLLM names the deployment that answered in a header
+    model = headers.get("x-litellm-model-name") if headers is not None else None
+    if isinstance(model, str) and model:
+        fields["model"] = model
+    for name, key in (("x-litellm-attempted-fallbacks", "fallbacks"), ("x-litellm-attempted-retries", "retries")):
+        value = headers.get(name) if headers is not None else None
+        if value not in (None, "") and str(value).isdigit():
+            fields[key] = int(value)
+    return fields
+
+
 class ProxyLLM(LLMClient):
     def __init__(self, settings: Settings, log: RunLog):
         self.log = log
@@ -69,7 +84,8 @@ class ProxyLLM(LLMClient):
     def complete(self, alias: str, messages: list[dict], agent: str) -> str:
         start = time.monotonic()
         try:
-            resp = self.client.chat.completions.create(model=alias, messages=messages)
+            raw = self.client.chat.completions.with_raw_response.create(model=alias, messages=messages)
+            resp = raw.parse()
         except Exception as e:
             self.log.log(
                 agent, "llm_call", alias=alias, latency_s=round(time.monotonic() - start, 2),
@@ -85,6 +101,7 @@ class ProxyLLM(LLMClient):
             completion_tokens=usage.completion_tokens if usage else None,
             latency_s=round(time.monotonic() - start, 2),
             ok=True,
+            **served_by(resp, raw.headers),
         )
         return resp.choices[0].message.content or ""
 

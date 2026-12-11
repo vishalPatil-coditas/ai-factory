@@ -1,6 +1,7 @@
 """Coder adapter interface, the coder prompt, and subprocess helpers."""
 
 import os
+import re
 from abc import ABC, abstractmethod
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,12 +13,23 @@ from factory.schemas import Plan, Task
 
 LOG_TAIL_CHARS = 4000
 
+# A model-provider error that waiting does not fix: a rate limit (the proxy has already retried it) or a request
+# larger than the model's per-minute token limit. Only Aider's own error lines count, never the model's text, so
+# a feature about rate limiting cannot stop its own Coder.
+PROVIDER_ERROR = re.compile(
+    r"^\s*litellm\.(RateLimitError|ContextWindowExceededError)\b"
+    r"|^\s*litellm\.\w+Error\b.*(rate[ _-]?limit|\b429\b|\b413\b|too large|tokens per minute|quota)"
+    r"|^\s*The API provider has rate limited you",
+    re.IGNORECASE,
+)
+
 
 @dataclass
 class CoderResult:
     ok: bool
     timed_out: bool
     log_tail: str
+    provider_error: str = ""  # the provider error line the Coder was stopped at, else ""
 
 
 class CoderAdapter(ABC):

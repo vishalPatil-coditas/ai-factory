@@ -32,6 +32,12 @@ litellm_settings:
   request_timeout: 120
 
 router_settings:
+  # The Coder fails fast on what waiting does not fix: one retry on a rate limit (it is often a daily or per-minute
+  # quota), none on a request that is too large or a timeout. The factory stops Aider at the error and waits
+  # provider_wait_s itself. Planner, reviewer and cheap keep num_retries: their requests are small.
+  model_group_retry_policy:
+    coder: {RateLimitErrorRetries: 1, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
+    coder-fallback: {RateLimitErrorRetries: 0, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
   fallbacks:
     - coder: ["coder-fallback"]
     - planner: ["openrouter-fallback"]

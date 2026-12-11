@@ -169,6 +169,10 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `prices_per_mtok` | empty | USD per 1M tokens per alias, e.g. a `[prices_per_mtok]` table at the end of the file with `planner = 0.5`. Without it the status shows `$0.00` cost (tokens are still counted) |
 | `coder` | `aider` | `aider` or `openhands` |
 | `coder_timeout_s` | 300 | One coder call |
+| `coder_map_tokens` | 512 | Aider's repo map; smaller keeps Coder requests under a free tier's per-minute token cap |
+| `coder_typecheck` | true | TypeScript repos: Aider type-checks after each edit (`factory.typecheck`) and fixes compile errors in the same session |
+| `provider_wait_s` | 60 | A Coder call stopped on a rate limit or a too-large request: wait this long, then the next loop |
+| `provider_error_cap` | 3 | That many Coder provider errors in a row end the feature's loop (the retry pass gets another go) |
 | `supersede_tests` / `supersede_initial` | true / true | Classify each change request (and the problem statement, against the repo's own tests) as additive or modifying; retire the tests of replaced behaviour in a `factory: retire` commit |
 | `supersede_max_tests` | 10 | Most tests one change may retire; the rest are logged, not retired |
 | `supersede_initial_max_tests` | 3 | The same cap for the problem statement, which retires the repo's own tests. A "modifies" answer must also quote the sentence of the change that replaces old behaviour; a quote not found word for word makes it additive (nothing retired, `downgraded_evidence` in the `change_impact` event) |
