@@ -145,7 +145,9 @@ def test_regression_reverts_to_checkpoint(mini_repo, tmp_path):
     assert subjects(fc.repo)[:3] == ["factory: f1/1 done: Add mul", "factory: f1/1 green after loop 2",
                                      "factory: f1/1 tests: Add mul"]
     assert "return 0" not in git_out(fc.repo, "log", "-p")
-    assert "Failed tests" in (coder.feedbacks[1] or "")
+    fb = coder.feedbacks[1] or ""
+    assert "## Tests that passed before: 2 test(s) that passed before your change now fail" in fb
+    assert "test_add" in fb and "AssertionError" in fb  # each failing test with its own error
     assert "revert" in kinds(fc)
 
 
@@ -157,7 +159,7 @@ def test_protected_violation_reverted(mini_repo, tmp_path):
     assert out.status == "done"
     assert out.loops == 2
     assert (fc.repo / "tests" / "test_calc.py").read_bytes() == baseline
-    assert "Protected files changed" in (coder.feedbacks[1] or "")
+    assert "## Protected files: you changed files that must not change" in (coder.feedbacks[1] or "")
 
 
 def test_failed_feature_resets_to_start(mini_repo, tmp_path):
@@ -170,7 +172,7 @@ def test_failed_feature_resets_to_start(mini_repo, tmp_path):
     assert subjects(fc.repo)[0] == "initial"
     assert not (fc.repo / "tests" / "test_factory_mul.py").exists()
     assert git_out(fc.repo, "status", "--porcelain") == ""
-    assert "Failed tests" in out.summary and "\n" not in out.summary
+    assert "tests: 1 of the 1 target test(s) fail" in out.summary and "\n" not in out.summary
 
 
 def test_partial_keeps_last_checkpoint(mini_repo, tmp_path):
@@ -320,13 +322,14 @@ def test_reviewer_rejection_loops(mini_repo, tmp_path):
     assert out.status == "done"
     assert out.reviewer_approved is True
     assert out.loops == 2
-    assert "Reviewer requires" in (coder.feedbacks[1] or "")
+    assert "## Reviewer: make these changes\n- (a) checklist: add a docstring" in (coder.feedbacks[1] or "")
     assert "add a docstring" in (coder.feedbacks[1] or "")
 
 
 def test_reviewer_cap_marks_done_unapproved(mini_repo, tmp_path):
     coder = FakeCoder([add_mul])
-    out, fc = run(mini_repo, tmp_path, make_llm([REJECTED]), coder)  # default cap: 1 rejection
+    settings = settings_for(mini_repo, tmp_path, reviewer_max_rejections=1)
+    out, fc = run(mini_repo, tmp_path, make_llm([REJECTED]), coder, settings=settings)
     assert out.status == "done"
     assert out.reviewer_approved is False
     assert out.loops == 1
@@ -365,7 +368,7 @@ def test_reviewer_uncited_changes_never_reach_the_coder(mini_repo, tmp_path):
 
 def test_reviewer_gate_can_be_switched_off(mini_repo, tmp_path):
     coder = FakeCoder([add_mul])
-    settings = settings_for(mini_repo, tmp_path, reviewer_cited_only=False)
+    settings = settings_for(mini_repo, tmp_path, reviewer_cited_only=False, reviewer_max_rejections=1)
     out, fc = run(mini_repo, tmp_path, make_llm([ONLY_UNCITED]), coder, settings=settings)
     assert out.reviewer_approved is False
     assert "review_uncited_dropped" not in kinds(fc)
@@ -548,7 +551,7 @@ def test_secret_in_green_state_reverted_with_feedback(mini_repo, tmp_path):
     assert out.status == "done"
     assert out.loops == 2
     feedback = coder.feedbacks[1] or ""
-    assert feedback.startswith("Remove these secrets; read them from configuration or environment instead:\n")
+    assert feedback.startswith("## Secrets: remove these secrets; read them from configuration or the environment")
     assert "calc.py:3 (aws_access_key)" in feedback
     assert key not in feedback
     [found] = [e for e in events(fc) if e["kind"] == "secrets_found"]
@@ -582,7 +585,7 @@ def test_standards_violation_reverted_with_feedback(mini_repo, tmp_path):
     assert out.status == "done"
     assert out.loops == 2
     feedback = coder.feedbacks[1] or ""
-    assert feedback.startswith("Coditas standards (see rules/): fix these:\n")
+    assert feedback.startswith("## Coding standards: fix these (see rules/)\n")
     assert "src/App.jsx:1 [sunset-foreign-ui]" in feedback
     [found] = [e for e in events(fc) if e["kind"] == "standards_found"]
     assert found["hits"] == ["src/App.jsx:1 (sunset-foreign-ui)"]
@@ -1180,7 +1183,7 @@ def test_holdout_failure_feeds_names_not_code(mini_repo, tmp_path):
     assert out.status == "done"
     assert out.loops == 2
     feedback = coder.feedbacks[1] or ""
-    assert feedback == "1 hidden checks fail: test_mul_negative"
+    assert feedback.startswith("## Hidden checks: 1 hidden checks fail: test_mul_negative\n")
     for line in HOLDOUT.splitlines():
         assert line.strip() not in feedback
     checks = [e for e in events(fc) if e["kind"] == "holdout_check"]
@@ -1241,7 +1244,7 @@ def test_holdout_compile_crash_feedback_lists_symbols(mini_repo, tmp_path):
     out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(MUL_TEST, holdout=HOLDOUT_SQUARE)),
                   coder, profile=compiled_profile())
     assert out.status == "done"
-    assert coder.feedbacks[1] == "hidden checks do not compile: missing square"
+    assert (coder.feedbacks[1] or "").startswith("## Hidden checks: hidden checks do not compile: missing square\n")
     assert (out.holdout_passed, out.holdout_total) == (1, 1)
     assert (out.new_passed, out.new_total) == (1, 1)
 
@@ -1437,7 +1440,7 @@ def test_holdout_compile_crash_without_symbols_has_fallback_text(mini_repo, tmp_
     out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(MUL_TEST, holdout=vague)),
                   coder, profile=compiled_profile())
     assert out.status == "done"
-    assert coder.feedbacks[1] == "hidden checks do not compile"
+    assert (coder.feedbacks[1] or "").startswith("## Hidden checks: hidden checks do not compile\n")
 
 
 def _before_drop(repo, rel):
@@ -1674,7 +1677,7 @@ def test_a_green_loop_whose_build_fails_is_reverted_with_the_build_output(mini_r
     assert out.status == "done" and out.loops == 2
     reverts = [e for e in events(fc) if e["kind"] == "revert"]
     assert [e["reason"] for e in reverts] == ["build"]
-    assert "The build fails" in (coder.feedbacks[1] or "")
+    assert "## Build: the build fails" in (coder.feedbacks[1] or "")
     assert "BROKEN" not in (fc.repo / "calc.py").read_text(encoding="utf-8")
 
 
@@ -1684,3 +1687,58 @@ def test_the_loop_build_can_be_turned_off(mini_repo, tmp_path):
     settings = settings_for(mini_repo, tmp_path, build_in_loop=False)
     out, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), coder, profile=profile, settings=settings)
     assert out.status == "done" and "revert" not in kinds(fc)
+
+
+# --- structured feedback (factory/feedback.py) ----------------------------------------------
+
+wrong_mul_broken_build = write("calc.py", ADD + "def mul(a, b): return a + b\n# BROKEN\n")
+
+
+def test_a_build_failure_also_reports_the_tests_that_still_fail(mini_repo, tmp_path):
+    # run 20261212-001927: the build failed and 4 new tests failed; the Coder heard only of the build
+    coder = FakeCoder([wrong_mul_broken_build, add_mul])
+    profile = PY.model_copy(update={"build_cmds": [BUILD_OK]})
+    out, _ = run(mini_repo, tmp_path, make_llm([APPROVED]), coder, profile=profile)
+    assert out.status == "done" and out.loops == 2
+    fb = coder.feedbacks[1] or ""
+    assert "## Build: the build fails" in fb
+    assert "## Tests: 1 of the 1 target test(s) fail" in fb and "test_mul" in fb and "assert 5 == 6" in fb
+
+
+def test_the_same_problem_twice_in_a_row_gets_a_repeat_note(mini_repo, tmp_path):
+    coder = FakeCoder([add_mul_broken_build, add_mul_broken_build, add_mul])
+    profile = PY.model_copy(update={"build_cmds": [BUILD_OK]})
+    out, _ = run(mini_repo, tmp_path, make_llm([APPROVED]), coder, profile=profile)
+    assert out.status == "done" and out.loops == 3
+    assert not (coder.feedbacks[1] or "").startswith("This is loop")
+    assert (coder.feedbacks[2] or "").startswith("This is loop 2 in a row that ends with the same problem (build)")
+
+
+def test_the_feedback_sent_to_the_coder_is_logged(mini_repo, tmp_path):
+    coder = FakeCoder([add_mul_broken_build, add_mul])
+    profile = PY.model_copy(update={"build_cmds": [BUILD_OK]})
+    _, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), coder, profile=profile)
+    [sent] = [e for e in events(fc) if e["kind"] == "feedback"]
+    assert sent["to"] == "coder" and sent["loop"] == 2 and sent["gates"] == ["build"] and sent["repeat"] == 1
+    assert sent["text"] == coder.feedbacks[1]
+
+
+def test_not_collected_tests_are_told_which_files_did_not_run_and_the_command():
+    # run 20261212-001927: the Test Writer was told only "All tests passed" when its files never ran
+    from factory.orchestrator import _not_collected_feedback
+    from factory.verifier import TestResult
+    profile = PY.model_copy(update={"test_cmd": ["node", "--test", "server/test", "client/test/a.test.js"],
+                                    "test_dirs": ["server/test"], "test_globs": ["*.test.js"]})
+    text = _not_collected_feedback(TestResult(passed={"old"}, failed=set(), crashed=False, output="ok"),
+                                   ["client/test/factory_pie.test.js"], profile)
+    assert text.startswith("## Tests not run: the test command ran none of your new tests")
+    assert "- client/test/factory_pie.test.js" in text
+    assert "`node --test server/test client/test/a.test.js`" in text and "server/test, *.test.js" in text
+
+
+def test_wrong_reason_feedback_names_the_rule_that_judged_each_test():
+    from factory.orchestrator import _wrong_reason_feedback
+    profile = PY.model_copy(update={"wrong_reason": ["SyntaxError"], "right_reason": ["AssertionError"]})
+    text = _wrong_reason_feedback({"t1": "SyntaxError: bad", "t2": "TypeError: x is null"}, profile)
+    assert "t1: SyntaxError: bad (judged broken because it matches the broken-test pattern 'SyntaxError')" in text
+    assert "t2: TypeError: x is null (judged broken because it matches none of the expected failures" in text

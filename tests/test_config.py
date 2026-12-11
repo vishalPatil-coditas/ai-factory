@@ -48,7 +48,7 @@ def test_v2_defaults():
     assert s.ask_questions is True
     assert s.status_export_path is None
     assert s.team_name == "ai-factory"
-    assert (s.reviewer_max_rejections, s.max_features) == (1, 8)
+    assert (s.reviewer_max_rejections, s.max_features) == (2, 8)
     assert s.retry_failed_features is True
     assert s.push is False
     assert s.workspace_root == Path("workspace")

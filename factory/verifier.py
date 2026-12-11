@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from factory.errors import FactoryError
+from factory.feedback import error_excerpt
 from factory.guards import refusal
 from factory.intake import redact_url
 from factory.proc import is_secret_env_name, run_with_timeout
@@ -190,6 +191,14 @@ def parse_junit_files(paths: list[Path]) -> tuple[set[str], set[str], dict[str, 
                 passed.add(test_id)
     passed -= failed
     return passed, failed, failures
+
+
+def wrong_reason_rule(detail: str, profile: StackProfile) -> str:
+    """Why `failed_for_right_reason` said no, for the Test Writer's feedback: the factory's rule, not a guess."""
+    hit = next((p for p in profile.wrong_reason if re.search(p, detail)), None)
+    if hit:
+        return f"it matches the broken-test pattern {hit!r}"
+    return "it matches none of the expected failures (a missing module or name, or a failed assertion)"
 
 
 def failed_for_right_reason(detail: str, profile: StackProfile) -> bool:
@@ -371,8 +380,17 @@ def _build_once(repo: Path, cmd: list[str], timeout_s: int) -> BuildResult:
     text = _clean_text(outcome.output)
     if outcome.timed_out:
         text = f"{text}\n[build] timed out after {timeout_s}s".strip()
-    return BuildResult("passed" if outcome.returncode == 0 and not outcome.timed_out else "failed", shown,
-                       redact_url(text)[-BUILD_TAIL_CHARS:])
+    passed = outcome.returncode == 0 and not outcome.timed_out
+    text = redact_url(text)
+    return BuildResult("passed" if passed else "failed", shown,
+                       text[-BUILD_TAIL_CHARS:] if passed else _build_failure_text(text))
+
+
+def _build_failure_text(text: str) -> str:
+    """What a failed build said, in BUILD_TAIL_CHARS, error first: the plain tail of a Vite failure is all stack
+    frames, and the error itself ("failed to resolve import ...") comes before them (run 20261212-001927: the Coder
+    was told the build failed but not why, three loops in a row)."""
+    return error_excerpt(text, BUILD_TAIL_CHARS)
 
 
 def _joined(cmds: list[list[str]]) -> list[str]:
@@ -538,6 +556,9 @@ def added_skip_markers(repo: Path, base: str, profile: StackProfile) -> list[str
     return found
 
 
+FAILURE_DETAIL_CHARS = 300  # one failed test's own error, next to its name
+
+
 def summarize_failures(result: TestResult, max_chars: int = 4000) -> str:
     head = ""
     if result.empty:
@@ -545,7 +566,9 @@ def summarize_failures(result: TestResult, max_chars: int = 4000) -> str:
     if result.crashed:
         head += "Test run crashed (no usable test report).\n"
     if result.failed:
-        head += "Failed tests:\n" + "\n".join(f"- {t}" for t in sorted(result.failed)) + "\n"
+        head += "Failed tests:\n" + "\n".join(
+            f"- {t}: {result.failures[t][:FAILURE_DETAIL_CHARS]}" if result.failures.get(t) else f"- {t}"
+            for t in sorted(result.failed)) + "\n"
     if not head:
         head = "All tests passed.\n"
     text = head + "\nOutput tail:\n"

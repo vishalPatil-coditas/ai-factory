@@ -19,28 +19,41 @@ from dataclasses import dataclass, field
 from pathlib import Path, PurePosixPath
 from typing import Literal
 
+from factory import guards
 from factory.agents.analyst import example_test
 from factory.agents.manager import contract_of
 from factory.agents.planner import make_plan
 from factory.agents.reviewer import cited_only, review, status_line
-from factory import guards
-from factory.agents.test_writer import HOLDOUT_MARKER, plan_sources, remove_tests, revise_tests, write_tests
+from factory.agents.test_writer import (
+    HOLDOUT_MARKER,
+    plan_sources,
+    remove_tests,
+    revise_tests,
+    write_tests,
+)
 from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
 from factory.events import RunLog
+from factory.feedback import (
+    Finding,
+    RepeatCounter,
+    error_excerpt,
+    render,
+    findings_of_tests,
+)
 from factory.llm import LLMClient
 from factory.schemas import Plan
 from factory.secrets import format_hits, scan
 from factory.security import SecurityGate
 from factory.stack_setup import install
-from factory.standards import format_hits as format_standards
-from factory.standards import scan as scan_standards
 from factory.stacks import (
     StackProfile,
     count_test_decls,
     is_artifact,
     is_protected_path,
 )
+from factory.standards import format_hits as format_standards
+from factory.standards import scan as scan_standards
 from factory.supersede import reassess_regressions
 from factory.verifier import (
     TestResult,
@@ -48,6 +61,7 @@ from factory.verifier import (
     _dirty,
     _undo_build_output,
     added_skip_markers,
+    compact_output,
     compile_crash_right_reason,
     failed_for_right_reason,
     missing_symbols,
@@ -56,6 +70,7 @@ from factory.verifier import (
     run_lint,
     run_tests,
     summarize_failures,
+    wrong_reason_rule,
 )
 from factory.workspace import (
     RunPaths,
@@ -82,6 +97,8 @@ LOG_TAIL_LOGGED = 2000  # of the Coder's output, in the loop's `coder` event
 _CODER_REVERTS = {"destructive", "protected_violation", "install_failed", "regression", "secrets", "standards",
                   "security", "provider_error", "build"}
 FEEDBACK_BUILD_CHARS = 2000
+FEEDBACK_LINT_CHARS = 2000
+FEEDBACK_LOGGED = 6000  # of the feedback text, in its `feedback` event
 
 
 def _revert_note(gone: list[str]) -> str:
@@ -137,14 +154,25 @@ class FeatureOutcome:
     dropped_test_names: list[str] = field(default_factory=list)  # partial: names of the failing tests in them
 
 
-def _wrong_reason_feedback(wrong: dict[str, str]) -> str:
-    lines = "\n".join(f"- {test_id}: {detail}" for test_id, detail in wrong.items())
-    return (
-        "These new tests failed for the WRONG reason: the test code itself is broken (bad setup, wrong "
-        "argument types, or a mistake unrelated to the missing feature). Fix the test code, not the feature. "
-        "Before the feature exists every test must fail only because the feature is missing (a missing "
-        "symbol, a wrong signature or a failed assertion).\n" + lines
-    )
+def _wrong_reason_feedback(wrong: dict[str, str], profile: StackProfile) -> str:
+    """Each wrong-reason test with its error and the rule that judged it, so a misjudged test can be seen as one
+    (runs 20261211-231516: good tests were rejected as broken by a wrong rule, and rewritten three times)."""
+    return render([Finding(
+        "wrong_reason", f"{len(wrong)} new test(s) failed for a reason other than the missing feature",
+        where=[f"{test_id}: {detail} (judged broken because {wrong_reason_rule(detail, profile)})"
+               for test_id, detail in wrong.items()],
+        rule="before the feature exists, every new test must fail only because the feature is missing (a missing "
+             "module or name, a wrong signature, or a failed assertion); fix the test code, not the feature")])
+
+
+def _not_collected_feedback(r: TestResult, files: list[str], profile: StackProfile) -> str:
+    """The new test files did not run (run 20261212-001927: the Test Writer was told only "All tests passed")."""
+    places = ", ".join(dict.fromkeys([*profile.test_dirs, *profile.test_globs])) or "(none given)"
+    return render([Finding(
+        "collect", "the test command ran none of your new tests", where=files,
+        rule=f"the test command is `{' '.join(profile.test_cmd)}`; the repository's tests live in: {places}. Put "
+             "the new tests where that command runs them, named like the existing tests it runs",
+        evidence=error_excerpt(compact_output(r.output or ""), 1200))])
 
 
 def _best_effort(log: RunLog, what: str, fn, *args):
@@ -307,16 +335,18 @@ def _check_new_tests(r: TestResult, baseline: TestResult, files: list[str], prof
     if r.crashed:
         if compile_crash_right_reason(r.output, files, profile):
             return _Check(True, set(), {}, "")
-        return _Check(False, set(), {}, summarize_failures(r))
+        crash = findings_of_tests(r, set(), set())
+        crash[0].where = files
+        return _Check(False, set(), {}, render(crash))
     new_ids = r.ids - baseline.ids
     if not new_ids:
-        return _Check(False, set(), {}, summarize_failures(r))
+        return _Check(False, set(), {}, _not_collected_feedback(r, files, profile))
     wrong = {
         test_id: r.failures.get(test_id, "")
         for test_id in sorted(new_ids & r.failed)
         if not failed_for_right_reason(r.failures.get(test_id, ""), profile)
     }
-    return _Check(not wrong, new_ids, wrong, _wrong_reason_feedback(wrong) if wrong else "")
+    return _Check(not wrong, new_ids, wrong, _wrong_reason_feedback(wrong, profile) if wrong else "")
 
 
 SUNSET_DOCS = Path("node_modules") / "@coditas-ai" / "sunset-ui" / "agents" / "components"
@@ -505,6 +535,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         example = example_test(repo, profile, near=[f for t in plan.tasks for f in t.files])
         sources = plan_sources(repo, plan, profile)
         for attempt in range(1, 2 + settings.test_writer_repairs):
+            if tw_feedback:
+                log("feedback", to="test_writer", attempt=attempt, text=tw_feedback[:FEEDBACK_LOGGED])
             written = write_tests(plan, fc.context, repo, llm, tw_feedback, settings.json_retries, profile, example,
                                   sources)
             visible, holdout = written.visible, _rel(repo, written.holdout)
@@ -580,7 +612,11 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         log("loop_start", cap=settings.fix_loop_cap, tests_sha=tests_sha, new_tests_total=new_total,
             holdout_total=holdout_total)
 
-        feedback = f"An earlier attempt at this feature failed: {retry_feedback}" if retry_feedback else None
+        # this loop's findings, rendered for the Coder at the start of the next loop (factory/feedback.py)
+        findings: list[Finding] = [Finding("earlier_attempt", f"it failed: {retry_feedback}")] if retry_feedback else []
+        findings_fresh = bool(findings)  # new findings since the last render (a provider error keeps the old ones)
+        repeats = RepeatCounter()
+        repeat = 1
         status: FeatureStatus | None = None
         end_reason = "cap"
         unresolved: list[str] = []
@@ -712,7 +748,12 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             loops = loop
             budget_hit = False
             provider_error = ""
-            coder_feedback = "\n\n".join(part for part in (feedback, revert_note) if part) or None
+            if findings_fresh:
+                repeat, findings_fresh = repeats.note(findings), False
+            coder_feedback = "\n\n".join(part for part in (render(findings, repeat), revert_note) if part) or None
+            if coder_feedback:
+                log("feedback", loop=loop, to="coder", gates=[f.gate for f in findings], repeat=repeat,
+                    text=coder_feedback[:FEEDBACK_LOGGED])
             revert_note = ""
             for task_index, task in enumerate(plan.tasks):
                 if task_index and over_budget(loop, "between_tasks"):
@@ -744,14 +785,16 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             blocked = destructive(checkpoint_sha, "coder", loop=loop)
             if blocked:  # before install or tests run any of it: never run, never committed, never waived
                 restore(checkpoint_sha, "destructive")
-                feedback = guards.FEEDBACK_HEAD + guards.format_hits(blocked)
+                findings, findings_fresh = [Finding("destructive", "your change was blocked before it ran",
+                                                    evidence=guards.FEEDBACK_HEAD + guards.format_hits(blocked))], True
                 log("revert", loop=loop, reason="destructive", to_sha=checkpoint_sha)
                 continue
 
             violations = protected_violations(repo, tests_sha, profile)
             if violations:
                 restore(checkpoint_sha, "protected_violation")
-                feedback = "Protected files changed: " + "; ".join(violations)
+                findings, findings_fresh = [Finding("protected", "you changed files that must not change",
+                                                    where=violations)], True
                 log("revert", loop=loop, reason="protected_violation", violations=violations, to_sha=checkpoint_sha)
                 continue
 
@@ -762,8 +805,9 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 log("reinstall", loop=loop, files=manifests, ok=ok)
                 if not ok:
                     restore(checkpoint_sha, "install_failed")
-                    feedback = (f"Installing dependencies failed after your change to {', '.join(manifests)}:\n"
-                                + install_out[-FEEDBACK_INSTALL_CHARS:])
+                    findings, findings_fresh = [Finding(
+                        "install", f"installing dependencies failed after your change to {', '.join(manifests)}",
+                        evidence=error_excerpt(install_out, FEEDBACK_INSTALL_CHARS))], True
                     log("revert", loop=loop, reason="install_failed", files=manifests, to_sha=checkpoint_sha)
                     continue
 
@@ -799,14 +843,22 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                         after="tests_superseded")
                     old_ok = not r.crashed and baseline.passed - retired_ids <= r.passed
             if not (old_ok and lint_ok and now_new >= checkpoint_new):
-                feedback = summarize_failures(r)
+                findings = findings_of_tests(r, new_ids, baseline.passed - retired_ids, known_failing)
                 if not lint_ok:
-                    feedback += f"\nLint failed:\n{lint_out}"
+                    findings.append(Finding("lint", "the lint check fails",
+                                            evidence=error_excerpt(lint_out, FEEDBACK_LINT_CHARS)))
+                if now_new < checkpoint_new:
+                    findings.append(Finding("tests", f"only {now_new} target test(s) pass; {checkpoint_new} passed "
+                                                     "before this change"))
+                findings_fresh = True
                 restore(checkpoint_sha, "regression")
                 log("revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
                     new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
                 continue
 
+            # a later check that rejects this loop also reports the tests of this loop that still fail
+            still_failing = [] if visible_green(r) else findings_of_tests(r, new_ids, baseline.passed - retired_ids,
+                                                                      known_failing)
             if _changed(repo, checkpoint_sha, profile) and settings.build_check and settings.build_in_loop \
                     and profile.build_cmds:
                 # the tests may only read source files as text: an import of a package that is not installed passes
@@ -816,9 +868,10 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 _undo_build_output(repo, before_build)
                 if built.status == "failed":
                     restore(checkpoint_sha, "build")
-                    feedback = (f"The build fails ({' '.join(built.cmd)}). Fix the code so it builds; if it imports a "
-                                f"package, add that package to the dependency file:\n"
-                                + built.tail[-FEEDBACK_BUILD_CHARS:])
+                    findings, findings_fresh = [Finding(
+                        "build", "the build fails", where=[" ".join(built.cmd)],
+                        rule="the code must build; if it imports a package, add that package to the dependency file",
+                        evidence=error_excerpt(built.tail, FEEDBACK_BUILD_CHARS)), *still_failing], True
                     log("revert", loop=loop, reason="build", cmd=built.cmd, tail=built.tail[-500:],
                         to_sha=checkpoint_sha)
                     continue
@@ -826,8 +879,9 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 hits = scan(repo, checkpoint_sha)
                 if hits:  # a failed verify: back to the checkpoint, never committed
                     restore(checkpoint_sha, "secrets")
-                    feedback = ("Remove these secrets; read them from configuration or environment instead:\n"
-                                + format_hits(hits))
+                    findings, findings_fresh = [Finding(
+                        "secrets", "remove these secrets; read them from configuration or the environment instead",
+                        evidence=format_hits(hits)), *still_failing], True
                     log("secrets_found", loop=loop, hits=[f"{h.path}:{h.line} ({h.kind})" for h in hits])
                     log("revert", loop=loop, reason="secrets", to_sha=checkpoint_sha)
                     continue
@@ -838,7 +892,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 if fresh:  # same shape as the secrets scan: never committed, the Coder hears what to fix
                     standards_reverted.update((h.rule, h.path) for h in fresh)
                     restore(checkpoint_sha, "standards")
-                    feedback = "Coditas standards (see rules/): fix these:\n" + format_standards(fresh)
+                    findings, findings_fresh = [Finding("standards", "fix these (see rules/)",
+                                                        evidence=format_standards(fresh)), *still_failing], True
                     log("standards_found", loop=loop, hits=[f"{h.path}:{h.line} ({h.rule})" for h in fresh])
                     log("revert", loop=loop, reason="standards", to_sha=checkpoint_sha)
                     continue
@@ -852,7 +907,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 security_feedback = security.check(repo, checkpoint_sha, loop) if security else None
                 if security_feedback:  # same shape again: never committed, the Coder hears what to fix
                     restore(checkpoint_sha, "security")
-                    feedback = security_feedback
+                    findings, findings_fresh = [Finding("security", "fix these findings",
+                                                        evidence=security_feedback), *still_failing], True
                     log("revert", loop=loop, reason="security", to_sha=checkpoint_sha)
                     continue
                 checkpoint_sha = commit_all(repo, f"factory: {tag} green after loop {loop}")
@@ -867,13 +923,16 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 revision_done = True
                 r = revise(loop, r) or r
             if not visible_green(r):
-                feedback = summarize_failures(r)
+                findings, findings_fresh = findings_of_tests(r, new_ids, baseline.passed - retired_ids,
+                                                         known_failing), True
                 continue
 
             if holdout:
                 hidden = holdout_check(loop, r)
                 if hidden is not None:  # the visible checkpoint stays; the loop goes on
-                    feedback = hidden
+                    findings, findings_fresh = [Finding("holdout", hidden,
+                                                        rule="edge and error cases of the same acceptance criteria; "
+                                                             "the tests themselves stay hidden")], True
                     continue
 
             try:
@@ -898,7 +957,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 log("review_capped", loop=loop, rejections=rejections, required_changes=unresolved)
                 status = "done"
                 break
-            feedback = "Reviewer requires: " + "; ".join(result.required_changes)
+            findings, findings_fresh = [Finding("review", "make these changes",
+                                                where=list(result.required_changes))], True
 
         restore(checkpoint_sha, "loop_end")  # discard anything after the last verified checkpoint
         if status == "done":
@@ -917,7 +977,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             summary = (f"the model provider failed {settings.provider_error_cap} times in a row "
                        "(rate limit or request too large)")
         else:
-            summary = feedback or ("feature budget or deadline reached" if end_reason == "budget" else "no progress")
+            last = "; ".join(f"{f.gate}: {f.summary}" + (f" ({f.where[0]})" if f.where else "") for f in findings)
+            summary = last or ("feature budget or deadline reached" if end_reason == "budget" else "no progress")
         if checkpoint_moved:
             if not drop_unfinished_tests():
                 restore(start_sha, "partial_drop_failed")

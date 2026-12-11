@@ -557,3 +557,27 @@ def test_the_model_sees_sub_folder_manifests_ci_files_and_test_imports(mini_repo
         assert label in shown, label
     assert "node_modules" not in shown
     assert shown.index("--- package.json ---") < shown.index("--- client/package.json ---")
+
+
+def test_a_guessed_command_that_names_single_test_files_is_rejected(mini_repo):
+    # run 20261212-001927: client/test files were named one by one, so the factory's new tests there never ran
+    from factory.stack_setup import _named_test_files
+    (mini_repo / "tests" / "test_more.py").write_text("def test_more():\n    assert True\n", encoding="utf-8")
+    _commit_all(mini_repo)
+    by_name = PYTEST.model_copy(update={"test_cmd": ["{python}", "-m", "pytest", "tests/test_calc.py", "./tests/test_more.py"]})
+    assert _named_test_files(mini_repo, by_name) == ["tests/test_calc.py", "tests/test_more.py"]
+    for covered in (["{python}", "-m", "pytest", "tests"], ["{python}", "-m", "pytest", "tests/", "tests/test_calc.py"],
+                    ["{python}", "-m", "pytest", "tests/test_*.py"], ["{python}", "-m", "pytest"]):
+        assert _named_test_files(mini_repo, PYTEST.model_copy(update={"test_cmd": covered})) == [], covered
+
+
+def test_the_rejection_names_the_single_files_and_the_next_guess_is_used(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    named = _fake("llm-named")
+    named = named.model_copy(update={"test_cmd": [*named.test_cmd, "tests/test_calc.py"]})
+    res = resolve_stack(mini_repo, _settings(), FakeLLM({"stack": [_profile_json(named), _profile_json(_fake("llm-good"))]}),
+                        log, run_dir, _no_ask)
+    assert res.profile.name == "llm-good"
+    first = _events(log, "stack_try")[0]
+    assert not first["ok"] and "names single test files (tests/test_calc.py)" in first["reason"]

@@ -227,7 +227,7 @@ def test_a_regression_revert_tells_the_coder_its_change_was_undone(mini_repo, tm
     fc = make_fc(mini_repo, tmp_path, make_llm([APPROVED]), coder)
     assert feature(fc).status == "done"
     assert coder.feedbacks[0] is None
-    assert (coder.feedbacks[1] or "").startswith("Failed tests")  # the problem first, then what the revert undid
+    assert (coder.feedbacks[1] or "").startswith("## Tests that passed before")  # the problem first, then the revert
     assert "Your previous change was undone" in coder.feedbacks[1]
     assert "no longer exist" not in coder.feedbacks[1]  # calc.py still exists, at the checkpoint's version
 

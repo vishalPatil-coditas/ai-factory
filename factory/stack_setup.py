@@ -410,7 +410,31 @@ def _nothing_passes(repo: Path, profile: StackProfile, baseline: TestResult) -> 
             shown = ", ".join(files[:MAX_TEST_FILES_SHOWN])
             return (f"the test command ran no tests, but the repository has {len(files)} test file(s) ({shown}): "
                     "the test command does not run this repository's tests")
+    named = _named_test_files(repo, profile)
+    if named:
+        shown = ", ".join(named[:MAX_TEST_FILES_SHOWN])
+        return (f"the test command names single test files ({shown}), so a test file added next to them would not "
+                "run: name their folders or a glob instead")
     return ""
+
+
+_GLOB_CHARS = re.compile(r"[*?\[]")
+
+
+def _named_test_files(repo: Path, profile: StackProfile) -> list[str]:
+    """Existing test files the test command names one by one, with no folder or glob in it that also covers them
+    (run 20261212-001927: the guessed command ran `server/test` and `.github/scripts` as folders but the five
+    `client/test` files by name, so every new test the factory wrote in client/test would never have run)."""
+    tokens = [t.removeprefix("./").rstrip("/") for t in profile.test_cmd]
+    test_files = set(_repo_test_files(repo, profile))
+    named = [t for t in tokens if t in test_files]
+    if not named:
+        return []
+    folders = [t for t in tokens if t and not _GLOB_CHARS.search(t) and (Path(repo) / t).is_dir()]
+    globs = [t for t in tokens if _GLOB_CHARS.search(t)]
+    return [f for f in named
+            if not any(f.startswith(folder + "/") for folder in folders)
+            and not any(fnmatch.fnmatchcase(f, g) for g in globs)]
 
 
 def _for_test_cmd(repo: Path, detected: list[StackProfile]) -> StackProfile:

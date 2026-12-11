@@ -47,7 +47,7 @@ class Settings(BaseModel):
     ask_questions: bool = True
     status_export_path: Path | None = None
     team_name: str = "ai-factory"
-    reviewer_max_rejections: int = 1
+    reviewer_max_rejections: int = 2  # at 1 the review points never reached the Coder (runs of 11 Dec)
     reviewer_cited_only: bool = True
     destructive_guard: bool = True  # block destructive operations in code the agents add, before anything runs it
     guard_env: bool = True  # drop database URLs and cloud credentials from the factory's environment at run start

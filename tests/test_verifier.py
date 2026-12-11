@@ -969,3 +969,20 @@ def test_a_node_test_file_that_fails_to_load_gets_its_error(tmp_path, monkeypatc
     assert failures["test::test/a.test.js"].startswith("testCodeFailure: test failed\nError [ERR_MODULE_NOT_FOUND]")
     assert "Cannot find module" in failures["test::test/a.test.js"]
     assert failures["test::other"] == "AssertionError: x"
+
+
+def test_a_failed_build_keeps_its_error_line_before_a_long_stack_trace():
+    # run 20261212-001927: the tail of a Vite failure was all stack frames, so the Coder never saw the error
+    from factory.verifier import BUILD_TAIL_CHARS, _build_failure_text
+    frames = "\n".join(f"    at async step{i} (file:///repo/client/node_modules/vite/dist/node/chunks/node.js:{i}:19)"
+                       for i in range(80))
+    output = ("vite v8.3.3 building client environment for production...\ntransforming...\n"
+              + "\n".join(f"line {i} of progress output" for i in range(100))
+              + '\nerror during build:\n[vite]: Rolldown failed to resolve import "recharts" from '
+              '"src/components/Shared/TaskStatusPieChart.jsx".\n' + frames + "\n}\n" + "\n".join(
+                  f"  more output {i}" for i in range(60)) + "\n  errors: [Getter/Setter]\n}")
+    shown = _build_failure_text(output)
+    assert 'failed to resolve import "recharts"' in shown and "errors: [Getter/Setter]" in shown
+    assert "    at async" not in shown and len(shown) <= BUILD_TAIL_CHARS
+    short = "src/App.jsx: Unexpected token (3:4)\nerror during build"
+    assert _build_failure_text(short) == short
