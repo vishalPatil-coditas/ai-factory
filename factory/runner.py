@@ -25,6 +25,7 @@ from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
+from factory.ledger import ledger_sections, pr_body
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.orchestrator import FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
 from factory.reporter import (
@@ -667,11 +668,16 @@ def _delivery_end(s: _Session, verdict: str) -> None:
         return
     events = s.log.read()
     outcome = RunOutcome(state.run_id, verdict, _final_sha(s), state.features, s.paths, state.delivery_branch)
+    report = render_report(s.paths, outcome, state, events, for_pr=True)
+    try:  # summary + ledger + gate results on top; the plain report if that fails
+        body = pr_body(s.paths.run_dir, state, events, report, verdict, s.llm if settings.pr_summary else None, s.log)
+    except Exception as exc:
+        s.log.log(AGENT, "pr_summary", source="none", reason=f"{type(exc).__name__}: {exc}"[:300])
+        body = report
     inp = ShipInput(
         settings=settings, url=state.url or "", branch=delivery_branch(state.run_id), run_id=state.run_id,
         ref=state.ref, pushed_sha=s.pushed_sha, verdict=verdict, features=state.features, build=build, events=events,
-        body=render_report(s.paths, outcome, state, events, for_pr=True), problem=s.problem, run_dir=s.paths.run_dir,
-        log=s.log,
+        body=body, problem=s.problem, run_dir=s.paths.run_dir, log=s.log,
     )
     result = s.hooks.ship(inp)
     if result is not None and getattr(result, "pr_number", None):
@@ -778,6 +784,8 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
         if plan:
             warnings.append(f"Plan {f.id}: {plan}")
     lines += [*warnings, *([""] if warnings else [])]
+    if not for_pr:  # the PR body puts the ledger and gates at its top (factory/ledger.py, pr_body)
+        lines += ledger_sections(paths.run_dir, state, events)
 
     lines += _questions_section(paths)
     lines += _changes_section(events)
