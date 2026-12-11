@@ -30,6 +30,7 @@ from factory.stacks import (
     detect_profiles,
     get_profile,
     install_commands,
+    nested_node_profile,
     with_test_cmd,
 )
 from factory.verifier import TestResult, _resolve_argv0, _tail, run_tests
@@ -45,6 +46,17 @@ _IMPORT_FAILURE = re.compile(r"ModuleNotFoundError|ImportError")
 _STACK_QUESTION = "What command runs the tests and writes a JUnit XML report? Use {junit} for the report path."
 Source = Literal["override", "detected", "llm", "answer"]
 
+# Failures that mean the new test file itself cannot load, whatever the code under test does. The generic
+# right_reason accepts any "error", so without these a test that crashes on load counts as red for the right
+# reason and the Coder can never make it pass. "Cannot find module" is not here: a test of a new file fails
+# with it until the Coder creates the file. A SyntaxError about a missing export is the same case.
+_BROKEN_TEST_FILE = [
+    r"require is not defined",
+    r"Cannot use import statement outside a module",
+    r"is not defined in ES module scope",
+    r"SyntaxError(?!.*does not provide an export named)",
+]
+
 _GENERIC = StackProfile(
     name="custom",
     detect=[],
@@ -53,6 +65,7 @@ _GENERIC = StackProfile(
     test_dirs=["test", "tests", "spec", "__tests__"],
     skip_pattern=r"\.skip\(|@skip|@Ignore|@Disabled|xfail|t\.Skip\(|#\[ignore\]|\bxit\(|\bxdescribe\(",
     right_reason=[r"(?i)error|not defined|not found|undefined|no such|cannot find|unresolved|assert"],
+    wrong_reason=_BROKEN_TEST_FILE,
     test_decl=r"\b(?:def test_|test\(|it\(|@Test|func Test|#\[test\]|\[Fact\]|\[Test\])",
     source_exts=[".py", ".js", ".ts", ".java", ".kt", ".go", ".rs", ".cs", ".rb"],
 )
@@ -219,7 +232,8 @@ def _file_list(repo: Path) -> str:
 
 
 def _check_regexes(profile: StackProfile) -> str:
-    for pattern in [profile.skip_pattern, profile.test_decl, *profile.right_reason, *profile.compile_error]:
+    for pattern in [profile.skip_pattern, profile.test_decl, *profile.right_reason, *profile.wrong_reason,
+                    *profile.compile_error]:
         try:
             re.compile(pattern)
         except re.error as exc:
@@ -243,6 +257,23 @@ def _llm_profile(repo: Path, llm: LLMClient, settings: Settings, feedback: str) 
     )
 
 
+_GUESSED: tuple[Source, ...] = ("detected", "llm")  # the factory's own guesses; the operator's are not second-guessed
+
+
+def _nothing_passes(baseline: TestResult) -> str:
+    """Why a guessed profile is rejected although its baseline ran: it failed every test (empty is fine)."""
+    if baseline.failed and not baseline.passed:
+        return (f"no test passes in the baseline ({len(baseline.failed)} failed): the test command does not run "
+                "this repository's tests")
+    return ""
+
+
+def _for_test_cmd(repo: Path, detected: list[StackProfile]) -> StackProfile:
+    """The profile an operator's test command runs under: the detected one, else the Node one for Node projects
+    in first-level folders, else the generic one."""
+    return detected[0] if detected else (nested_node_profile(repo) or _GENERIC)
+
+
 def resolve_stack(
     repo: Path, settings: Settings, llm: LLMClient, log: RunLog, run_dir: Path,
     ask: Callable[[Question], str | None],
@@ -251,6 +282,10 @@ def resolve_stack(
 
     def attempt(profile: StackProfile, source: Source) -> StackResolution | str:
         outcome = _attempt(repo, profile, run_dir, settings)
+        if outcome.result is not None and source in _GUESSED:
+            outcome.reason = _nothing_passes(outcome.result)
+            if outcome.reason:
+                outcome.result = None
         log.log("stack", "stack_try", name=profile.name, source=source, ok=outcome.result is not None,
                 reason=outcome.reason)
         if outcome.result is None:
@@ -266,7 +301,7 @@ def resolve_stack(
         if settings.stack != "auto":
             profile = get_profile(settings.stack)
         else:
-            profile = detected[0] if detected else _GENERIC
+            profile = _for_test_cmd(repo, detected)
         if settings.test_cmd:
             profile = with_test_cmd(profile, settings.test_cmd)
         resolved = attempt(profile, "override")
@@ -303,7 +338,7 @@ def resolve_stack(
         except ValueError as exc:
             raise StackUnknown(f"cannot parse the test command {answer!r}: {exc}") from exc
         if tokens:
-            resolved = attempt(with_test_cmd(detected[0] if detected else _GENERIC, tokens), "answer")
+            resolved = attempt(with_test_cmd(_for_test_cmd(repo, detected), tokens), "answer")
             if isinstance(resolved, str):
                 raise StackUnknown(f"the test command {answer!r} was rejected: {resolved}")
             return resolved

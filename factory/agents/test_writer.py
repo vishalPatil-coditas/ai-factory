@@ -82,6 +82,7 @@ def write_tests(
     retries: int,
     profile: StackProfile,
     example: str,
+    sources: str = "",
 ) -> WrittenTests:
     """Ask the model for new test files, validate them, write them, return absolute paths."""
     prompt = prompts.load(
@@ -90,6 +91,7 @@ def write_tests(
         test_cmd=" ".join(profile.test_cmd),
         hints=profile.test_writer_hints,
         example=example or "(the repository has no test file yet)",
+        sources=sources or "(none of the files the plan changes exists yet)",
         plan=plan.model_dump_json(indent=2, exclude={"contract", "acceptance_criteria"}),
         contract=prompts.bullets(plan.contract),
         criteria=numbered_criteria(plan),
@@ -119,6 +121,40 @@ def write_tests(
         return written
 
     return WrittenTests(visible=write(result.files), holdout=write(result.holdout_files))
+
+
+MAX_SOURCE_CHARS = 12000  # one file the plan changes, as shown to the Test Writer
+MAX_SOURCES_CHARS = 30000  # all of them together
+
+
+def plan_sources(repo: Path, plan: Plan, profile: StackProfile) -> str:
+    """The current text of the existing, non-test files the plan's tasks change, for the Test Writer.
+
+    Without them it can only guess the shape of the code it tests (field order, names, module style).
+    Long files are cut; files past the total cap are named but not shown.
+    """
+    parts: list[str] = []
+    total = 0
+    seen: set[str] = set()
+    for rel in (f for task in plan.tasks for f in task.files):
+        if rel in seen or is_test_path(profile, rel):
+            continue
+        seen.add(rel)
+        path = repo / rel
+        try:
+            text = path.read_text(encoding="utf-8") if path.is_file() else None
+        except (OSError, UnicodeDecodeError):
+            text = None
+        if text is None:
+            continue
+        if len(text) > MAX_SOURCE_CHARS:
+            text = text[:MAX_SOURCE_CHARS] + "\n[file cut here]"
+        if total + len(text) > MAX_SOURCES_CHARS:
+            parts.append(f"File: {rel}\n(not shown: too long to include)")
+            continue
+        total += len(text)
+        parts.append(f"File: {rel}\n```\n{text}\n```")
+    return "\n\n".join(parts)
 
 
 def numbered_criteria(plan: Plan) -> str:

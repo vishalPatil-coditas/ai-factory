@@ -165,6 +165,47 @@ def test_is_test_path_per_profile():
     assert not is_test_path(get_profile("java-maven"), "src/main/java/Foo.java")
 
 
+def _path_rules(globs: list[str], dirs: list[str]):
+    return get_profile("node-jest").model_copy(update={"test_globs": globs, "test_dirs": dirs})
+
+
+def test_double_star_glob_also_matches_files_directly_in_the_folder():
+    # The rules a model guessed for TaskFlow (run 20261211-195520): fnmatch alone
+    # rejected server/test/x.test.js, and every feature failed.
+    profile = _path_rules(["server/test/**/*.test.js", "client/test/**/*.test.js"], [])
+    assert is_test_path(profile, "server/test/taskDuplicate.factory.test.js")
+    assert is_test_path(profile, "server/test/api/deep/x.test.js")
+    assert is_test_path(profile, "client/test/x.test.js")
+    assert not is_test_path(profile, "server/src/x.test.js")
+    assert not is_test_path(profile, "server/test/x.js")
+
+
+def test_double_star_glob_at_the_start_matches_files_at_the_root():
+    profile = _path_rules(["**/test/**/*.test.js"], [])
+    assert is_test_path(profile, "test/a.test.js")
+    assert is_test_path(profile, "pkg/test/a.test.js")
+    assert is_test_path(profile, "pkg/test/sub/a.test.js")
+    assert not is_test_path(profile, "pkg/src/a.test.js")
+
+
+def test_test_dir_with_a_slash_matches_the_leading_folders():
+    profile = _path_rules([], ["server/test", ".github/scripts", "packages/*/test"])
+    assert is_test_path(profile, "server/test/helper.js")
+    assert is_test_path(profile, "server/test/fixtures/data.js")
+    assert is_test_path(profile, ".github/scripts/check.js")
+    assert is_test_path(profile, "packages/api/test/helper.js")
+    assert not is_test_path(profile, "server/src/test.js")
+    assert not is_test_path(profile, "other/server/test/helper.js")
+    assert not is_test_path(profile, "server/testing/helper.js")
+
+
+def test_test_dir_without_a_slash_still_matches_any_folder_name():
+    profile = _path_rules([], ["test"])
+    assert is_test_path(profile, "server/test/helper.js")
+    assert is_test_path(profile, "test/helper.js")
+    assert not is_test_path(profile, "server/src/helper.js")
+
+
 def test_is_protected_path_config():
     assert is_protected_path(get_profile("node-jest"), "jest.config.js")
     assert is_protected_path(get_profile("node-jest"), "sub/jest.config.ts")
@@ -315,3 +356,127 @@ def test_build_command_maven_and_unknown_stacks(tmp_path):
     assert stacks.build_command(get_profile("java-maven"), tmp_path) == ["mvn", "-q", "-DskipTests", "package"]
     for name in ("go", "dotnet", "rust-cargo", "ruby-rspec"):
         assert stacks.build_command(get_profile(name), tmp_path) is None
+
+
+def _package(folder: Path, deps: dict) -> None:
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / "package.json").write_text(json.dumps({"devDependencies": deps}), encoding="utf-8")
+
+
+def test_nested_node_profile_from_first_level_folders(tmp_path):
+    _package(tmp_path / "frontend", {"vitest": "^3"})
+    _package(tmp_path / "server", {"vitest": "^3"})
+    _package(tmp_path / "node_modules" / "x", {"jest": "^29"})  # never looked at
+    profile = stacks.nested_node_profile(tmp_path)
+    assert profile is not None and profile.name == "node-vitest" and profile.install_cmds == []
+    assert stacks.BUILTIN["node-vitest"].install_cmds == [["npm", "ci"]]  # the built-in profile is unchanged
+    assert stacks.is_test_path(profile, "frontend/src/a.factory.test.jsx")
+    assert not stacks.is_test_path(profile, "frontend/src/hooks/queries/useLatestBlogs.js")  # generic glob *test* did
+
+
+def test_nested_node_profile_prefers_the_detect_order_and_needs_a_runner(tmp_path):
+    _package(tmp_path / "api", {"jest": "^29"})
+    _package(tmp_path / "web", {"vitest": "^3"})
+    assert stacks.nested_node_profile(tmp_path).name == "node-vitest"
+    other = tmp_path / "other"
+    _package(other / "web", {"react": "^18"})  # a Node project without a known test runner
+    assert stacks.nested_node_profile(other) is None
+
+
+def test_nested_node_profile_is_none_with_a_root_package_json(tmp_path):
+    _package(tmp_path, {"vitest": "^3"})
+    _package(tmp_path / "frontend", {"vitest": "^3"})
+    assert stacks.nested_node_profile(tmp_path) is None
+
+
+# ---- find_build_cmds: the build the repo itself declares, whatever the stack ----
+
+
+def _files_in(repo: Path, files: dict[str, str]) -> Path:
+    for rel, text in files.items():
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text(text, encoding="utf-8")
+    return repo
+
+
+_BUILD_SCRIPT = json.dumps({"scripts": {"build": "vite build"}})
+
+
+@pytest.mark.parametrize("files, expected", [
+    ({"package.json": _BUILD_SCRIPT}, ["npm", "run", "build"]),
+    ({"package.json": "{}", "tsconfig.json": "{}"}, ["npx", "tsc", "--noEmit"]),
+    ({"pom.xml": "<project/>"}, ["mvn", "-q", "-DskipTests", "package"]),
+    ({"build.gradle": ""}, ["gradle", "build", "-x", "test"]),
+    ({"go.mod": "module x"}, ["go", "build", "./..."]),
+    ({"Cargo.toml": "[package]"}, ["cargo", "build"]),
+    ({"App.sln": ""}, ["dotnet", "build"]),
+    ({"Makefile": "test:\n\tgo test\nbuild:\n\tgo build\n"}, ["make", "build"]),
+])
+def test_find_build_cmds_at_the_root(tmp_path, files, expected):
+    assert stacks.find_build_cmds(_files_in(tmp_path, files)) == [expected]
+
+
+def test_find_build_cmds_python_project_is_a_syntax_check(tmp_path):
+    [cmd] = stacks.find_build_cmds(_files_in(tmp_path, {"pyproject.toml": ""}), python="/py")
+    assert cmd[:4] == ["/py", "-m", "compileall", "-q"] and cmd[-1] == "."
+
+
+def test_find_build_cmds_prefers_the_project_build_script(tmp_path):
+    files = {"package.json": _BUILD_SCRIPT, "tsconfig.json": "{}", "Makefile": "build:\n\tx\n"}
+    assert stacks.find_build_cmds(_files_in(tmp_path, files)) == [["npm", "run", "build"]]
+
+
+def test_find_build_cmds_ignores_a_makefile_without_a_build_target_and_a_package_without_a_build(tmp_path):
+    assert stacks.find_build_cmds(_files_in(tmp_path, {"Makefile": "test:\n\tx\n", "package.json": "{}"})) == []
+
+
+def test_find_build_cmds_builds_each_project_folder_when_the_root_has_no_build(tmp_path):
+    # Kalamio: frontend/ and server/ with their own package.json, nothing at the root
+    files = {"frontend/package.json": _BUILD_SCRIPT, "server/package.json": "{}", "api/go.mod": "module a",
+             "svc/pom.xml": "<project/>", ".github/package.json": _BUILD_SCRIPT,
+             "node_modules/x/package.json": _BUILD_SCRIPT, "docs/Makefile": "build:\n\tx\n"}
+    assert stacks.find_build_cmds(_files_in(tmp_path, files)) == [
+        ["go", "-C", "api", "build", "./..."],
+        ["npm", "run", "build", "--prefix", "frontend"],
+        ["mvn", "-q", "-DskipTests", "package", "-f", "svc/pom.xml"],
+    ]
+
+
+def test_find_build_cmds_folder_flags_for_each_tool(tmp_path):
+    files = {"a/Cargo.toml": "", "b/App.csproj": "", "c/Makefile": "build:\n\tx\n", "d/tsconfig.json": "{}"}
+    assert stacks.find_build_cmds(_files_in(tmp_path, files)) == [
+        ["cargo", "build", "--manifest-path", "a/Cargo.toml"],
+        ["dotnet", "build", "b"],
+        ["make", "-C", "c", "build"],
+        ["npx", "tsc", "--noEmit", "-p", "d"],
+    ]
+
+
+def test_find_build_cmds_caps_the_number_of_folders(tmp_path):
+    files = {f"p{i}/go.mod": "module p" for i in range(stacks.MAX_BUILD_FOLDERS + 2)}
+    assert len(stacks.find_build_cmds(_files_in(tmp_path, files))) == stacks.MAX_BUILD_FOLDERS
+
+
+def test_find_build_cmds_root_build_wins_over_folders(tmp_path):
+    # TaskFlow: the root build script builds client/
+    files = {"package.json": json.dumps({"scripts": {"build": "npm run build --prefix client"}}),
+             "client/package.json": _BUILD_SCRIPT}
+    assert stacks.find_build_cmds(_files_in(tmp_path, files)) == [["npm", "run", "build"]]
+
+
+def test_find_build_cmds_gradle_wrapper_in_a_folder(tmp_path, monkeypatch):
+    monkeypatch.setattr(stacks.sys, "platform", "linux")
+    files = {"svc/build.gradle": "", "svc/gradlew": ""}
+    assert stacks.find_build_cmds(_files_in(tmp_path, files)) == [["svc/gradlew", "build", "-x", "test", "-p", "svc"]]
+    monkeypatch.setattr(stacks.sys, "platform", "win32")
+    assert stacks.find_build_cmds(tmp_path) == [["svc\\gradlew.bat", "build", "-x", "test", "-p", "svc"]]
+
+
+def test_build_commands_order_profile_then_repo_then_stack(tmp_path):
+    py = get_profile("python-pytest")
+    assert stacks.build_commands(py, tmp_path, python="/py")[0][:3] == ["/py", "-m", "compileall"]  # the stack's
+    _files_in(tmp_path, {"Makefile": "build:\n\tx\n"})
+    assert stacks.build_commands(py, tmp_path) == [["make", "build"]]  # the repo's own build
+    own = py.model_copy(update={"build_cmds": [["{python}", "build.py"], []]})
+    assert stacks.build_commands(own, tmp_path, python="/py") == [["/py", "build.py"]]  # the profile's
+    assert stacks.build_commands(get_profile("go"), tmp_path.parent / "nothing-here") == []

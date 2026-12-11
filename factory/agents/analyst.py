@@ -188,8 +188,23 @@ def collect_rules(repo: Path, rules_dir: Path | None) -> str:
     return out.rstrip()
 
 
-def example_test(repo: Path, profile: StackProfile, max_lines: int = 60) -> str:
-    """Path and first lines of the smallest existing test file that declares tests; "" if there is none."""
+def _shared_folders(a: str, b: str) -> int:
+    """How many leading folders two repo paths have in common."""
+    count = 0
+    for x, y in zip(a.split("/")[:-1], b.split("/")[:-1]):
+        if x != y:
+            break
+        count += 1
+    return count
+
+
+def example_test(repo: Path, profile: StackProfile, max_lines: int = 60, near: list[str] | None = None) -> str:
+    """Path and first lines of the smallest existing test file that declares tests; "" if there is none.
+
+    With `near` (the files a feature changes), a test file sharing more leading folders with one of them
+    comes first, so the example is from the same package: in a repo with a CommonJS server/ and an
+    ES-module client/, a client feature gets a client test to copy.
+    """
     exts = tuple(profile.source_exts)
     candidates: list[tuple[int, str, str]] = []
     for rel in _repo_files(Path(repo)):
@@ -205,7 +220,13 @@ def example_test(repo: Path, profile: StackProfile, max_lines: int = 60) -> str:
     if not candidates:
         return ""
     declaring = [c for c in candidates if count_test_decls(profile, c[2]) > 0]
-    _, rel, text = min(declaring or candidates)
+    pool = declaring or candidates
+    if near:
+        def closeness(c: tuple[int, str, str]) -> int:
+            return max(_shared_folders(c[1], f) for f in near)
+        best = max(closeness(c) for c in pool)
+        pool = [c for c in pool if closeness(c) == best]
+    _, rel, text = min(pool)
     return rel + "\n" + "\n".join(text.splitlines()[:max_lines])
 
 

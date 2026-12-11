@@ -259,7 +259,8 @@ def review_body(features: list, build: Any, events: list[dict]) -> str:
             if hits:
                 lines.append(f"- {label}: {_one('; '.join(str(h) for h in hits), 600)}")
         lines.append("")
-    lines.append(build_line(build.status, build.cmd) if build is not None else "Build: not run")
+    lines.append(build_line(build.status, build.cmd, build.tail if build.status == "not_checked" else "")
+                 if build is not None else "Build: not run")
     return _cap_body("\n".join(lines) + "\n")
 
 

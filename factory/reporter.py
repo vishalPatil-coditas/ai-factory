@@ -217,9 +217,9 @@ def delivery_info(events: list[dict]) -> dict:
     return info
 
 
-def build_line(status: str, cmd: list[str] | None) -> str:
+def build_line(status: str, cmd: list[str] | None, note: str = "") -> str:
     if status == "not_checked":
-        return "Build: not checked"
+        return f"Build: not checked ({note})" if note else "Build: not checked"
     return f"Build: {status} ({' '.join(cmd or [])})"
 
 
@@ -234,7 +234,9 @@ def delivery_lines(info: dict) -> list[str]:
     """Human-readable lines for `delivery_info`: build, PR, review comment, checks, merge, deploy."""
     build, pr, review, checks = info.get("build"), info.get("pr"), info.get("pr_review"), info.get("checks")
     merge, deploy = info.get("merge"), info.get("deploy")
-    lines = [build_line(build.get("status") or "not_checked", build.get("cmd")) if build else "Build: not run"]
+    lines = [build_line(build.get("status") or "not_checked", build.get("cmd"),
+                        build.get("tail") or "" if build.get("status") == "not_checked" else "")
+             if build else "Build: not run"]
     if not pr:
         lines.append("PR: none")
     elif pr.get("skipped"):

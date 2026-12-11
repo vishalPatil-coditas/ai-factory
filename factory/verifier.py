@@ -25,7 +25,7 @@ from factory.proc import is_secret_env_name, run_with_timeout
 from factory.stacks import (
     BUILTIN,
     StackProfile,
-    build_command,
+    build_commands,
     is_artifact,
     is_protected_path,
     render_cmd,
@@ -185,8 +185,10 @@ def failed_for_right_reason(detail: str, profile: StackProfile) -> bool:
     """True if a new test's failure looks like "the feature is missing", not "the test is broken".
 
     `detail` is `"<ExceptionType>: <message>"` as recorded in `TestResult.failures`; the profile's
-    `right_reason` regexes decide.
+    `right_reason` regexes decide, unless one of its `wrong_reason` regexes matches first.
     """
+    if any(re.search(pattern, detail) for pattern in profile.wrong_reason):
+        return False
     return any(re.search(pattern, detail) for pattern in profile.right_reason)
 
 
@@ -323,17 +325,12 @@ class BuildResult:
     tail: str  # the last ~1500 characters of the cleaned output
 
 
-def run_build(repo: Path, profile: StackProfile, timeout_s: int, python: str | None = None) -> BuildResult:
-    """Build the finished code in `repo` with the same scrubbed environment the test runs use (repo code must not
-    see our API keys). A timeout or a command that cannot start is a failed build; nothing here raises."""
-    repo = Path(repo)
-    cmd = build_command(profile, repo, python)
-    if not cmd:
-        return BuildResult("not_checked", [], "")
+def _build_once(repo: Path, cmd: list[str], timeout_s: int) -> BuildResult:
+    """Run one build command from the repo root. A timeout or a command that cannot start is a failed build."""
     shown = list(cmd)
     if refused := refusal(cmd):
         return BuildResult("failed", shown, refused)
-    cmd[0] = _resolve_argv0(cmd[0], repo)
+    cmd = [_resolve_argv0(cmd[0], repo), *cmd[1:]]
     try:
         outcome = run_with_timeout(cmd, env=_child_env(), timeout=timeout_s, cwd=repo)
     except OSError as exc:
@@ -343,6 +340,75 @@ def run_build(repo: Path, profile: StackProfile, timeout_s: int, python: str | N
         text = f"{text}\n[build] timed out after {timeout_s}s".strip()
     return BuildResult("passed" if outcome.returncode == 0 and not outcome.timed_out else "failed", shown,
                        redact_url(text)[-BUILD_TAIL_CHARS:])
+
+
+def _joined(cmds: list[list[str]]) -> list[str]:
+    """Several commands as one token list for the report: `a b && c d`."""
+    out: list[str] = []
+    for cmd in cmds:
+        out += (["&&"] if out else []) + cmd
+    return out
+
+
+def run_build(repo: Path, profile: StackProfile, timeout_s: int, python: str | None = None) -> BuildResult:
+    """Build the finished code in `repo` with the same scrubbed environment the test runs use (repo code must not
+    see our API keys). Every build command runs (see stacks.build_commands); the first failure is the result.
+    Nothing here raises."""
+    repo = Path(repo)
+    cmds = build_commands(profile, repo, python)
+    if not cmds:
+        return BuildResult("not_checked", [], "no build command found in the repository")
+    for cmd in cmds:
+        result = _build_once(repo, cmd, timeout_s)
+        if result.status != "passed":
+            return result
+    return BuildResult("passed", _joined(cmds), result.tail)
+
+
+def _dirty(repo: Path) -> set[str]:
+    """Paths `git status` reports: changed tracked files and untracked files that are not ignored."""
+    out = _git(repo, "status", "--porcelain", "-z", "--untracked-files=all")
+    return {entry[3:] for entry in out.split("\0") if len(entry) > 3}
+
+
+def _undo_build_output(repo: Path, before: set[str]) -> None:
+    """Remove what the build check left in the working tree that `git status` sees: new untracked files are
+    deleted, tracked files it changed are restored. Ignored output (dist/, target/) stays: nothing commits it."""
+    for rel in sorted(_dirty(repo) - before):
+        path = repo / rel
+        tracked = bool(_git(repo, "ls-files", "--", rel).strip())
+        if tracked:
+            _git(repo, "checkout", "--", rel)
+        elif path.is_file() or path.is_symlink():
+            path.unlink()
+
+
+def check_builds(repo: Path, profile: StackProfile, timeout_s: int,
+                 python: str | None = None) -> tuple[list[list[str]], str]:
+    """At the start of a run, build the original code with every build command found; keep those that pass.
+
+    Returns (kept commands, note). The note says why nothing is kept: no command found, or every one already
+    fails on the original code, so a failure at the end could not be told apart from one the factory caused.
+    The working tree is left as it was.
+    """
+    repo = Path(repo)
+    cmds = build_commands(profile, repo, python)
+    if not cmds:
+        return [], "no build command found in the repository"
+    before = _dirty(repo)
+    kept: list[list[str]] = []
+    failed: list[str] = []
+    try:
+        for cmd in cmds:
+            if _build_once(repo, cmd, timeout_s).status == "passed":
+                kept.append(cmd)
+            else:
+                failed.append(" ".join(cmd))
+    finally:
+        _undo_build_output(repo, before)
+    if kept:
+        return kept, ""
+    return [], "the build already fails on the original code: " + "; ".join(failed)
 
 
 def run_lint(repo: Path, lint_cmd: list[str]) -> tuple[bool, str]:

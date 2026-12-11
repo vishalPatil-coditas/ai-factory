@@ -164,6 +164,19 @@ def test_a_modifies_answer_without_a_real_quote_retires_nothing(mini_repo, setti
     assert event["impact"] == "additive" and event["downgraded_evidence"] == "The discount must be removed entirely"
 
 
+def test_a_modifies_answer_quoting_two_parts_of_the_change_is_kept(mini_repo, settings, problem):
+    """A "modifies" whose evidence joins two sentences of the change with ";" retires the tests it names."""
+    change = "The discount is now 15%. Please drop the 10% rule."
+    feats = ScriptedFeatures({"f1": [writes_discount_tests(change)], "f2": [done()]})
+    evidence = "The discount is now 15%; drop the 10% rule"
+    out, _ = run(problem, mini_repo, settings, feats, {
+        "manager": [manager_json(1), change_json()],
+        "change_impact": [impact_json(evidence=evidence)]})
+    event = events_of(out, "change_impact")[0]
+    assert event["impact"] == "modifies" and "downgraded_evidence" not in event
+    assert events_of(out, "tests_superseded")
+
+
 def test_quote_matching_ignores_case_spacing_quotes_and_end_punctuation():
     text = "Rules:\n- The discount is now  15%,\n  not 10%.\n"
     assert supersede.quoted_in('"the discount is now 15%, not 10%."', text)
@@ -171,6 +184,22 @@ def test_quote_matching_ignores_case_spacing_quotes_and_end_punctuation():
     assert not supersede.quoted_in("The discount is now 20%", text)
     assert not supersede.quoted_in("15%", text)  # too short to be evidence
     assert not supersede.quoted_in("", text)
+
+
+def test_quote_may_join_parts_of_the_change():
+    """Kalamio, 11 Dec: the model joined two bullets with "; " and a correct "modifies" was downgraded."""
+    text = ("Change the shared helper so that:\n\n"
+            '- items from 1 to 4 weeks ago show weeks, for example "2w ago";\n'
+            '- items from an earlier calendar year show the year, for example "8 Mar 2025".\n')
+    joined = ('items from 1 to 4 weeks ago show weeks, for example "2w ago"; '
+              'items from an earlier calendar year show the year, for example "8 Mar 2025"')
+    assert supersede.quoted_in(joined, text)
+    assert supersede.quoted_in('"items from 1 to 4 weeks ago show weeks ... show the year, for example "8 Mar 2025"', text)
+    assert supersede.quoted_in("items from 1 to 4 weeks ago show weeks… for example \"8 Mar 2025\"", text)
+    # every part must be in the change: one invented part fails the whole quote
+    assert not supersede.quoted_in('items from 1 to 4 weeks ago show weeks; items older than a year are hidden', text)
+    assert not supersede.quoted_in("weeks; year", text)  # the parts together are too short to be evidence
+    assert not supersede.quoted_in(" ; ... ", text)
 
 
 def test_the_problem_statement_retires_at_most_the_initial_cap(mini_repo, settings, problem):

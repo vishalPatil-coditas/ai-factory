@@ -37,6 +37,7 @@ class RunState(BaseModel):
     url: str | None
     ref: str | None
     profile: StackProfile | None = None
+    build_note: str = ""  # why the run has no build check, when the start found no build that works
     start_sha: str = ""
     last_green_sha: str = ""
     delivery_branch: str = ""
