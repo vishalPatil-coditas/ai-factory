@@ -1,7 +1,9 @@
 import json
 from pathlib import Path
 
-from factory.agents.reviewer import review
+import pytest
+
+from factory.agents.reviewer import cited_only, cites_a_reason, review
 from factory.schemas import Plan, ReviewResult
 from tests.fakes import FakeLLM
 
@@ -112,3 +114,51 @@ def test_review_without_status_says_so():
     review("d", "c", PLAN, llm, retries=3)
     assert "(not reported)" in llm.prompts[0]
     assert "Fixed contract (use these names exactly):\n(none)" in llm.prompts[0]
+
+
+@pytest.mark.parametrize("change", [
+    "(a) checklist: \"No console.log\" - remove it from src/cart.ts",
+    "a) rule: use the Result type",
+    "[b] security: user input reaches exec",
+    "B: security - hard-coded token in config.ts",
+    "(c) criterion: \"Total includes tax\" is not implemented",
+    "c. contract: `applyDiscount` is missing",
+    "Checklist item 3: functions over 40 lines",
+    "Repository rule: Sunset UI only",
+    "Security: SQL built from user input",
+    "Acceptance criterion \"AC2\" is missing",
+    "Fixed contract name `CartService` not used",
+    "- (a) checklist: list item with a dash",
+    "Reason (b): secret in source",
+])
+def test_cited_changes_are_recognised(change):
+    assert cites_a_reason(change)
+
+
+@pytest.mark.parametrize("change", [
+    "add more comments",
+    "Consider renaming x to total",
+    "abstract this into a helper",
+    "Add a docstring to cart.ts",
+    "Better error messages",
+    "cart.ts: split into smaller functions",
+])
+def test_uncited_changes_are_not(change):
+    assert not cites_a_reason(change)
+
+
+def test_cited_only_drops_preferences_and_approves_when_none_remain():
+    result, dropped = cited_only(ReviewResult(approved=False, required_changes=["add comments", "rename x"]))
+    assert result.approved is True and result.required_changes == []
+    assert dropped == ["add comments", "rename x"]
+
+
+def test_cited_only_keeps_a_cited_rejection():
+    result, dropped = cited_only(ReviewResult(approved=False, required_changes=["add comments", "(b) security: x"]))
+    assert result.approved is False and result.required_changes == ["(b) security: x"]
+    assert dropped == ["add comments"]
+
+
+def test_cited_only_leaves_an_approval_alone():
+    approved = ReviewResult(approved=True, required_changes=[])
+    assert cited_only(approved) == (approved, [])

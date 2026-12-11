@@ -249,6 +249,10 @@ def review_body(features: list, build: Any, events: list[dict]) -> str:
         if changes:
             lines.append("- Required changes (last review):")
             lines += [f"  - {_one(c)}" for c in changes]
+        dropped = [c for e in mine if e.get("kind") == "review_uncited_dropped" for c in e.get("dropped") or []]
+        if dropped:
+            lines.append("- Reviewer points dropped (cited no checklist item, rule, security problem or criterion):")
+            lines += [f"  - {_one(c)}" for c in dropped]
         for kind, label in (("standards_found", "Standards fixed"), ("standards_waived", "Standards waived"),
                             ("security_found", "Security fixed"), ("security_waived", "Security waived")):
             hits = [hit for e in mine if e.get("kind") == kind for hit in e.get("hits") or e.get("findings") or []]

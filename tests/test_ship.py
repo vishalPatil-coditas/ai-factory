@@ -314,6 +314,17 @@ def test_review_body_lists_features_changes_standards_and_build():
     assert body.rstrip().endswith("Build: failed (npm run build)")
 
 
+
+def test_review_body_lists_the_reviewer_points_the_gate_dropped():
+    events = [
+        {"kind": "review_uncited_dropped", "feature": "f1", "dropped": ["add more comments"], "kept": []},
+        {"kind": "review", "feature": "f1", "approved": True, "required_changes": []},
+    ]
+    body = ship.review_body([feature("f1", title="Add cart")], None, events)
+    assert "Reviewer: approved" in body
+    assert "Reviewer points dropped" in body and "add more comments" in body
+
+
 # ---- checks polling ----
 
 def check(name, bucket, state="SUCCESS"):

@@ -172,6 +172,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `supersede_tests` / `supersede_initial` | true / true | Classify each change request (and the problem statement, against the repo's own tests) as additive or modifying; retire the tests of replaced behaviour in a `factory: retire` commit |
 | `supersede_max_tests` | 10 | Most tests one change may retire; the rest are logged, not retired |
 | `supersede_initial_max_tests` | 3 | The same cap for the problem statement, which retires the repo's own tests. A "modifies" answer must also quote the sentence of the change that replaces old behaviour; a quote not found word for word makes it additive (nothing retired, `downgraded_evidence` in the `change_impact` event) |
+| `reviewer_cited_only` | true | Drop a Reviewer required change that does not start with its reason ((a) checklist or rule, (b) security, (c) criterion or contract); a rejection with none left counts as approved (`review_uncited_dropped` event) |
 | `status_url` | empty | POST the status JSON here every `status_interval_s` (empty = off); queued in `status-outbox.jsonl` when offline |
 | `status_fields` | `{}` | Payload key -> status field (`features_done`, `delivery.pr.url`), `"{tests_passed} of {tests_total}"` or `"=literal"`; dotted keys nest. `{}` = tasks done, stage, tests, commits, cost |
 | `status_headers` | `{}` | Extra headers; `${NAME}` is read from the environment, e.g. `Authorization = "Bearer ${STATUS_TOKEN}"` (a token literal is refused) |

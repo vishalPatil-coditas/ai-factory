@@ -28,7 +28,7 @@ PLAN = {
 REQUEST = "# Feature f1: Add mul\n\nAdd a mul function to calc.py\n"
 MUL_TEST = "import calc\n\n\ndef test_mul():\n    assert calc.mul(2, 3) == 6\n"
 APPROVED = json.dumps({"approved": True, "required_changes": []})
-REJECTED = json.dumps({"approved": False, "required_changes": ["add a docstring"]})
+REJECTED = json.dumps({"approved": False, "required_changes": ["(a) checklist: add a docstring"]})
 
 ADD = "def add(a, b): return a + b\n"
 ADD_MUL = ADD + "def mul(a, b): return a * b\n"
@@ -331,8 +331,44 @@ def test_reviewer_cap_marks_done_unapproved(mini_repo, tmp_path):
     assert out.reviewer_approved is False
     assert out.loops == 1
     [capped] = [e for e in events(fc) if e["kind"] == "review_capped"]
-    assert capped["required_changes"] == ["add a docstring"]
+    assert capped["required_changes"] == ["(a) checklist: add a docstring"]
     assert subjects(fc.repo)[0] == "factory: f1/1 done: Add mul"
+
+
+UNCITED = json.dumps({"approved": False, "required_changes": ["add more comments", "(b) security: escape the input"]})
+ONLY_UNCITED = json.dumps({"approved": False, "required_changes": ["Consider a clearer variable name"]})
+
+
+def test_reviewer_rejection_without_a_cited_reason_is_an_approval(mini_repo, tmp_path):
+    coder = FakeCoder([add_mul])
+    out, fc = run(mini_repo, tmp_path, make_llm([ONLY_UNCITED]), coder)
+    assert out.status == "done"
+    assert out.reviewer_approved is True
+    assert out.loops == 1
+    [dropped] = [e for e in events(fc) if e["kind"] == "review_uncited_dropped"]
+    assert dropped["dropped"] == ["Consider a clearer variable name"]
+    assert dropped["kept"] == []
+    [review] = [e for e in events(fc) if e["kind"] == "review"]
+    assert review["approved"] is True and review["required_changes"] == []
+    assert "review_capped" not in kinds(fc)
+
+
+def test_reviewer_uncited_changes_never_reach_the_coder(mini_repo, tmp_path):
+    coder = FakeCoder([add_mul, noop])
+    settings = settings_for(mini_repo, tmp_path, reviewer_max_rejections=2)
+    out, _ = run(mini_repo, tmp_path, make_llm([UNCITED, APPROVED]), coder, settings=settings)
+    assert out.reviewer_approved is True
+    assert out.loops == 2
+    assert "(b) security: escape the input" in (coder.feedbacks[1] or "")
+    assert "add more comments" not in (coder.feedbacks[1] or "")
+
+
+def test_reviewer_gate_can_be_switched_off(mini_repo, tmp_path):
+    coder = FakeCoder([add_mul])
+    settings = settings_for(mini_repo, tmp_path, reviewer_cited_only=False)
+    out, fc = run(mini_repo, tmp_path, make_llm([ONLY_UNCITED]), coder, settings=settings)
+    assert out.reviewer_approved is False
+    assert "review_uncited_dropped" not in kinds(fc)
 
 
 class FailingAgentLLM(FakeLLM):

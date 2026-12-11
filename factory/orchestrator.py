@@ -22,7 +22,7 @@ from typing import Literal
 from factory.agents.analyst import example_test
 from factory.agents.manager import contract_of
 from factory.agents.planner import make_plan
-from factory.agents.reviewer import review, status_line
+from factory.agents.reviewer import cited_only, review, status_line
 from factory.agents.test_writer import HOLDOUT_MARKER, remove_tests, revise_tests, write_tests
 from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
@@ -715,6 +715,10 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 log("review_unavailable", loop=loop, error=f"{type(exc).__name__}: {exc}"[:500])
                 approved, status = None, "done"
                 break
+            if settings.reviewer_cited_only:  # the narrow reject rule is a gate, not only a prompt line
+                result, dropped = cited_only(result)
+                if dropped:
+                    log("review_uncited_dropped", loop=loop, dropped=dropped, kept=result.required_changes)
             approved = result.approved
             log("review", loop=loop, approved=result.approved, required_changes=result.required_changes)
             if result.approved:

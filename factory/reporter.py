@@ -34,7 +34,7 @@ STATION = {"orchestrator": "build", "stack": "understand", "analyst": "understan
 # The orchestrator agent logs these, so the event kind says more than the agent does.
 _KIND_STATION = {
     "baseline": "verify", "verify": "verify", "holdout_check": "verify", "checkpoint": "verify", "revert": "verify",
-    "review": "review", "review_capped": "review",
+    "review": "review", "review_capped": "review", "review_uncited_dropped": "review",
     "tests_written": "test", "tests_wrong_reason": "test", "tests_revised": "test",
 }
 _TEST_RUN_KINDS = ("baseline", "verify", "holdout_check")

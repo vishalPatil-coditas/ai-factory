@@ -44,6 +44,7 @@ class Settings(BaseModel):
     status_export_path: Path | None = None
     team_name: str = "ai-factory"
     reviewer_max_rejections: int = 1
+    reviewer_cited_only: bool = True
     max_features: int = 8
     retry_failed_features: bool = True
     push: bool = False
