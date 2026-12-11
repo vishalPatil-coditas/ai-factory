@@ -251,6 +251,14 @@ def test_get_run_without_files(env):
     make_run(env.settings, "r1")
     code, data = call_json(env.base, "/api/runs/r1")
     assert code == 200 and data["questions"] == [] and data["answers"] == {}
+    assert data["status_ts"] is None
+
+
+def test_get_run_reports_when_status_was_written(env):
+    d = make_run(env.settings, "r1", {"run_id": "r1", "verdict": None, "elapsed_s": 0})
+    os.utime(d / "status.json", (1234.5, 1234.5))
+    code, data = call_json(env.base, "/api/runs/r1")
+    assert code == 200 and data["status_ts"] == 1234.5
 
 
 def test_post_answers_saved(env, monkeypatch):
