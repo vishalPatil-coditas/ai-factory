@@ -1,28 +1,28 @@
 model_list:
   # Routing is per agent: each agent asks for one alias (planner = Manager, Planner, Test Writer, stack setup,
   # change impact; reviewer = Reviewer; cheap = Analyst, PR summary; coder = Aider).
-  # Muse Ember 1.1 is the default model for every alias (decision 11 Dec). Nemotron 3 Ultra is the first fallback
-  # (openrouter-fallback): a different upstream (NVIDIA), so a Meta outage or upstream rate limit does not stop the run.
-  # Both :free models share one OpenRouter account quota (20 requests/minute; 1000/day with credit, added 11 Dec),
-  # so a 429 from that quota hits Nemotron too: Groq stays last in every chain as the independent provider.
-  # Free endpoints log inputs: never run a proprietary repository through them.
+  # DeepSeek V4.1 Flash 1017 (paid, about $0.30 / $1.20 per 1M tokens in / out) is the default model for every
+  # alias (decision 11 Dec, late; it replaced Muse Ember 1.1 :free). It is billed to the OpenRouter credit, so it
+  # has no free-tier quota. Nemotron 3 Ultra (:free) is the first fallback (openrouter-fallback), with the shared
+  # free quota (20 requests/minute; 1000/day with credit): Groq stays last in every chain as the independent provider.
+  # Free endpoints (the fallbacks) log inputs: never run a proprietary repository through them.
   # Planner and reviewer requests are often larger than Groq's free 8,000 tokens/minute cap (the Manager's is
   # ~12k), which is why Groq is only the last resort.
   - model_name: planner
     litellm_params:
-      model: openrouter/meta/muse-ember-1.1:free
+      model: openrouter/deepseek/deepseek-v4.1-flash-1017
       api_key: os.environ/OPENROUTER_API_KEY
   - model_name: reviewer
     litellm_params:
-      model: openrouter/meta/muse-ember-1.1:free
+      model: openrouter/deepseek/deepseek-v4.1-flash-1017
       api_key: os.environ/OPENROUTER_API_KEY
   - model_name: cheap
     litellm_params:
-      model: openrouter/meta/muse-ember-1.1:free
+      model: openrouter/deepseek/deepseek-v4.1-flash-1017
       api_key: os.environ/OPENROUTER_API_KEY
   - model_name: coder
     litellm_params:
-      model: openrouter/meta/muse-ember-1.1:free
+      model: openrouter/deepseek/deepseek-v4.1-flash-1017
       api_key: os.environ/OPENROUTER_API_KEY
   # Fallback aliases (used only through router_settings.fallbacks below). The names are kept because README and
   # the Saturday guide refer to them. openrouter-fallback is Nemotron: a second upstream on OpenRouter.
