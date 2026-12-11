@@ -939,6 +939,32 @@ def test_no_revision_when_some_new_test_passes(mini_repo, tmp_path):
     assert out.status == "partial"
 
 
+CONFLICTING = MUL_TEST + "\n\ndef test_add_one():\n    assert calc.add(1, 1) == 3\n"  # contradicts test_add
+
+
+def test_new_test_that_contradicts_old_tests_is_revised(mini_repo, tmp_path):
+    """Run 20261212-005002: a new test passed only when old tests broke; 1 of 2 failing never triggered a revision."""
+    seen: list[str] = []
+    revised = revision_reply(("tests/test_factory_mul.py",
+                              MUL_TEST + "\n\ndef test_add_one():\n    assert calc.add(1, 1) == 2\n"))
+    llm = make_llm([APPROVED], writer=writer_reply(CONFLICTING) + [revised])
+    real = llm.complete
+
+    def spy(alias, messages, agent):
+        seen.append(messages[0]["content"])
+        return real(alias, messages, agent)
+
+    llm.complete = spy
+    off_by_one = write("calc.py", "def add(a, b): return a + b + 1\ndef mul(a, b): return a * b\n")
+    out, fc = run(mini_repo, tmp_path, llm, FakeCoder([off_by_one, add_mul, noop, noop]))
+    conflict = [e for e in events(fc) if e["kind"] == "tests_conflict"]
+    assert len(conflict) == 1 and conflict[0]["tests"][0].endswith("test_add_one")
+    assert "tests_revised" in kinds(fc)
+    assert out.status == "done" and (out.new_passed, out.new_total) == (2, 2)
+    prompt = next(p for p in seen if "contradict tests that already pass" in p)
+    assert "test_add_one" in prompt
+
+
 def test_no_revision_when_coder_changed_nothing(mini_repo, tmp_path):
     out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(WRONG_EXPECTATION)), FakeCoder([noop] * 5))
     assert "tests_revised" not in kinds(fc)

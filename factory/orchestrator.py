@@ -225,6 +225,18 @@ def _one_line(text: str, limit: int = SUMMARY_MAX_CHARS) -> str:
     return " ".join(text.split())[:limit]
 
 
+def _conflict_note(conflicting: list[str], conflicts: dict[str, list[str]]) -> str:
+    """Tell the Test Writer which of its tests pass only when tests that passed before break."""
+    if not conflicting:
+        return ""
+    lines = [("These new tests contradict tests that already pass. They passed only in a change that broke the "
+              "tests listed with them, and fail when those tests pass. The tests that passed before describe "
+              "behaviour the task does not ask to change: rewrite these new tests so they agree with them.")]
+    for nid in conflicting:
+        lines.append(f"- {nid}: passed only when these broke: " + "; ".join(conflicts[nid]))
+    return "\n".join(lines)
+
+
 def _test_name(test_id: str) -> str:
     """`classname::name` -> `name`: all the Coder may hear about a hidden check."""
     return test_id.split("::", 1)[-1]
@@ -626,15 +638,20 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         waiver_note = ""
         revision_done = False  # the single mid-run test revision has been used (accepted or rejected)
         reassessed = False  # the single in-loop check of old tests that only the change breaks has been used
+        # new test id -> old tests that broke in a reverted loop where that new test passed: a sign that the
+        # new test contradicts tests that already pass (run 20261212-005002)
+        conflicts: dict[str, list[str]] = {}
         rejections = 0
         provider_errors = 0  # Coder calls in a row stopped by a model-provider error
         security = SecurityGate(settings, log) if settings.security_check else None
 
-        def revise(loop: int, r: TestResult) -> TestResult | None:
+        def revise(loop: int, r: TestResult, note: str = "") -> TestResult | None:
             """One mid-run test revision. Returns the new verify result if accepted, else None (tree reset)."""
             nonlocal tests_sha, checkpoint_sha, checkpoint_new, checkpoint_result, new_ids, new_total
             details = "\n".join(f"- {i}: {r.failures.get(i, '')}" for i in sorted(new_ids & r.failed))
             failures = summarize_failures(r) + "\n\nFailure details of your new tests:\n" + details
+            if note:
+                failures += "\n\n" + note
             reset_hard(repo, checkpoint_sha)
             try:
                 revise_tests(plan, fc.context, repo, llm, visible, failures, diff_text(repo, tests_sha),
@@ -851,6 +868,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     findings.append(Finding("tests", f"only {now_new} target test(s) pass; {checkpoint_new} passed "
                                                      "before this change"))
                 findings_fresh = True
+                for nid in new_ids & r.passed:
+                    conflicts.setdefault(nid, broken[:5])
                 restore(checkpoint_sha, "regression")
                 log("revert", loop=loop, reason="regression", old_ok=old_ok, lint_ok=lint_ok,
                     new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
@@ -918,10 +937,13 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             checkpoint_new, checkpoint_result = now_new, r
             log("checkpoint", loop=loop, sha=checkpoint_sha, new_passed=now_new)
 
-            if (not visible_green(r) and not revision_done and loop >= settings.test_revision_after_loops
-                    and now_new == 0 and new_total > 0 and _changed(repo, tests_sha, profile)):
+            conflicting = sorted(i for i in new_ids & r.failed if i in conflicts)
+            if (not visible_green(r) and not revision_done and new_total > 0 and _changed(repo, tests_sha, profile)
+                    and ((loop >= settings.test_revision_after_loops and now_new == 0) or conflicting)):
                 revision_done = True
-                r = revise(loop, r) or r
+                if conflicting:
+                    log("tests_conflict", loop=loop, tests=conflicting)
+                r = revise(loop, r, _conflict_note(conflicting, conflicts)) or r
             if not visible_green(r):
                 findings, findings_fresh = findings_of_tests(r, new_ids, baseline.passed - retired_ids,
                                                          known_failing), True
