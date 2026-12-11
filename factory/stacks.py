@@ -32,11 +32,15 @@ class StackProfile(BaseModel):
     protected_files: list[str] = []  # fnmatch on basenames (runner config)
     skip_pattern: str  # regex on added lines
     right_reason: list[str]  # regexes on a failure's "<Type>: <message>" detail
+    wrong_reason: list[str] = []  # regexes on the same detail that mean "the test is broken"; checked first
     compile_error: list[str] = []  # regexes on crash output lines
     test_decl: str  # regex counting test cases in a source file
     source_exts: list[str]
     symbol_patterns: list[str] = []  # regexes for the non-Python symbol index (group 1 = symbol line)
     excludes: list[str] = []  # build artefacts for .git/info/exclude
+    # commands that build the code without running the tests, each an argv list ({python} allowed). Empty: the
+    # factory looks for them in the repo (find_build_cmds). A run keeps only those that build the original code.
+    build_cmds: list[list[str]] = []
     test_writer_hints: str = ""
     lint_cmd: list[str] = []
 
@@ -348,6 +352,30 @@ def _node_runners(repo: Path) -> set[str]:
     return found
 
 
+def nested_node_profile(repo: Path) -> StackProfile | None:
+    """The Node profile for a repo whose Node projects sit in first-level folders (`frontend/`, `server/`) and
+    that has no package.json at its root; None otherwise.
+
+    Its install commands are dropped: `npm ci` at a root without package.json fails, so the operator's test
+    command installs and runs each project. What is kept is what judges the tests: the test file patterns, the
+    right-reason checks, the protected runner config and the test-writer hints. The generic profile would accept
+    any failure that mentions "error" or "undefined" as the right reason, a broken test setup included.
+    """
+    repo = Path(repo)
+    if (repo / "package.json").exists():
+        return None
+    runners: set[str] = set()
+    for folder in sorted(p for p in repo.iterdir() if p.is_dir()):
+        if folder.name.startswith(".") or folder.name == "node_modules":
+            continue
+        if (folder / "package.json").is_file():
+            runners |= _node_runners(folder)
+    for name in DETECT_ORDER:
+        if name in runners:
+            return BUILTIN[name].model_copy(update={"install_cmds": []})
+    return None
+
+
 def detect_profiles(repo: Path) -> list[StackProfile]:
     """All profiles whose marker files sit at the repo root, in DETECT_ORDER order."""
     repo = Path(repo)
@@ -425,6 +453,109 @@ def build_command(profile: StackProfile, repo: Path, python: str | None = None) 
     return _platform_cmd(cmd) if cmd else None
 
 
+# ---- build commands found in the repo itself, whatever the stack ----
+
+MAX_BUILD_FOLDERS = 4  # first-level folders built when the root has no build of its own
+_NOT_PROJECT_FOLDERS = {"node_modules", "vendor", "dist", "build", "target", "out", "bin", "obj", "docs", "venv"}
+_MAKE_BUILD_TARGET = re.compile(r"^build\s*:", re.MULTILINE)
+
+
+def _package_build_script(folder: Path) -> bool:
+    try:
+        data = json.loads((folder / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return False
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    return isinstance(scripts, dict) and isinstance(scripts.get("build"), str) and bool(scripts["build"].strip())
+
+
+def _folder_build(repo: Path, rel: str, python: str) -> list[str] | None:
+    """The build command the project in `rel` ("." for the root) declares, run from the repo root; None if
+    the folder has none. The project's own build script comes first, then its build tool's standard build.
+    Each command names its folder with the tool's own flag, so every command runs from the repo root."""
+    folder = repo if rel == "." else repo / rel
+    root = rel == "."
+
+    def files(*patterns: str) -> bool:
+        return any(next(folder.glob(p), None) is not None for p in patterns)
+
+    if (folder / "package.json").is_file() and _package_build_script(folder):
+        return ["npm", "run", "build"] + ([] if root else ["--prefix", rel])
+    if (folder / "tsconfig.json").is_file():
+        return ["npx", "tsc", "--noEmit"] + ([] if root else ["-p", rel])
+    if (folder / "pom.xml").is_file():
+        return ["mvn", "-q", "-DskipTests", "package"] + ([] if root else ["-f", f"{rel}/pom.xml"])
+    if files("build.gradle", "build.gradle.kts"):
+        if (folder / "gradlew").is_file() or (folder / "gradlew.bat").is_file():
+            wrapper = "./gradlew" if root else f"{rel}/gradlew"
+            if sys.platform == "win32":
+                wrapper = "gradlew.bat" if root else f"{rel}\\gradlew.bat"
+            return [wrapper, "build", "-x", "test"] + ([] if root else ["-p", rel])
+        return ["gradle", "build", "-x", "test"] + ([] if root else ["-p", rel])
+    if (folder / "go.mod").is_file():
+        return ["go", "build", "./..."] if root else ["go", "-C", rel, "build", "./..."]
+    if (folder / "Cargo.toml").is_file():
+        return ["cargo", "build"] + ([] if root else ["--manifest-path", f"{rel}/Cargo.toml"])
+    if files("*.sln", "*.csproj", "*.fsproj"):
+        return ["dotnet", "build"] + ([] if root else [rel])
+    try:
+        makefile = (folder / "Makefile").read_text(encoding="utf-8") if (folder / "Makefile").is_file() else ""
+    except (OSError, UnicodeDecodeError):
+        makefile = ""
+    if _MAKE_BUILD_TARGET.search(makefile):
+        return ["make", "build"] if root else ["make", "-C", rel, "build"]
+    if files("pyproject.toml", "setup.py", "setup.cfg"):
+        return [python, "-m", "compileall", "-q", "-x", _PY_EXCLUDE, rel]
+    return None
+
+
+def find_build_cmds(repo: Path, python: str | None = None) -> list[list[str]]:
+    """The build commands the repo itself declares, for any stack: the root project's build, else one per
+    first-level project folder (`frontend/`, `server/`, at most MAX_BUILD_FOLDERS). Empty when there is none.
+
+    Looked for, per folder: a package.json "build" script, a tsconfig, Maven, Gradle (its wrapper first), Go,
+    Cargo, .NET, a Makefile "build" target, a Python project (a syntax check with compileall).
+    """
+    repo = Path(repo)
+    python = python or sys.executable
+    root = _folder_build(repo, ".", python)
+    if root:
+        return [_platform_cmd(root)]
+    cmds: list[list[str]] = []
+    try:
+        folders = sorted(p for p in repo.iterdir() if p.is_dir())
+    except OSError:
+        return []
+    for folder in folders:
+        if folder.name.startswith(".") or folder.name in _NOT_PROJECT_FOLDERS:
+            continue
+        cmd = _folder_build(repo, folder.name, python)
+        if cmd:
+            cmds.append(_platform_cmd(cmd))
+        if len(cmds) == MAX_BUILD_FOLDERS:
+            break
+    return cmds
+
+
+def _profile_python(profile: StackProfile) -> str:
+    """The interpreter the profile's test command was pinned to, else this one."""
+    first = profile.test_cmd[0] if profile.test_cmd else "{python}"
+    return first if "python" in Path(first).name.lower() and "{" not in first else sys.executable
+
+
+def build_commands(profile: StackProfile, repo: Path, python: str | None = None) -> list[list[str]]:
+    """The commands that build the code: the profile's own (`build_cmds`, from the model or a run's check),
+    else the ones the repo declares (find_build_cmds), else the stack's standard build (build_command)."""
+    python = python or _profile_python(profile)
+    if profile.build_cmds:
+        return [[t.replace("{python}", python) for t in cmd] for cmd in profile.build_cmds if cmd]
+    found = find_build_cmds(repo, python)
+    if found:
+        return found
+    cmd = build_command(profile, repo, python)
+    return [cmd] if cmd else []
+
+
 _PLACEHOLDER = re.compile(r"\{(python|junit|junit_dir)\}")
 
 
@@ -459,11 +590,39 @@ def _any_match(name: str, patterns: list[str]) -> bool:
     return any(fnmatch.fnmatchcase(name, pattern) for pattern in patterns)
 
 
+def _glob_match(path: str, pattern: str) -> bool:
+    """fnmatch, but each '**/' may also stand for no folder at all, as in a shell or .gitignore glob.
+
+    Plain fnmatch reads 'test/**/*.test.js' as needing at least one sub-folder, so it
+    would reject 'test/a.test.js'.
+    """
+    if fnmatch.fnmatchcase(path, pattern):
+        return True
+    start = pattern.find("**/")
+    while start >= 0:
+        if _glob_match(path, pattern[:start] + pattern[start + 3:]):
+            return True
+        start = pattern.find("**/", start + 3)
+    return False
+
+
+def _in_test_dir(parts: tuple[str, ...], test_dir: str) -> bool:
+    """True if a folder of the path matches `test_dir`.
+
+    A rule without '/' (such as 'tests') matches any one folder name. A rule with '/'
+    (such as 'server/test') matches the leading folders of the path.
+    """
+    rule = test_dir.strip("/")
+    if "/" not in rule:
+        return any(fnmatch.fnmatchcase(part, rule) for part in parts)
+    return any(_glob_match("/".join(parts[:end]), rule) for end in range(1, len(parts) + 1))
+
+
 def is_test_path(profile: StackProfile, path: str) -> bool:
     posix = _posix(path)
-    if any(_any_match(part, profile.test_dirs) for part in posix.parts[:-1]):
+    if any(_in_test_dir(posix.parts[:-1], test_dir) for test_dir in profile.test_dirs):
         return True
-    return _any_match(posix.name, profile.test_globs) or _any_match(posix.as_posix(), profile.test_globs)
+    return any(_glob_match(posix.name, g) or _glob_match(posix.as_posix(), g) for g in profile.test_globs)
 
 
 def is_protected_path(profile: StackProfile, path: str) -> bool:

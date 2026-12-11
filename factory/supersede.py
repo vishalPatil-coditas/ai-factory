@@ -100,10 +100,21 @@ def _norm(text: str) -> str:
     return " ".join(text.replace("`", "").replace("\u201c", '"').replace("\u201d", '"').split()).lower()
 
 
+# A model quoting two places of the change joins them with ";" or elides between them with "..." / "…".
+_QUOTE_JOINS = re.compile(r";|\.\.\.|…")
+
+
 def quoted_in(evidence: str, text: str) -> bool:
-    """True when `evidence` (surrounding quotes and end punctuation ignored) appears word for word in `text`."""
-    quote = _norm(evidence).strip(" \"'.,;:")
-    return len(quote) >= MIN_EVIDENCE_CHARS and quote in _norm(text)
+    """True when `evidence` (surrounding quotes and end punctuation ignored) appears word for word in `text`.
+
+    Evidence that joins parts of the change with ";" or an ellipsis counts when every part appears word for word
+    on its own; an invented part still fails. Together the parts must be long enough to be evidence.
+    """
+    norm_text = _norm(text)
+    parts = [p.strip(" \"'.,;:") for p in _QUOTE_JOINS.split(_norm(evidence))]
+    parts = [p for p in parts if p]
+    return (bool(parts) and sum(len(p) for p in parts) >= MIN_EVIDENCE_CHARS
+            and all(p in norm_text for p in parts))
 
 
 def classify(change: str, planned: list[Feature], earlier: list[tuple[str, str, list[str]]],

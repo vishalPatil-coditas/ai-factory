@@ -291,3 +291,137 @@ def test_a_destructive_install_command_is_refused_and_never_runs(mini_repo, tmp_
     ok, out = install(mini_repo, profile, 60)
     assert not ok and "destructive-operation guard refused" in out and "drop-database" in out
     assert not marker.exists()
+
+
+# ---- Node projects in sub-folders (Kalamio: frontend/ and server/, no root package.json) ----------------
+
+_FAIL_ALL_SCRIPT = (  # runs, but every test fails: a report with one failure, exit code 1
+    "import sys\n"
+    "open(sys.argv[1], 'w').write('<testsuite><testcase classname=\"C\" name=\"bad\">"
+    "<failure message=\"Failed to start forks worker\"/></testcase></testsuite>')\n"
+    "raise SystemExit(1)\n"
+)
+
+
+def _nested_node_repo(tmp_path: Path, runner: str = "vitest") -> Path:
+    from tests.conftest import _git
+    repo = tmp_path / "monorepo"
+    for folder in ("frontend", "server"):
+        (repo / folder).mkdir(parents=True)
+        (repo / folder / "package.json").write_text(
+            json.dumps({"scripts": {"test": f"{runner} run"}, "devDependencies": {runner: "^3.0.0"}}), encoding="utf-8")
+    (repo / "README.md").write_text("two node projects\n", encoding="utf-8")
+    _git(repo, "init")
+    _git(repo, "config", "user.name", "factory")
+    _git(repo, "config", "user.email", "factory@example.com")
+    _git(repo, "add", "-A")
+    _git(repo, "commit", "--no-verify", "-m", "initial")
+    return repo
+
+
+def test_test_cmd_on_nested_node_projects_uses_the_node_profile_without_install(tmp_path, env):
+    run_dir, log = env
+    repo = _nested_node_repo(tmp_path)
+    cmd = ["{python}", "-c", _PASS_SCRIPT, "{junit}"]
+    res = resolve_stack(repo, _settings(test_cmd=cmd), FakeLLM({}), log, run_dir, _no_ask)
+    assert res.source == "override" and res.profile.name == "node-vitest"
+    assert res.profile.install_cmds == [] and res.profile.test_cmd == cmd
+    assert res.profile.right_reason == BUILTIN["node-vitest"].right_reason  # not the generic "any error" pattern
+    assert not (repo / "package-lock.json").exists()  # nothing was installed at the root
+
+
+def test_answered_test_cmd_on_nested_node_projects_uses_the_node_profile(tmp_path, env, monkeypatch):
+    run_dir, log = env
+    repo = _nested_node_repo(tmp_path, runner="jest")
+    script = run_dir / "runner.py"
+    script.write_text(_PASS_SCRIPT, encoding="utf-8")
+    answer = f"{Path(sys.executable).as_posix()} {script.as_posix()} {{junit}}"
+    res = resolve_stack(repo, _settings(), FakeLLM({"stack": ["nope", "nope"]}), log, run_dir, lambda q: answer)
+    assert res.source == "answer" and res.profile.name == "node-jest" and res.profile.install_cmds == []
+
+
+def test_test_cmd_without_any_node_project_keeps_the_generic_profile(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    cmd = ["{python}", "-c", _PASS_SCRIPT, "{junit}"]
+    res = resolve_stack(mini_repo, _settings(test_cmd=cmd), FakeLLM({}), log, run_dir, _no_ask)
+    assert res.profile.name == "custom"
+
+
+# ---- a guessed profile that fails every test is no profile ------------------------------------------------
+
+def test_detected_profile_failing_every_test_is_rejected(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles",
+                        lambda repo: [_fake("all-red", script=_FAIL_ALL_SCRIPT), _fake("good")])
+    res = resolve_stack(mini_repo, _settings(), FakeLLM({}), log, run_dir, _no_ask)
+    assert res.source == "detected" and res.profile.name == "good"
+    first = _events(log, "stack_try")[0]
+    assert first["name"] == "all-red" and first["ok"] is False and "no test passes" in first["reason"]
+
+
+def test_llm_profile_failing_every_test_is_rejected_and_the_operator_is_asked(mini_repo, env, monkeypatch):
+    """11 Dec: a guessed `npx vitest run --root=frontend` failed all 51 files and the run went on with it."""
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    red = _profile_json(_fake("llm-red", script=_FAIL_ALL_SCRIPT))
+    asked = []
+    with pytest.raises(StackUnknown):
+        resolve_stack(mini_repo, _settings(), FakeLLM({"stack": [red, red]}), log, run_dir,
+                      lambda q: asked.append(q) or None)
+    assert len(asked) == 1 and asked[0].id == "stack"
+    tries = _events(log, "stack_try")
+    assert [t["ok"] for t in tries] == [False, False]
+    assert "no test passes" in tries[0]["reason"]
+    assert "no test passes" in _events(log, "stack_try")[1]["reason"]
+
+
+def test_operator_test_cmd_failing_every_test_is_still_accepted(mini_repo, env):
+    run_dir, log = env
+    cmd = ["{python}", "-c", _FAIL_ALL_SCRIPT, "{junit}"]
+    res = resolve_stack(mini_repo, _settings(test_cmd=cmd), FakeLLM({}), log, run_dir, _no_ask)
+    assert res.source == "override" and res.baseline.failed == {"C::bad"} and not res.baseline.passed
+
+
+# --- the generic setup never takes a test that cannot load for "red for the right reason" ---
+
+
+@pytest.mark.parametrize("detail", [
+    # run 20261211-202901: a CommonJS test written into TaskFlow's ES-module client/
+    "ReferenceError: require is not defined in ES module scope, you can use import instead",
+    "ReferenceError: __dirname is not defined in ES module scope",
+    "SyntaxError: Cannot use import statement outside a module",
+    "SyntaxError: Unexpected end of input",
+    "SyntaxError: invalid syntax",
+])
+def test_generic_rejects_a_test_file_that_cannot_load(detail):
+    from factory.stack_setup import _GENERIC
+    from factory.verifier import failed_for_right_reason
+    assert not failed_for_right_reason(detail, _GENERIC)
+
+
+@pytest.mark.parametrize("detail", [
+    "AssertionError: Expected values to be strictly deep-equal",
+    "Error: Cannot find module '../src/utils/duplicate.js'",
+    "SyntaxError: The requested module '../src/utils/pomodoro.js' does not provide an export named 'skip'",
+    "TypeError: duplicateTask is not a function",
+    "ReferenceError: duplicateTask is not defined",
+])
+def test_generic_still_accepts_a_missing_feature(detail):
+    from factory.stack_setup import _GENERIC
+    from factory.verifier import failed_for_right_reason
+    assert failed_for_right_reason(detail, _GENERIC)
+
+
+def test_profiles_without_wrong_reason_are_unchanged():
+    from factory.verifier import failed_for_right_reason
+    assert all(p.wrong_reason == [] for p in BUILTIN.values())
+    assert failed_for_right_reason("ReferenceError: require is not defined in ES module scope",
+                                   BUILTIN["node-jest"]) == failed_for_right_reason(
+        "ReferenceError: x is not defined", BUILTIN["node-jest"])
+
+
+def test_an_invalid_wrong_reason_regex_is_reported():
+    from factory.stack_setup import _check_regexes
+    bad = PYTEST.model_copy(update={"wrong_reason": ["("]})
+    assert _check_regexes(bad).startswith("invalid regex '('")

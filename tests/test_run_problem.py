@@ -1235,3 +1235,50 @@ def test_run_removes_database_and_cloud_variables_before_anything_runs(mini_repo
     assert "DATABASE_URL" not in os.environ and os.environ["REDIS_URL"] == "redis://keep-me"
     report = out.paths.report.read_text(encoding="utf-8")
     assert "removed before any command ran: AWS_PROFILE, DATABASE_URL." in report
+
+
+# ---- the build commands are found and checked at the start, on the original code ----
+
+
+def test_the_start_keeps_the_builds_that_work_and_the_end_runs_them(mini_repo, settings, problem):
+    found, build = Spy(([["npm", "run", "build"]], "")), Spy(PASSED)
+    out = go(problem, mini_repo, settings,
+             make_hooks(ScriptedFeatures({"f1": [done()]}), find_builds=found, build_check=build), n=1)
+    (repo, profile, _), = found.calls
+    assert repo == out.paths.repo and profile.name == "python-pytest"
+    (event,) = events_of(out, "build_found")
+    assert event["cmds"] == [["npm", "run", "build"]] and event["note"] == ""
+    kinds = [e["kind"] for e in events_of(out)]
+    assert kinds.index("stack_baseline") < kinds.index("build_found") < kinds.index("manager")
+    (_, end_profile, _), = build.calls
+    assert end_profile.build_cmds == [["npm", "run", "build"]]  # the end builds with what worked at the start
+    assert load_state(out.paths.run_dir).profile.build_cmds == [["npm", "run", "build"]]  # kept for a resume
+
+
+def test_without_a_working_build_the_end_says_why_and_runs_nothing(mini_repo, settings, problem):
+    note = "the build already fails on the original code: npm run build"
+    found, build = Spy(([], note)), Spy(PASSED)
+    out = go(problem, mini_repo, settings,
+             make_hooks(ScriptedFeatures({"f1": [done()]}), find_builds=found, build_check=build), n=1)
+    assert build.calls == []
+    (event,) = events_of(out, "build_check")
+    assert (event["status"], event["tail"]) == ("not_checked", note)
+    assert out.verdict == "full_green"
+    assert load_state(out.paths.run_dir).build_note == note
+    assert f"Build: not checked ({note})" in (out.paths.run_dir / "report.md").read_text(encoding="utf-8")
+
+
+def test_a_build_search_that_raises_means_no_build_check(mini_repo, settings, problem):
+    found, build = Spy(error=RuntimeError("git broke")), Spy(PASSED)
+    out = go(problem, mini_repo, settings,
+             make_hooks(ScriptedFeatures({"f1": [done()]}), find_builds=found, build_check=build), n=1)
+    assert out.verdict == "full_green" and build.calls == []
+    (event,) = events_of(out, "build_check")
+    assert event["status"] == "not_checked" and "build search error: RuntimeError: git broke" in event["tail"]
+
+
+def test_no_build_search_when_the_build_check_is_off(mini_repo, settings, problem):
+    found = Spy(([["make", "build"]], ""))
+    settings.build_check = False
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), find_builds=found), n=1)
+    assert found.calls == [] and events_of(out, "build_found") == []

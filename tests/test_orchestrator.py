@@ -1343,6 +1343,74 @@ def test_holdout_byproducts_never_stay_in_repo(mini_repo, tmp_path):
     assert git_out(fc.repo, "status", "--porcelain") == ""
 
 
+def _files(repo: Path) -> set[str]:
+    return {p.relative_to(repo).as_posix() for p in repo.rglob("*") if p.is_file() and ".git" not in p.parts}
+
+
+def _write(repo: Path, rel: str, text: str = "x\n") -> None:
+    (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+    (repo / rel).write_text(text, encoding="utf-8", newline="\n")
+
+
+def test_holdout_stem_keeps_the_marker():
+    from factory.orchestrator import _holdout_stem
+    assert _holdout_stem("date.factory.holdout.test.js") == "date.factory.holdout"
+    assert _holdout_stem("cart.factory.holdout.spec.ts") == "cart.factory.holdout"
+    assert _holdout_stem("test_calc_factory_holdout.py") == "test_calc_factory_holdout"
+    assert _holdout_stem("CalcFactoryHoldoutTest.java") == "calcfactoryholdout"
+    assert _holdout_stem("date.factory.test.js") is None
+
+
+def test_js_holdout_byproducts_spare_the_source_and_tests_it_shares_a_name_with(mini_repo):
+    """Kalamio, 11 Dec: `date.factory.holdout.test.js` once removed date.jsx, date.test.js and the visible tests."""
+    from factory.orchestrator import _remove_holdout_byproducts
+    common = "frontend/src/common"
+    for rel in (f"{common}/date.jsx", f"{common}/date.test.js", f"{common}/dates-helper.js"):
+        _write(mini_repo, rel)
+    _git(mini_repo, "add", "-A")
+    _git(mini_repo, "commit", "--no-verify", "-m", "js source")
+    _write(mini_repo, f"{common}/date.factory.test.js")  # visible factory tests, not committed yet
+    _write(mini_repo, f"{common}/date.factory.holdout.test.js")
+    _write(mini_repo, f"{common}/__snapshots__/date.factory.holdout.test.js.snap")
+    _write(mini_repo, "frontend/node_modules/x/date.factory.holdout.test.js")  # pruned folder: never walked
+    before = _files(mini_repo)
+
+    _remove_holdout_byproducts(mini_repo, [f"{common}/date.factory.holdout.test.js"])
+
+    gone = before - _files(mini_repo)
+    assert gone == {f"{common}/date.factory.holdout.test.js", f"{common}/__snapshots__/date.factory.holdout.test.js.snap"}
+
+
+def test_python_holdout_byproducts_are_still_removed(mini_repo):
+    from factory.orchestrator import _remove_holdout_byproducts
+    _write(mini_repo, "tests/__pycache__/test_calc_factory_holdout.cpython-312-pytest-8.3.4.pyc")
+    _write(mini_repo, "tests/__pycache__/test_calc.cpython-312-pytest-8.3.4.pyc")
+    _remove_holdout_byproducts(mini_repo, ["tests/test_calc_factory_holdout.py"])
+    files = _files(mini_repo)
+    assert "tests/__pycache__/test_calc_factory_holdout.cpython-312-pytest-8.3.4.pyc" not in files
+    assert "tests/__pycache__/test_calc.cpython-312-pytest-8.3.4.pyc" in files
+    assert {"calc.py", "tests/test_calc.py"} <= files
+
+
+def test_holdout_byproduct_cleanup_never_deletes_a_tracked_file(mini_repo):
+    from factory.orchestrator import _remove_holdout_byproducts
+    _write(mini_repo, "docs/calc.factory.holdout.md")  # odd, but committed: not a by-product
+    _git(mini_repo, "add", "-A")
+    _git(mini_repo, "commit", "--no-verify", "-m", "doc")
+    _write(mini_repo, "build/calc.factory.holdout.class")
+    _remove_holdout_byproducts(mini_repo, ["tests/calc.factory.holdout_test.py", "tests/no_marker_test.py"])
+    files = _files(mini_repo)
+    assert "docs/calc.factory.holdout.md" in files and "build/calc.factory.holdout.class" not in files
+
+
+def test_holdout_without_marker_deletes_nothing(mini_repo):
+    from factory.orchestrator import _remove_holdout_byproducts
+    _write(mini_repo, "calc_extra.py")
+    before = _files(mini_repo)
+    _remove_holdout_byproducts(mini_repo, ["tests/calc_test.py"])
+    assert _files(mini_repo) == before
+
+
 def test_holdout_without_own_ids_is_dropped(mini_repo, tmp_path):
     no_tests = "import calc\n"  # collects, but adds no test id the visible run lacks
     out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(MUL_TEST, holdout=no_tests)),
@@ -1462,3 +1530,59 @@ def test_reviewer_hears_the_test_status(mini_repo, tmp_path):
     assert out.status == "done"
     [prompt] = [text for a, text in llm.prompts if a == "reviewer"]
     assert "All new tests for this feature pass (1 visible, 1 hidden), and the existing test suite is green." in prompt
+
+
+# --- plans never hand test files to the Coder ----------------------------------
+
+
+def _plan(*task_files: list[str]):
+    from factory.schemas import Plan
+    return Plan(summary="s", acceptance_criteria=["a"], test_plan=[], assumptions=[],
+                tasks=[{"id": f"t{i}", "description": "d", "files": files} for i, files in enumerate(task_files, 1)])
+
+
+def test_drop_test_files_removes_test_only_tasks_and_test_paths():
+    from factory.orchestrator import drop_test_files
+    plan = _plan(["calc.py"], ["tests/test_mul.py"], ["util.py", "tests/test_util.py", "conftest.py"])
+    assert drop_test_files(plan, PY) == ["tests/test_mul.py", "tests/test_util.py", "conftest.py"]
+    assert [(t.id, t.files) for t in plan.tasks] == [("t1", ["calc.py"]), ("t3", ["util.py"])]
+
+
+def test_drop_test_files_leaves_a_plan_without_test_files_alone():
+    from factory.orchestrator import drop_test_files
+    plan = _plan(["calc.py"], ["util.py"])
+    assert drop_test_files(plan, PY) == []
+    assert [(t.id, t.files) for t in plan.tasks] == [("t1", ["calc.py"]), ("t2", ["util.py"])]
+
+
+def test_drop_test_files_keeps_the_tasks_when_all_are_about_tests():
+    from factory.orchestrator import drop_test_files
+    plan = _plan(["tests/test_mul.py"])
+    assert drop_test_files(plan, PY) == ["tests/test_mul.py"]
+    assert [(t.id, t.files) for t in plan.tasks] == [("t1", [])]
+
+
+def test_a_planned_test_task_never_reaches_the_coder(mini_repo, tmp_path):
+    # Run 20261211-202901: the planner added "create a test file" as task t2, the Coder wrote it,
+    # and the protected-file check reverted every loop, the correct change included.
+    plan = {**PLAN, "tasks": [*PLAN["tasks"],
+                              {"id": "t2", "description": "add a test for mul", "files": ["tests/test_mul_extra.py"]}]}
+    llm = FakeLLM({"planner": [json.dumps(plan)], "test_writer": writer_reply(MUL_TEST), "reviewer": [APPROVED]})
+    coder = FakeCoder([add_mul])  # one edit: a second Coder call would raise
+    out, fc = run(mini_repo, tmp_path, llm, coder)
+    assert out.status == "done"
+    assert out.loops == 1
+    [dropped] = [e for e in events(fc) if e["kind"] == "plan_test_files_dropped"]
+    assert dropped["files"] == ["tests/test_mul_extra.py"]
+    assert dropped["tasks"] == ["t1"]
+    saved = json.loads((fc.run_dir / "plans" / "f1.json").read_text(encoding="utf-8"))
+    assert [t["id"] for t in saved["tasks"]] == ["t1"]
+
+
+def test_the_test_writer_sees_the_files_the_plan_changes(mini_repo, tmp_path):
+    llm = make_llm([APPROVED])
+    out, _fc = run(mini_repo, tmp_path, llm, FakeCoder([add_mul]))
+    assert out.status == "done"
+    [prompt] = [text for a, text in llm.prompts if a == "test_writer"]
+    calc = (mini_repo / "calc.py").read_text(encoding="utf-8")
+    assert f"File: calc.py\n```\n{calc}\n```" in prompt

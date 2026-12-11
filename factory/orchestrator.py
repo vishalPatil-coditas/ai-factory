@@ -24,7 +24,7 @@ from factory.agents.manager import contract_of
 from factory.agents.planner import make_plan
 from factory.agents.reviewer import cited_only, review, status_line
 from factory import guards
-from factory.agents.test_writer import HOLDOUT_MARKER, remove_tests, revise_tests, write_tests
+from factory.agents.test_writer import HOLDOUT_MARKER, plan_sources, remove_tests, revise_tests, write_tests
 from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
 from factory.events import RunLog
@@ -39,6 +39,7 @@ from factory.stacks import (
     StackProfile,
     count_test_decls,
     is_artifact,
+    is_protected_path,
 )
 from factory.verifier import (
     TestResult,
@@ -54,6 +55,7 @@ from factory.verifier import (
 )
 from factory.workspace import (
     RunPaths,
+    _git,
     _untracked,
     changed_files,
     commit_all,
@@ -247,18 +249,37 @@ def _remove(repo: Path, rels: list[str]) -> None:
 _PRUNE_DIRS = {".git", "node_modules", ".venv", "venv"}
 
 
+def _holdout_stem(name: str) -> str | None:
+    """The part of a hold-out file name up to and including the hold-out marker, lower-cased, or None without one.
+
+    `date.factory.holdout.test.js` -> `date.factory.holdout`; `test_calc_factory_holdout.py` -> `test_calc_factory_holdout`;
+    `CalcFactoryHoldoutTest.java` -> `calcfactoryholdout`. Cutting at the first dot instead would give `date`, which
+    names the source file under test.
+    """
+    lowered = name.lower()
+    at = lowered.find(HOLDOUT_MARKER)
+    return lowered[:at + len(HOLDOUT_MARKER)] if at >= 0 else None
+
+
 def _remove_holdout_byproducts(repo: Path, holdout: list[str]) -> None:
     """Delete files named after a hold-out file (`__pycache__/*.pyc`, compiled test classes, ...).
 
-    Hold-out file names contain "factory" and "holdout", so their stems are specific. Ignored
-    by-products are never committed, but they would still let the Coder read the hidden checks.
+    A by-product's name starts with its hold-out file's name up to and including "holdout". By-products are
+    never committed, but they would still let the Coder read the hidden checks. A file git tracks is never a
+    by-product and is never deleted here, whatever its name.
     """
-    stems = {PurePosixPath(rel).name.split(".", 1)[0] for rel in holdout}
+    stems = {stem for rel in holdout if (stem := _holdout_stem(PurePosixPath(rel).name))}
+    if not stems:
+        return
+    tracked = {p for p in _git(repo, "ls-files", "-z").split("\0") if p}
     for root, dirs, files in os.walk(repo):
         dirs[:] = [d for d in dirs if d not in _PRUNE_DIRS]
         for name in files:
-            if any(name.startswith(stem) for stem in stems):
-                Path(root, name).unlink(missing_ok=True)
+            if not any(name.lower().startswith(stem) for stem in stems):
+                continue
+            path = Path(root, name)
+            if path.relative_to(repo).as_posix() not in tracked:
+                path.unlink(missing_ok=True)
 
 
 def _static_count(root: Path, rels: list[str], profile: StackProfile) -> int:
@@ -308,6 +329,29 @@ def _coder_tests(repo: Path, visible: list[Path], holdout: list[str]) -> list[Pa
     hidden = set(holdout)
     return [p for p in visible if p.is_file() and Path(p).relative_to(repo).as_posix() not in hidden
             and HOLDOUT_MARKER not in Path(p).name.lower()]
+
+
+def drop_test_files(plan: Plan, profile: StackProfile) -> list[str]:
+    """Take test files and runner config out of the plan's tasks; return the paths taken out.
+
+    The Test Writer writes the tests, and the Coder may not touch them: a task that names a test file
+    makes the Coder write it, and the protected-file check then reverts the whole loop, good changes
+    included, in every loop. A task left with no file is dropped, unless no task would remain: then
+    the tasks stay, without their test files.
+    """
+    removed: list[str] = []
+    kept = []
+    for task in plan.tasks:
+        files = [f for f in task.files if not is_protected_path(profile, f)]
+        if len(files) < len(task.files):
+            removed += [f for f in task.files if is_protected_path(profile, f)]
+            task.files = files
+            if not files:
+                continue  # the task was only about tests
+        kept.append(task)
+    if kept:
+        plan.tasks = kept
+    return removed
 
 
 def sunset_docs(repo: Path, plan: Plan) -> list[Path]:
@@ -432,6 +476,9 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
 
         plan = make_plan(request, fc.context, llm, settings.json_retries, rules=fc.rules)
         plan.contract = contract_of(request)  # the feature's own contract, never the model's copy of it
+        dropped = drop_test_files(plan, profile)
+        if dropped:
+            log("plan_test_files_dropped", files=dropped, tasks=[t.id for t in plan.tasks])
         plans_dir = fc.run_dir / "plans"
         plans_dir.mkdir(parents=True, exist_ok=True)
         (plans_dir / f"{feature_id}.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8",
@@ -449,9 +496,11 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         static = False  # new_total is a test_decl count until a verify compiles
         r_vis: TestResult | None = None
         tw_feedback: str | None = None
-        example = example_test(repo, profile)
+        example = example_test(repo, profile, near=[f for t in plan.tasks for f in t.files])
+        sources = plan_sources(repo, plan, profile)
         for attempt in range(1, 2 + settings.test_writer_repairs):
-            written = write_tests(plan, fc.context, repo, llm, tw_feedback, settings.json_retries, profile, example)
+            written = write_tests(plan, fc.context, repo, llm, tw_feedback, settings.json_retries, profile, example,
+                                  sources)
             visible, holdout = written.visible, _rel(repo, written.holdout)
             visible_rel = _rel(repo, visible)
             blocked = destructive(None, "tests", files=visible_rel + holdout, attempt=attempt)

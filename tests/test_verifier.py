@@ -842,7 +842,8 @@ def test_run_build_command_that_cannot_start_is_a_failed_build(tmp_path, monkeyp
 def test_run_build_without_a_build_command_is_not_checked(tmp_path, monkeypatch):
     seen = _fake_run(monkeypatch, ProcessOutcome(0, "", False))
     result = verifier.run_build(tmp_path, BUILTIN["go"], 5)
-    assert result == verifier.BuildResult("not_checked", [], "") and seen == {}
+    assert result == verifier.BuildResult("not_checked", [], "no build command found in the repository")
+    assert seen == {}
 
 
 def test_run_build_redacts_credentials_in_the_output(tmp_path, monkeypatch):
@@ -866,3 +867,46 @@ def test_destructive_test_build_and_lint_commands_never_start(mini_repo, tmp_pat
     ok, out = run_lint(mini_repo, cmd)
     assert not ok and "destructive-operation guard refused" in out
     assert not marker.exists()
+
+
+# ---- check_builds (the build check at the start, on the original code) ----
+
+
+def _with_builds(*cmds: list[str]):
+    return BUILTIN["python-pytest"].model_copy(update={"build_cmds": list(cmds)})
+
+
+def _py(code: str) -> list[str]:
+    return [sys.executable, "-c", code]
+
+
+def test_check_builds_keeps_the_commands_that_build(mini_repo):
+    ok, bad = _py("pass"), _py("raise SystemExit(3)")
+    assert verifier.check_builds(mini_repo, _with_builds(ok, bad), 30) == ([ok], "")
+
+
+def test_check_builds_says_why_when_every_build_fails(mini_repo):
+    bad = _py("raise SystemExit(1)")
+    cmds, note = verifier.check_builds(mini_repo, _with_builds(bad), 30)
+    assert cmds == [] and note.startswith("the build already fails on the original code: ")
+
+
+def test_check_builds_without_a_build_command(tmp_path):
+    assert verifier.check_builds(tmp_path, BUILTIN["go"], 30) == ([], "no build command found in the repository")
+
+
+def test_check_builds_leaves_the_working_tree_as_it_was(mini_repo):
+    (mini_repo / ".gitignore").write_text("dist/\n", encoding="utf-8")
+    subprocess.run(["git", "add", ".gitignore"], cwd=mini_repo, check=True)
+    subprocess.run(["git", "commit", "-q", "--no-verify", "-m", "ignore"], cwd=mini_repo, check=True)
+    (mini_repo / "notes.txt").write_text("mine\n", encoding="utf-8")  # untracked before the build: kept
+    messy = _py(
+        "import pathlib; p = pathlib.Path; p('out').mkdir(); p('out/bundle.js').write_text('x');"
+        "p('dist').mkdir(); p('dist/app.js').write_text('x'); p('calc.py').write_text('changed');"
+        "p('notes.txt').write_text('mine\\n')"
+    )
+    assert verifier.check_builds(mini_repo, _with_builds(messy), 30)[0] == [messy]
+    status = subprocess.run(["git", "status", "--porcelain"], cwd=mini_repo, capture_output=True, text=True,
+                            check=True).stdout
+    assert status.split() == ["??", "notes.txt"]  # new output gone, calc.py restored, the operator's file kept
+    assert (mini_repo / "dist" / "app.js").exists()  # ignored output stays: nothing commits it

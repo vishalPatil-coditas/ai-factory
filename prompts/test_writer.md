@@ -6,6 +6,9 @@ Repository context:
 Example of an existing test file in this repo (copy its style, imports and layout):
 {example}
 
+Current contents of the files the plan changes (read them: your tests must match their real structure, names and module style, not a guess):
+{sources}
+
 Plan:
 {plan}
 

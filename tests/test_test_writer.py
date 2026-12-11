@@ -346,3 +346,37 @@ def test_test_writer_prompts_number_the_criteria_for_ac_tags(mini_repo: Path):
     llm = FakeLLM({"test_writer": [revision("tests/test_factory_feature.py")]})
     revise_tests(plan, "CTX", mini_repo, llm, files, "FAIL", "DIFF", retries=1, profile=PY)
     assert "AC2. subtract(0, 0) returns 0" in llm.prompts[0][1] and "AC tag" in llm.prompts[0][1]
+
+
+def _plan_for(*files: str) -> Plan:
+    return Plan(summary="s", acceptance_criteria=["a"], test_plan=[], assumptions=[],
+                tasks=[{"id": "t1", "description": "d", "files": list(files)}])
+
+
+def test_plan_sources_shows_existing_source_files_only(mini_repo: Path):
+    from factory.agents.test_writer import plan_sources
+    out = plan_sources(mini_repo, _plan_for("calc.py", "tests/test_calc.py", "new_module.py", "calc.py"), PY)
+    calc = (mini_repo / "calc.py").read_text(encoding="utf-8")
+    assert out == f"File: calc.py\n```\n{calc}\n```"  # once, without the test file or the missing file
+
+
+def test_plan_sources_cuts_long_files_and_caps_the_total(mini_repo: Path, monkeypatch):
+    from factory.agents import test_writer
+    monkeypatch.setattr(test_writer, "MAX_SOURCE_CHARS", 10)
+    monkeypatch.setattr(test_writer, "MAX_SOURCES_CHARS", 30)  # room for one cut file
+    (mini_repo / "a.py").write_text("x" * 50, encoding="utf-8")
+    (mini_repo / "b.py").write_text("y" * 50, encoding="utf-8")
+    out = test_writer.plan_sources(mini_repo, _plan_for("a.py", "b.py"), PY)
+    assert "File: a.py\n```\n" + "x" * 10 + "\n[file cut here]\n```" in out
+    assert "File: b.py\n(not shown: too long to include)" in out
+    assert "yyy" not in out
+
+
+def test_write_tests_puts_the_sources_in_the_prompt(mini_repo: Path):
+    llm = FakeLLM({"test_writer": [reply("tests/test_factory_feature.py")]})
+    write_tests(PLAN, "CTX", mini_repo, llm, feedback=None, retries=3, profile=PY, example="",
+                sources="File: calc.py\nSOURCE-TEXT")
+    assert "File: calc.py\nSOURCE-TEXT" in llm.prompts[0][1]
+    llm = FakeLLM({"test_writer": [reply("tests/test_factory_other.py")]})
+    write_tests(PLAN, "CTX", mini_repo, llm, feedback=None, retries=3, profile=PY, example="")
+    assert "(none of the files the plan changes exists yet)" in llm.prompts[0][1]

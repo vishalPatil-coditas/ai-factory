@@ -69,6 +69,10 @@ def _no_build_check(repo: Path, profile: Any, settings: Settings) -> BuildResult
     return BuildResult("not_checked", [], "")
 
 
+def _no_build_search(repo: Path, profile: Any, settings: Settings) -> None:
+    return None  # fakes: leave the profile's build commands alone
+
+
 def _no_ship(inp: ShipInput) -> None:
     return None
 
@@ -93,6 +97,8 @@ class RunHooks:
     stack_unknown_error: type[BaseException]  # raised by resolve_stack when no test command can be found
     # the delivery end; the defaults do nothing, so fakes need not know about them
     build_check: Callable[..., BuildResult] = _no_build_check  # (repo, profile, settings) -> BuildResult
+    # (repo, profile, settings) -> (build commands that build the original code, why none) or None
+    find_builds: Callable[..., Any] = _no_build_search
     ship: Callable[[ShipInput], Any] = _no_ship  # the GitHub steps (PR, review, checks, merge, deploy)
     assess_change: Callable[[ImpactInput], Any] = _no_assess  # additive or modifying; retires superseded tests
 
@@ -104,7 +110,7 @@ def _default_hooks() -> RunHooks:
     from factory.ship import deliver
     from factory.stack_setup import StackUnknown, resolve_stack
     from factory.supersede import assess
-    from factory.verifier import run_build
+    from factory.verifier import check_builds, run_build
 
     return RunHooks(
         resolve_stack=resolve_stack,
@@ -118,6 +124,7 @@ def _default_hooks() -> RunHooks:
         make_feature_context=FeatureContext,
         stack_unknown_error=StackUnknown,
         build_check=lambda repo, profile, settings: run_build(repo, profile, settings.build_timeout_s),
+        find_builds=lambda repo, profile, settings: check_builds(repo, profile, settings.build_timeout_s),
         ship=deliver,
         assess_change=assess,
     )
@@ -298,6 +305,8 @@ def _prepare(s: _Session) -> bool:
     log.log(AGENT, "stack_baseline", profile=resolution.profile.name, source=resolution.source,
             passed=len(baseline.passed), failed=len(baseline.failed), empty=baseline.empty,
             known_failing=sorted(baseline.failed)[:50])
+    if settings.build_check:
+        _find_builds(s)
 
     cache_dir = settings.runs_root / ".context-cache"
     s.context = hooks.build_context(paths.repo, s.llm, cache_dir, resolution.profile)
@@ -636,7 +645,26 @@ def _conclude(s: _Session, verdict: Verdict) -> RunOutcome:
     return outcome
 
 
+def _find_builds(s: _Session) -> None:
+    """Before any change: find the repo's build commands and keep those that build the original code, so the
+    end-of-run build check only runs commands that worked, and a failure there is the factory's doing."""
+    try:
+        found = s.hooks.find_builds(s.paths.repo, s.state.profile, s.settings)
+    except Exception as exc:  # our own tooling failed: no build check, and say why
+        found = ([], redact_url(f"build search error: {type(exc).__name__}: {exc}")[:500])
+    if found is None:
+        return
+    cmds, note = found
+    s.state.profile = s.state.profile.model_copy(update={"build_cmds": cmds})
+    s.state.build_note = "" if cmds else note
+    s.log.log(AGENT, "build_found", cmds=cmds, note=s.state.build_note)
+
+
 def _build_check(s: _Session) -> BuildResult:
+    if s.state.build_note and not s.state.profile.build_cmds:  # the start found no build that works
+        build = BuildResult("not_checked", [], s.state.build_note)
+        s.log.log(AGENT, "build_check", status=build.status, cmd=build.cmd, tail=build.tail)
+        return build
     try:
         build = s.hooks.build_check(s.paths.repo, s.state.profile, s.settings)
     except Exception as exc:  # our own tooling failed, not the build: say so and go on

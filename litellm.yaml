@@ -1,13 +1,23 @@
 model_list:
-  # Planner, reviewer and cheap run on Groq's free tier (8,000 tokens/minute per model).
+  # Routing is per agent: each agent asks for one alias (planner = Manager, Planner, Test Writer, stack setup,
+  # change impact; reviewer = Reviewer; cheap = Analyst, PR summary; coder = Aider).
+  # Nemotron 3 Ultra serves the reasoning roles and the Coder (stronger SWE-bench / LiveCodeBench, built for
+  # long-running agents). Muse Ember 1.1 is the first fallback everywhere: a different upstream (Meta, two
+  # OpenRouter providers), so an NVIDIA outage or upstream rate limit does not stop the run.
+  # Both :free models share one OpenRouter account quota (20 requests/minute; 1000/day with credit, added 11 Dec),
+  # so a 429 from that quota hits Ember too: Groq stays last in every chain as the independent provider.
+  # Free endpoints log inputs (NVIDIA says so explicitly): never run a proprietary repository through them.
+  # Planner and reviewer requests are often larger than Groq's free 8,000 tokens/minute cap (the Manager's is
+  # ~12k), which is why they are not on Groq.
   - model_name: planner
     litellm_params:
-      model: groq/openai/gpt-oss-120b
-      api_key: os.environ/GROQ_API_KEY
+      model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key: os.environ/OPENROUTER_API_KEY
   - model_name: reviewer
     litellm_params:
-      model: groq/qwen/qwen3.8-27b
-      api_key: os.environ/GROQ_API_KEY
+      model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+      api_key: os.environ/OPENROUTER_API_KEY
+  # Cheap requests are small and Groq answers them fast (Groq free tier, 8,000 tokens/minute per model).
   - model_name: cheap
     litellm_params:
       model: groq/openai/gpt-oss-20b
@@ -17,31 +27,35 @@ model_list:
     litellm_params:
       model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
       api_key: os.environ/OPENROUTER_API_KEY
-  # Fallback aliases (used only through router_settings.fallbacks below).
+  # Fallback aliases (used only through router_settings.fallbacks below). The names are kept because README and
+  # the Saturday guide refer to them. openrouter-fallback is Muse Ember: a second upstream on OpenRouter.
   - model_name: coder-fallback
     litellm_params:
       model: groq/openai/gpt-oss-120b
       api_key: os.environ/GROQ_API_KEY
   - model_name: openrouter-fallback
     litellm_params:
-      model: openrouter/nvidia/nemotron-3-ultra-550b-a55b:free
+      model: openrouter/meta/muse-ember-1.1:free
       api_key: os.environ/OPENROUTER_API_KEY
 
 litellm_settings:
   num_retries: 5
-  request_timeout: 120
+  request_timeout: 300   # a free model's long answer (a whole test file) can take over 180 s; llm.py waits 360 s
 
 router_settings:
   # The Coder fails fast on what waiting does not fix: one retry on a rate limit (it is often a daily or per-minute
   # quota), none on a request that is too large or a timeout. The factory stops Aider at the error and waits
   # provider_wait_s itself. Planner, reviewer and cheap keep num_retries: their requests are small.
+  # openrouter-fallback does not retry a rate limit: it is most often the shared OpenRouter quota, so the request
+  # goes on to Groq at once.
   model_group_retry_policy:
     coder: {RateLimitErrorRetries: 1, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
     coder-fallback: {RateLimitErrorRetries: 0, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
+    openrouter-fallback: {RateLimitErrorRetries: 0, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
   fallbacks:
-    - coder: ["coder-fallback"]
-    - planner: ["openrouter-fallback"]
-    - reviewer: ["openrouter-fallback"]
+    - coder: ["openrouter-fallback", "coder-fallback"]
+    - planner: ["openrouter-fallback", "coder-fallback"]
+    - reviewer: ["openrouter-fallback", "coder-fallback"]
     - cheap: ["openrouter-fallback"]
 
 general_settings:

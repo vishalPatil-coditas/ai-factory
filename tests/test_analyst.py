@@ -179,3 +179,14 @@ def test_build_context_cache_name_is_safe_for_odd_profile_names(mini_repo, tmp_p
     assert written.is_file() and "/" not in written.name and ":" not in written.name
     again = build_context(mini_repo, FakeLLM({"analyst": []}), cache, profile)  # served from the cache
     assert again == out
+
+
+def test_example_test_prefers_a_test_from_the_same_package(mini_repo):
+    # TaskFlow: server/ is CommonJS and client/ an ES module; a client feature must get a client example.
+    _write(mini_repo, "server/test/test_a.py", "def test_a():\n    pass\n")
+    _write(mini_repo, "client/test/test_long_client.py", "def test_b():\n    pass\n" + "# padding\n" * 20)
+    _commit(mini_repo, "two packages")
+    assert example_test(mini_repo, PY).startswith("server/test/test_a.py")  # smallest, with no hint
+    assert example_test(mini_repo, PY, near=["client/src/Sidebar.py"]).startswith("client/test/test_long_client.py")
+    assert example_test(mini_repo, PY, near=["server/src/app.py"]).startswith("server/test/test_a.py")
+    assert example_test(mini_repo, PY, near=["docs/x.md"]).startswith("server/test/test_a.py")  # no folder in common

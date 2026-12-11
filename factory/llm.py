@@ -16,6 +16,12 @@ from factory.events import RunLog
 
 T = TypeVar("T", bound=BaseModel)
 
+# One model call may take minutes: a free model writing a whole test file took over 180 s on 11 Dec, so a test
+# revision timed out three times and was lost. Wait longer than the proxy's request_timeout (litellm.yaml, 300 s)
+# so the proxy's own retry or fallback can still answer; one client retry bounds a call at about 12 minutes.
+LLM_TIMEOUT_S = 360
+LLM_CLIENT_RETRIES = 1
+
 _JSON_INSTRUCTION = "Respond with a single JSON object only. No prose, no markdown fences."
 
 
@@ -78,7 +84,8 @@ class ProxyLLM(LLMClient):
         self.client = openai.OpenAI(
             base_url=settings.proxy_url.rstrip("/") + "/v1",
             api_key=settings.proxy_key,
-            timeout=180,
+            timeout=LLM_TIMEOUT_S,
+            max_retries=LLM_CLIENT_RETRIES,
         )
 
     def complete(self, alias: str, messages: list[dict], agent: str) -> str:
