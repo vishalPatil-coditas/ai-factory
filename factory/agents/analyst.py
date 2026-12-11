@@ -16,6 +16,7 @@ from factory.workspace import head
 
 MAX_INDEX_LINES = 300
 MAX_SOURCE_BYTES = 500_000  # larger files are skipped by the symbol index
+MAX_SYMBOL_CHARS = 160  # one index line; a whole-line match can be a long one-liner
 RULES_CAP_CHARS = 12_000
 RULES_PATTERNS = [
     "AGENTS.md",
@@ -90,22 +91,36 @@ def _file_symbols(tree: ast.Module) -> list[str]:
 
 
 def _regex_symbols(source: str, patterns: list[re.Pattern[str]]) -> list[str]:
-    """Lines of `source` that a symbol pattern matches (group 1, whitespace-collapsed); first pattern wins."""
+    """Lines of `source` that a symbol pattern matches (group 1, whitespace-collapsed); first pattern wins.
+
+    A pattern without a group (a guessed setup may have one) gives the whole line, cut to MAX_SYMBOL_CHARS."""
     lines: list[str] = []
     for line in source.splitlines():
         for pattern in patterns:
             match = pattern.search(line)
             if match:
-                lines.append("  " + " ".join(match.group(1).split()))
+                text = match.group(1) if pattern.groups else line
+                lines.append("  " + " ".join((text or "").split())[:MAX_SYMBOL_CHARS])
                 break
     return lines
+
+
+def _compiled(patterns: list[str]) -> list[re.Pattern[str]]:
+    """The patterns that compile; a bad one in a guessed setup loses its symbols, not the run."""
+    out: list[re.Pattern[str]] = []
+    for pattern in patterns:
+        try:
+            out.append(re.compile(pattern))
+        except re.error:
+            continue
+    return out
 
 
 def _symbol_index(repo: Path, files: list[str], profile: StackProfile) -> tuple[list[str], list[str]]:
     index: list[str] = []
     skipped: list[str] = []
     use_ast = profile.source_exts == [".py"]
-    patterns = [] if use_ast else [re.compile(p) for p in profile.symbol_patterns]
+    patterns = [] if use_ast else _compiled(profile.symbol_patterns)
     if not use_ast and not patterns:
         return index, skipped
     exts = tuple(profile.source_exts)
