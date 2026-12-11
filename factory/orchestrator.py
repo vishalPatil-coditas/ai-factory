@@ -23,6 +23,7 @@ from factory.agents.analyst import example_test
 from factory.agents.manager import contract_of
 from factory.agents.planner import make_plan
 from factory.agents.reviewer import cited_only, review, status_line
+from factory import guards
 from factory.agents.test_writer import HOLDOUT_MARKER, remove_tests, revise_tests, write_tests
 from factory.coders.base import CoderAdapter, _kill_tree, child_env
 from factory.config import Settings
@@ -343,6 +344,16 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
     def tests(name: str) -> TestResult:
         return run_tests(repo, profile, junit_dir / f"{name}.xml", settings.test_timeout_s)
 
+    def destructive(base: str | None, stage: str, files: list[str] | None = None, **fields) -> list[guards.GuardHit]:
+        """Destructive operations the agents added since `base` (or in new `files`), found before anything runs
+        them; logged."""
+        if not settings.destructive_guard:
+            return []
+        hits = guards.scan_files(repo, files) if files is not None else guards.scan_diff(diff_text(repo, base))
+        if hits:
+            log("destructive_blocked", stage=stage, hits=[h.short() for h in hits], **fields)
+        return hits
+
     start_sha = head(repo)
     checkpoint_sha = start_sha
     loops = 0
@@ -418,6 +429,13 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             written = write_tests(plan, fc.context, repo, llm, tw_feedback, settings.json_retries, profile, example)
             visible, holdout = written.visible, _rel(repo, written.holdout)
             visible_rel = _rel(repo, visible)
+            blocked = destructive(None, "tests", files=visible_rel + holdout, attempt=attempt)
+            if blocked:  # the tests never run: removed, and the Test Writer hears why
+                remove_tests(visible)
+                _remove(repo, holdout)
+                holdout = []
+                tw_feedback = guards.FEEDBACK_HEAD + guards.format_hits(blocked)
+                continue
             r = tests(f"tests-{attempt}")
             check = _check_new_tests(r, baseline, visible_rel + holdout, profile)
             r_vis = r
@@ -506,6 +524,10 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             except Exception as exc:  # FactoryError or a transient LLM/provider error: the revision is optional
                 reset_hard(repo, checkpoint_sha)
                 log("tests_revision_rejected", loop=loop, reason=f"{type(exc).__name__}: {exc}"[:500])
+                return None
+            if destructive(checkpoint_sha, "test_revision", loop=loop):
+                reset_hard(repo, checkpoint_sha)
+                log("tests_revision_rejected", loop=loop, reason="the destructive-operation guard blocked it")
                 return None
             rr = tests(f"revision-{loop}")
             revised_ids = rr.ids - baseline.ids
@@ -615,6 +637,13 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     log_tail=res.log_tail[-500:])
             if budget_hit:  # half-applied work is discarded by the reset to the last checkpoint below
                 break
+
+            blocked = destructive(checkpoint_sha, "coder", loop=loop)
+            if blocked:  # before install or tests run any of it: never run, never committed, never waived
+                restore(checkpoint_sha, "destructive")
+                feedback = guards.FEEDBACK_HEAD + guards.format_hits(blocked)
+                log("revert", loop=loop, reason="destructive", to_sha=checkpoint_sha)
+                continue
 
             violations = protected_violations(repo, tests_sha, profile)
             if violations:

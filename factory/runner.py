@@ -23,6 +23,7 @@ from factory.coders.base import CoderAdapter
 from factory.config import Settings, seconds_until_stop
 from factory.errors import FactoryError
 from factory.events import RunLog
+from factory.guards import scrub_process_env
 from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
 from factory.ledger import ledger_sections, pr_body
@@ -259,6 +260,9 @@ def _log_budget(log: RunLog, settings: Settings, budget_s: float) -> None:
 
 def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
     settings, log, paths = s.settings, s.log, s.paths
+    if settings.guard_env:  # before any child process starts: tests, installs, the Coder, the reporter
+        log.log("orchestrator", "env_guard", removed=scrub_process_env(settings.guard_env_keep),
+                kept=sorted(settings.guard_env_keep))
     reporter = _best_effort(log, "start", _start_reporter, settings, paths.run_dir) if start_reporter else None
     try:
         try:
@@ -795,8 +799,10 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
     lines += _secrets_section(events)
     lines += _standards_section(events)
     lines += _security_section(events)
+    lines += _guardrails_section(status["guardrails"])
     lines += ["## Usage", "", f"Total tokens: {status['tokens']}", f"LLM calls: {status['llm_calls']}",
               f"Rate limited (429): {status['rate_limited']}", f"Wall time: {_duration(status['elapsed_s'])}", ""]
+    lines += _usage_table(status["usage_by_agent"])
     lines += _quality_section(state, events)
     return "\n".join(lines)
 
@@ -904,6 +910,40 @@ def _security_section(events: list[dict]) -> list[str]:
     if skipped:
         lines.append("Skipped: " + "; ".join(skipped))
     return [*(lines if len(lines) > 2 else [*lines, "No findings on the lines and dependencies the run added."]), ""]
+
+
+def _guardrails_section(g: dict) -> list[str]:
+    """Every gate in one table: what it blocked (reverted, never committed) and what it let through."""
+    d, sec, rev, t = g["destructive"], g["security"], g["reviewer"], g["tests"]
+    rows = [
+        ("Destructive operations", d["blocked"], 0,
+         f"{d['commands_refused']} command(s) refused" + (f"; last: {', '.join(d['hits'][-3:])}" if d["hits"] else "")),
+        ("Secrets", g["secrets"]["blocked"], 0, ""),
+        ("Coditas standards", g["standards"]["blocked"], g["standards"]["waived"], ""),
+        ("Security scan", sec["blocked"], sec["waived"],
+         f"{sec['advisory']} advisory" + (f"; skipped: {', '.join(sec['skipped'])}" if sec["skipped"] else "")),
+        ("Protected test files", t["protected_files"], 0, ""),
+        ("Regressions", t["regressions"], 0, ""),
+        ("Hold-out tests", t["holdout_failed"], 0, f"{t['holdout_checks']} check(s)"),
+        ("Reviewer", rev["rejections"], rev["capped"],
+         (f"{rev['reviews']} review(s), {rev['uncited_dropped']} uncited point(s) dropped, "
+          f"{rev['unavailable']} unavailable")),
+    ]
+    env = g["env"]
+    lines = ["## Guardrails", "", "| Gate | Blocked | Let through | Notes |", "|---|---|---|---|"]
+    lines += [f"| {name} | {blocked} | {through} | {_cell(notes)} |" for name, blocked, through, notes in rows]
+    removed = ", ".join(env["removed"]) or "none present"
+    lines += ["", f"Environment: database and cloud variables removed before any command ran: {removed}.", ""]
+    return lines
+
+
+def _usage_table(usage: dict[str, dict]) -> list[str]:
+    if not usage:
+        return []
+    lines = ["| Agent | Calls | Failed | Tokens | Model time |", "|---|---|---|---|---|"]
+    lines += [f"| {agent} | {u['calls']} | {u['failed']} | {u['tokens']} | {_duration(u['seconds'])} |"
+              for agent, u in usage.items()]
+    return [*lines, ""]
 
 
 def _quality_section(state: RunState, events: list[dict]) -> list[str]:

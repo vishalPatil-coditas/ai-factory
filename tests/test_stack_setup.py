@@ -283,3 +283,11 @@ def test_install_keeps_registry_tokens_but_drops_api_keys(mini_repo, monkeypatch
     assert ok
     assert seen.get("NPM_TOKEN") == "npm-registry-token"
     assert "GROQ_API_KEY" not in seen
+
+
+def test_a_destructive_install_command_is_refused_and_never_runs(mini_repo, tmp_path):
+    marker = tmp_path / "ran.txt"
+    profile = _fake(install_cmds=[[sys.executable, "-c", f"open({str(marker)!r}, 'w')", "dropdb", "shop"]])
+    ok, out = install(mini_repo, profile, 60)
+    assert not ok and "destructive-operation guard refused" in out and "drop-database" in out
+    assert not marker.exists()

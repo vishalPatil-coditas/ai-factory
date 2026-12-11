@@ -210,7 +210,8 @@ def run_semgrep(repo: Path, files: list[str], added: dict[str, set[int]], config
     exe = _which("semgrep")
     if exe is None:
         return None, "semgrep is not installed"
-    cmd = [exe, "scan", "--config", config, "--json", "--metrics=off", "--quiet", "--disable-version-check", *files]
+    configs = [arg for c in config.split(",") if c.strip() for arg in ("--config", c.strip())]
+    cmd = [exe, "scan", *configs, "--json", "--metrics=off", "--quiet", "--disable-version-check", *files]
     out = runner(cmd, repo, timeout)
     if out.timed_out:
         return None, f"semgrep timed out after {int(timeout)}s"

@@ -371,6 +371,47 @@ def test_reviewer_gate_can_be_switched_off(mini_repo, tmp_path):
     assert "review_uncited_dropped" not in kinds(fc)
 
 
+
+# --- destructive-operation guard ---------------------------------------------------------
+
+DESTRUCTIVE_MUL = ADD_MUL + 'RESET = "DROP DATABASE shop"\n'
+
+
+def test_destructive_coder_change_is_reverted_before_any_test_runs(mini_repo, tmp_path):
+    coder = FakeCoder([write("calc.py", DESTRUCTIVE_MUL), add_mul])
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), coder)
+    assert out.status == "done" and out.loops == 2
+    [blocked] = [e for e in events(fc) if e["kind"] == "destructive_blocked"]
+    assert blocked["stage"] == "coder" and blocked["loop"] == 1
+    assert blocked["hits"] == ["calc.py:3 (drop-database)"]
+    assert [e["loop"] for e in events(fc) if e["kind"] == "verify"] == [2]  # loop 1 never ran the tests
+    assert any(e["kind"] == "revert" and e["reason"] == "destructive" for e in events(fc))
+    assert "destructive-operation guard" in (coder.feedbacks[1] or "")
+    assert "DROP DATABASE" not in (fc.repo / "calc.py").read_text()
+    assert "DROP DATABASE" not in git_out(fc.repo, "log", "-p")
+
+
+def test_destructive_test_file_is_removed_and_the_test_writer_retries(mini_repo, tmp_path):
+    bad = "import os\n\n\ndef test_mul():\n    os.system('dropdb shop')\n"
+    llm = make_llm([APPROVED], writer=writer_reply(bad, MUL_TEST))
+    out, fc = run(mini_repo, tmp_path, llm, FakeCoder([add_mul]))
+    assert out.status == "done"
+    [blocked] = [e for e in events(fc) if e["kind"] == "destructive_blocked"]
+    assert blocked["stage"] == "tests" and blocked["attempt"] == 1
+    assert [e["attempt"] for e in events(fc) if e["kind"] == "tests_written"] == [2]  # attempt 1 never ran
+    [_, second] = [text for agent, text in llm.prompts if agent == "test_writer"]
+    assert "dropdb" in second
+    assert "dropdb" not in git_out(fc.repo, "log", "-p")
+
+
+def test_destructive_guard_can_be_switched_off(mini_repo, tmp_path):
+    settings = settings_for(mini_repo, tmp_path, destructive_guard=False)
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), FakeCoder([write("calc.py", DESTRUCTIVE_MUL)]),
+                  settings=settings)
+    assert out.loops == 1
+    assert "destructive_blocked" not in kinds(fc)
+
+
 class FailingAgentLLM(FakeLLM):
     """FakeLLM whose given agent raises a transient provider error instead of replying."""
 

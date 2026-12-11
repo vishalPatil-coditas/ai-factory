@@ -19,6 +19,7 @@ from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from factory.errors import FactoryError
+from factory.guards import refusal
 from factory.intake import redact_url
 from factory.proc import is_secret_env_name, run_with_timeout
 from factory.stacks import (
@@ -274,6 +275,8 @@ def run_tests(
     cmd = render_cmd(profile.test_cmd, junit_path, junit_path.parent, python)
     if not cmd:
         return _crash("[verifier] the profile has an empty test command")
+    if refused := refusal(cmd):
+        return _crash(f"[verifier] {refused}")
     cmd[0] = _resolve_argv0(cmd[0], repo)
     env = _child_env()
     env.update(render_env(profile.test_env, junit_path, junit_path.parent, python))
@@ -327,6 +330,8 @@ def run_build(repo: Path, profile: StackProfile, timeout_s: int, python: str | N
     if not cmd:
         return BuildResult("not_checked", [], "")
     shown = list(cmd)
+    if refused := refusal(cmd):
+        return BuildResult("failed", shown, refused)
     cmd[0] = _resolve_argv0(cmd[0], repo)
     try:
         outcome = run_with_timeout(cmd, env=_child_env(), timeout=timeout_s, cwd=repo)
@@ -342,6 +347,8 @@ def run_build(repo: Path, profile: StackProfile, timeout_s: int, python: str | N
 def run_lint(repo: Path, lint_cmd: list[str]) -> tuple[bool, str]:
     if not lint_cmd:
         return True, ""
+    if refused := refusal(lint_cmd):
+        return False, f"[verifier] {refused}"
     try:
         proc = subprocess.run(
             lint_cmd,

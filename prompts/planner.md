@@ -21,6 +21,10 @@ Rules:
 - "test_plan" lists what the tests should verify.
 - Follow the repository and organiser rules above. Where a rule can be checked by a test (for example a required
   library, name, format, status code or error message), add it to "acceptance_criteria" so the tests check it.
+- If the feature takes input from users or other systems and no criterion says what happens to invalid input, add one
+  criterion that names how invalid input is rejected (the status code or error message), so the tests check it.
+- Never plan a task that drops, truncates or resets a database, table or column, or deletes rows without a condition.
+  A change to stored data adds new tables or columns and keeps the existing data.
 
 Before you answer, check:
 1. Every acceptance criterion of the feature request is in "acceptance_criteria".

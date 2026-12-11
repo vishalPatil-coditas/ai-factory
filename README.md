@@ -172,13 +172,16 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `supersede_tests` / `supersede_initial` | true / true | Classify each change request (and the problem statement, against the repo's own tests) as additive or modifying; retire the tests of replaced behaviour in a `factory: retire` commit |
 | `supersede_max_tests` | 10 | Most tests one change may retire; the rest are logged, not retired |
 | `supersede_initial_max_tests` | 3 | The same cap for the problem statement, which retires the repo's own tests. A "modifies" answer must also quote the sentence of the change that replaces old behaviour; a quote not found word for word makes it additive (nothing retired, `downgraded_evidence` in the `change_impact` event) |
+| `destructive_guard` | true | Block destructive operations (drop or reset a database, table or column, delete without WHERE, `rm -rf /`, force-push, infra destroy) in code the agents add, before install or tests run it; destructive install, test, build and lint commands never start (`destructive_blocked` event) |
+| `guard_env` | true | At run start, remove database URLs and cloud credentials from the environment every command inherits (`env_guard` event lists the names) |
+| `guard_env_keep` | `[]` | Variable names `guard_env` keeps, for example `["DATABASE_URL"]` for a local test database |
 | `reviewer_cited_only` | true | Drop a Reviewer required change that does not start with its reason ((a) checklist or rule, (b) security, (c) criterion or contract); a rejection with none left counts as approved (`review_uncited_dropped` event) |
 | `status_url` | empty | POST the status JSON here every `status_interval_s` (empty = off); queued in `status-outbox.jsonl` when offline |
 | `status_fields` | `{}` | Payload key -> status field (`features_done`, `delivery.pr.url`), `"{tests_passed} of {tests_total}"` or `"=literal"`; dotted keys nest. `{}` = tasks done, stage, tests, commits, cost |
 | `status_headers` | `{}` | Extra headers; `${NAME}` is read from the environment, e.g. `Authorization = "Bearer ${STATUS_TOKEN}"` (a token literal is refused) |
 | `status_timeout_s` / `status_retries` / `status_queue_max` | 5 / 2 / 500 | Per POST |
 | `security_check` | true | Security gate before each green commit; `security_semgrep`, `security_dep_audit` switch the parts |
-| `security_semgrep_config` | `p/default` | semgrep ruleset (downloads, needs network) or a local rules file/folder |
+| `security_semgrep_config` | `p/default,p/owasp-top-ten` | semgrep rulesets (download, need network) or local rules files/folders, comma-separated |
 | `security_block_severity` / `security_timeout_s` | `high` / 300 | Findings at or above this go back to the Coder / limit per tool |
 | `tickets` / `tickets_max` | true / 3 | Failed PR checks or deploy: open a GitHub issue and queue a change request, at most this many per run |
 | `tickets_wait_checks` | false | Without `--merge`, still wait for the PR's checks so a failure is ticketed |

@@ -199,3 +199,12 @@ def test_a_tool_outside_path_is_found_in_the_uv_tool_folder(tmp_path, monkeypatc
     monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
     assert security._find_tool("pip-audit") == str(tool)
     assert security._find_tool("no-such-tool-xyz") is None
+
+
+def test_semgrep_takes_comma_separated_configs(mini_repo, monkeypatch):
+    tools_on(monkeypatch, "semgrep")
+    base = _git_head(mini_repo)
+    (mini_repo / "calc.py").write_text(ADD + "x = 1\n", encoding="utf-8")
+    fake = FakeTools({"semgrep": semgrep_json()})
+    scan(mini_repo, base, Settings(security_semgrep_config="p/default, p/owasp-top-ten"), fake)
+    assert fake.calls[0][:6] == ["/usr/bin/semgrep", "scan", "--config", "p/default", "--config", "p/owasp-top-ten"]

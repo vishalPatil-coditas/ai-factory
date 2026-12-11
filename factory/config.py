@@ -45,6 +45,9 @@ class Settings(BaseModel):
     team_name: str = "ai-factory"
     reviewer_max_rejections: int = 1
     reviewer_cited_only: bool = True
+    destructive_guard: bool = True  # block destructive operations in code the agents add, before anything runs it
+    guard_env: bool = True  # drop database URLs and cloud credentials from the factory's environment at run start
+    guard_env_keep: list[str] = []  # variable names guard_env keeps, e.g. ["DATABASE_URL"] for a local test database
     max_features: int = 8
     retry_failed_features: bool = True
     push: bool = False
@@ -77,7 +80,8 @@ class Settings(BaseModel):
     # security gate before each green commit (factory/security.py)
     security_check: bool = True
     security_semgrep: bool = True
-    security_semgrep_config: str = "p/default"  # a registry ruleset (needs network) or a local rules file/folder
+    # registry rulesets (need network) or local rules files/folders, comma-separated
+    security_semgrep_config: str = "p/default,p/owasp-top-ten"
     security_dep_audit: bool = True  # pip-audit / npm audit for dependencies the diff adds
     security_block_severity: Literal["low", "medium", "high", "critical"] = "high"
     security_timeout_s: int = 300

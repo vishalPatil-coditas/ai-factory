@@ -856,3 +856,13 @@ def test_run_build_really_compiles_a_python_repo(mini_repo):
     (mini_repo / "broken.py").write_text("def oops(:\n", encoding="utf-8")
     broken = verifier.run_build(mini_repo, BUILTIN["python-pytest"], 120)
     assert broken.status == "failed" and "broken.py" in broken.tail
+
+
+def test_destructive_test_build_and_lint_commands_never_start(mini_repo, tmp_path):
+    marker = tmp_path / "ran.txt"
+    cmd = [sys.executable, "-c", f"open({str(marker)!r}, 'w')", "prisma", "migrate", "reset"]
+    result = run_tests(mini_repo, with_test_cmd(PYTEST, cmd), tmp_path / "junit.xml")
+    assert result.crashed and "destructive-operation guard refused" in result.output
+    ok, out = run_lint(mini_repo, cmd)
+    assert not ok and "destructive-operation guard refused" in out
+    assert not marker.exists()

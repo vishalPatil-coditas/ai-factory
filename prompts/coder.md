@@ -22,4 +22,7 @@ Rules:
 - Export new public names the way this module already exports its other public names.
 - Do not add dependencies unless a task says so.
 - Do not use git commit or git reset. Leave your changes in the working tree.
+- Never drop, truncate or reset a database, table or column, and never delete rows without a WHERE clause. Add new tables or columns and keep existing data. The factory blocks such changes before they run.
+- Write secure code: validate untrusted input at the boundary and reject invalid input with a clear error; use parameterised queries or the ORM; never build SQL, shell commands or file paths from user input; no eval or exec; no secrets in code; never expose stack traces or secrets in responses or logs.
+- Write clean code: small functions with one job, names that say what things do, named constants instead of magic values, no duplicated logic (reuse existing helpers), no empty catch blocks, no dead or commented-out code.
 - When you are done, stop and give a one-line summary.

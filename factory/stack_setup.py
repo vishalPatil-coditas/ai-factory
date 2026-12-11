@@ -21,6 +21,7 @@ from factory import prompts
 from factory.config import Settings
 from factory.errors import FactoryError
 from factory.events import RunLog
+from factory.guards import refusal
 from factory.llm import LLMClient
 from factory.proc import run_with_timeout
 from factory.schemas import Question
@@ -92,6 +93,8 @@ def _install_env() -> dict[str, str]:
 
 def _run_command(cmd: list[str], repo: Path, timeout_s: int) -> tuple[bool, str]:
     """Run one command in `repo` through the tree-killing runner. Returns (ok, output)."""
+    if refused := refusal(cmd):
+        return False, f"[stack] {refused}"
     cmd = [*cmd]
     cmd[0] = _resolve_argv0(cmd[0], repo)
     try:

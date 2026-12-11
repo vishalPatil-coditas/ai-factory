@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from factory.config import load_settings
 from factory.events import RunLog
 from factory.fsutil import write_atomic
+from factory.guards import REFUSED
 from factory.status_push import push_status
 from factory.usage import is_rate_limited
 
@@ -35,6 +36,7 @@ STATION = {"orchestrator": "build", "stack": "understand", "analyst": "understan
 _KIND_STATION = {
     "baseline": "verify", "verify": "verify", "holdout_check": "verify", "checkpoint": "verify", "revert": "verify",
     "review": "review", "review_capped": "review", "review_uncited_dropped": "review",
+    "destructive_blocked": "verify",
     "tests_written": "test", "tests_wrong_reason": "test", "tests_revised": "test",
 }
 _TEST_RUN_KINDS = ("baseline", "verify", "holdout_check")
@@ -147,6 +149,58 @@ def human_input_line(info: dict) -> str:
 _DELIVERY_KINDS = ("build_check", "pr", "pr_review", "pr_checks", "merge", "deploy")
 _DELIVERY_KEYS = ("build", "pr", "pr_review", "checks", "merge", "deploy")
 _META_FIELDS = ("ts", "agent", "kind", "feature")
+
+
+def _count(events: list[dict], kind: str) -> int:
+    return sum(1 for e in events if e.get("kind") == kind)
+
+
+def guardrails(events: list[dict]) -> dict:
+    """What every gate did this run, in one place: blocked (reverted, never committed), waived, skipped."""
+    reverts: dict[str, int] = {}
+    for e in events:
+        if e.get("kind") == "revert":
+            reason = str(e.get("reason") or "unknown")
+            reverts[reason] = reverts.get(reason, 0) + 1
+    destructive = [h for e in events if e.get("kind") == "destructive_blocked" for h in e.get("hits") or []]
+    refused = sum(1 for e in events if e.get("kind") in ("stack_try", "build_check")
+                  and REFUSED in str(e.get("reason") or e.get("tail") or ""))
+    holdout = [e for e in events if e.get("kind") == "holdout_check"]
+    env = next((e for e in reversed(events) if e.get("kind") == "env_guard"), None)
+    return {
+        "destructive": {"blocked": _count(events, "destructive_blocked"), "hits": destructive[-20:],
+                        "commands_refused": refused},
+        "secrets": {"blocked": _count(events, "secrets_found")},
+        "standards": {"blocked": _count(events, "standards_found"), "waived": _count(events, "standards_waived")},
+        "security": {"blocked": _count(events, "security_found"), "waived": _count(events, "security_waived"),
+                     "advisory": _count(events, "security_advisory"),
+                     "skipped": sorted({str(e.get("tool")) for e in events if e.get("kind") == "security_skipped"})},
+        "tests": {"protected_files": reverts.get("protected_violation", 0),
+                  "regressions": reverts.get("regression", 0),
+                  "holdout_failed": sum(1 for e in holdout if e.get("failed") or e.get("crashed")),
+                  "holdout_checks": len(holdout)},
+        "reviewer": {"reviews": _count(events, "review"),
+                     "rejections": sum(1 for e in events if e.get("kind") == "review" and e.get("approved") is False),
+                     "uncited_dropped": sum(len(e.get("dropped") or []) for e in events
+                                            if e.get("kind") == "review_uncited_dropped"),
+                     "capped": _count(events, "review_capped"), "unavailable": _count(events, "review_unavailable")},
+        "env": {"removed": (env or {}).get("removed") or [], "kept": (env or {}).get("kept") or []},
+        "reverts": reverts,
+    }
+
+
+def usage_by_agent(events: list[dict]) -> dict[str, dict]:
+    """Per agent: model calls, failed calls, tokens and seconds spent waiting for the model."""
+    usage: dict[str, dict] = {}
+    for e in events:
+        if e.get("kind") != "llm_call":
+            continue
+        row = usage.setdefault(str(e.get("agent") or "?"), {"calls": 0, "failed": 0, "tokens": 0, "seconds": 0.0})
+        row["calls"] += 1
+        row["failed"] += e.get("ok") is False
+        row["tokens"] += (e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)
+        row["seconds"] = round(row["seconds"] + (e.get("latency_s") or 0.0), 2)
+    return dict(sorted(usage.items(), key=lambda item: -item[1]["tokens"]))
 
 
 def delivery_info(events: list[dict]) -> dict:
@@ -267,6 +321,8 @@ def build_status(events: list[dict], now: datetime, commits: int | None = None,
         "delivery_branch": run_end.get("delivery_branch") if run_end else None,
         "human_input": human_input(events),
         "delivery": delivery_info(events),
+        "guardrails": guardrails(events),
+        "usage_by_agent": usage_by_agent(events),
     }
 
 

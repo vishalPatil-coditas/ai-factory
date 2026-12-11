@@ -5,7 +5,13 @@ from pathlib import Path
 import pytest
 
 from factory.orchestrator import RunOutcome
-from factory.reporter import build_status, write_report, write_status
+from factory.reporter import (
+    build_status,
+    guardrails,
+    usage_by_agent,
+    write_report,
+    write_status,
+)
 from factory.workspace import RunPaths
 
 T0 = 1_000_000.0
@@ -545,3 +551,45 @@ def test_status_carries_the_latest_deadline():
               {"ts": 3.0, "agent": "orchestrator", "kind": "run_resume"},
               {"ts": 4.0, "agent": "orchestrator", "kind": "budget", "deadline_ts": 900.0}]
     assert build_status(events, now)["deadline_ts"] == 900.0  # a resume's own deadline
+
+
+
+def test_guardrails_summarise_every_gate():
+    events = [
+        {"kind": "env_guard", "removed": ["DATABASE_URL"], "kept": []},
+        {"kind": "destructive_blocked", "hits": ["a.py:1 (drop-database)"]},
+        {"kind": "revert", "reason": "destructive"}, {"kind": "revert", "reason": "regression"},
+        {"kind": "revert", "reason": "protected_violation"},
+        {"kind": "stack_try", "reason": "[stack] the destructive-operation guard refused 'dropdb x': drop-database"},
+        {"kind": "secrets_found"}, {"kind": "standards_found"}, {"kind": "standards_waived"},
+        {"kind": "security_found"}, {"kind": "security_skipped", "tool": "semgrep"},
+        {"kind": "holdout_check", "failed": 1, "crashed": False}, {"kind": "holdout_check", "failed": 0},
+        {"kind": "review", "approved": False}, {"kind": "review", "approved": True},
+        {"kind": "review_uncited_dropped", "dropped": ["x", "y"]},
+    ]
+    g = guardrails(events)
+    assert g["destructive"] == {"blocked": 1, "hits": ["a.py:1 (drop-database)"], "commands_refused": 1}
+    assert g["secrets"] == {"blocked": 1}
+    assert g["standards"] == {"blocked": 1, "waived": 1}
+    assert g["security"]["blocked"] == 1 and g["security"]["skipped"] == ["semgrep"]
+    assert g["tests"] == {"protected_files": 1, "regressions": 1, "holdout_failed": 1, "holdout_checks": 2}
+    assert g["reviewer"] == {"reviews": 2, "rejections": 1, "uncited_dropped": 2, "capped": 0, "unavailable": 0}
+    assert g["env"] == {"removed": ["DATABASE_URL"], "kept": []}
+    assert g["reverts"] == {"destructive": 1, "regression": 1, "protected_violation": 1}
+
+
+def test_usage_by_agent_sums_calls_tokens_and_model_time():
+    events = [
+        {"kind": "llm_call", "agent": "planner", "prompt_tokens": 100, "completion_tokens": 20, "latency_s": 1.5, "ok": True},
+        {"kind": "llm_call", "agent": "coder", "prompt_tokens": 900, "completion_tokens": 100, "ok": True},
+        {"kind": "llm_call", "agent": "planner", "latency_s": 0.5, "ok": False},
+    ]
+    usage = usage_by_agent(events)
+    assert list(usage) == ["coder", "planner"]  # most tokens first
+    assert usage["planner"] == {"calls": 2, "failed": 1, "tokens": 120, "seconds": 2.0}
+
+
+def test_status_snapshot_carries_guardrails_and_usage():
+    status = build_status([{"kind": "run_start", "ts": 0, "agent": "orchestrator"}], NOW)
+    assert status["guardrails"]["destructive"]["blocked"] == 0
+    assert status["usage_by_agent"] == {}

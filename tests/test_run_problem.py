@@ -629,6 +629,8 @@ def test_report_has_feature_table_and_branch(mini_repo, settings, problem):
         fc.log.log("orchestrator", "standards_found", feature="f1", loop=1, hits=["src/App.jsx:1 (sunset-foreign-ui)"])
         fc.log.log("orchestrator", "tests_wrong_reason", feature="f1", attempt=1,
                    tests={"tests.test_x::test_a": "TypeError: bad setup"})
+        fc.log.log("orchestrator", "destructive_blocked", feature="f1", stage="coder", loop=1,
+                   hits=["db/reset.sql:1 (drop-database)"])
         return done(approved=False)(fc, request, feedback)
 
     q = [{"id": "q1", "question": "Which currency?", "default_assumption": "EUR", "blocking": False}]
@@ -649,6 +651,11 @@ def test_report_has_feature_table_and_branch(mini_repo, settings, problem):
     assert "Standards fixes: 1" in report and "src/App.jsx:1 (sunset-foreign-ui)" in report
     assert "TypeError: bad setup" in report  # test quality, per feature
     assert "## Usage" in report and "## Test quality" in report
+    assert "## Guardrails" in report
+    assert "| Destructive operations | 1 | 0 | 0 command(s) refused; last: db/reset.sql:1 (drop-database) |" in report
+    assert "| Secrets | 1 | 0 |  |" in report
+    table = runner._usage_table({"coder": {"calls": 3, "failed": 0, "tokens": 1200, "seconds": 75.0}})
+    assert "| Agent | Calls | Failed | Tokens | Model time |" in table and "| coder | 3 | 0 | 1200 | 1m 15s |" in table
 
 
 def test_final_status_snapshot_uses_team_export_and_prices(mini_repo, settings, problem, monkeypatch, tmp_path):
@@ -1210,3 +1217,18 @@ def test_render_report_matches_write_report_and_for_pr_drops_local_paths(mini_re
     pr_text = runner.render_report(out.paths, out, state, events, for_pr=True)
     assert str(out.paths.repo) not in pr_text and str(mini_repo) not in pr_text and "## Delivery" not in pr_text
     assert "# Features".lstrip("# ") in pr_text and "## Features" in pr_text
+
+
+def test_run_removes_database_and_cloud_variables_before_anything_runs(mini_repo, settings, problem, monkeypatch):
+    monkeypatch.setenv("DATABASE_URL", "postgres://prod")
+    monkeypatch.setenv("AWS_PROFILE", "prod")
+    monkeypatch.setenv("REDIS_URL", "redis://keep-me")
+    settings.guard_env_keep = ["REDIS_URL"]
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [done()]})))
+    [guard] = events_of(out, "env_guard")
+    assert guard["removed"] == ["AWS_PROFILE", "DATABASE_URL"] and guard["kept"] == ["REDIS_URL"]
+    assert "postgres://prod" not in out.paths.events.read_text(encoding="utf-8")  # names only, never values
+    import os
+    assert "DATABASE_URL" not in os.environ and os.environ["REDIS_URL"] == "redis://keep-me"
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert "removed before any command ran: AWS_PROFILE, DATABASE_URL." in report
