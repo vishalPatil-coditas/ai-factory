@@ -654,8 +654,11 @@ def test_report_has_feature_table_and_branch(mini_repo, settings, problem):
     assert "## Guardrails" in report
     assert "| Destructive operations | 1 | 0 | 0 command(s) refused; last: db/reset.sql:1 (drop-database) |" in report
     assert "| Secrets | 1 | 0 |  |" in report
-    table = runner._usage_table({"coder": {"calls": 3, "failed": 0, "tokens": 1200, "seconds": 75.0}})
-    assert "| Agent | Calls | Failed | Tokens | Model time |" in table and "| coder | 3 | 0 | 1200 | 1m 15s |" in table
+    table = runner._usage_table({"planner": {"calls": 3, "failed": 0, "tokens": 1200, "seconds": 75.0},
+                                 "reviewer": {"calls": 1, "failed": 0, "tokens": 90, "seconds": 0.5},
+                                 "coder": {"calls": 2, "failed": 0, "tokens": 5000, "seconds": None}})
+    assert "| Agent | Calls | Failed | Tokens | Model time |" in table and "| planner | 3 | 0 | 1200 | 1m 15s |" in table
+    assert "| reviewer | 1 | 0 | 90 | 0.5s |" in table and "| coder | 2 | 0 | 5000 | not measured |" in table
 
 
 def test_final_status_snapshot_uses_team_export_and_prices(mini_repo, settings, problem, monkeypatch, tmp_path):

@@ -937,11 +937,17 @@ def _guardrails_section(g: dict) -> list[str]:
     return lines
 
 
+def _model_time(seconds: float | None) -> str:
+    if seconds is None:
+        return "not measured"
+    return f"{seconds:.1f}s" if seconds < 10 else _duration(seconds)
+
+
 def _usage_table(usage: dict[str, dict]) -> list[str]:
     if not usage:
         return []
     lines = ["| Agent | Calls | Failed | Tokens | Model time |", "|---|---|---|---|---|"]
-    lines += [f"| {agent} | {u['calls']} | {u['failed']} | {u['tokens']} | {_duration(u['seconds'])} |"
+    lines += [f"| {agent} | {u['calls']} | {u['failed']} | {u['tokens']} | {_model_time(u['seconds'])} |"
               for agent, u in usage.items()]
     return [*lines, ""]
 

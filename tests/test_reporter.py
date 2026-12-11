@@ -587,6 +587,7 @@ def test_usage_by_agent_sums_calls_tokens_and_model_time():
     usage = usage_by_agent(events)
     assert list(usage) == ["coder", "planner"]  # most tokens first
     assert usage["planner"] == {"calls": 2, "failed": 1, "tokens": 120, "seconds": 2.0}
+    assert usage["coder"]["seconds"] is None  # Aider reports tokens, not time
 
 
 def test_status_snapshot_carries_guardrails_and_usage():

@@ -190,16 +190,20 @@ def guardrails(events: list[dict]) -> dict:
 
 
 def usage_by_agent(events: list[dict]) -> dict[str, dict]:
-    """Per agent: model calls, failed calls, tokens and seconds spent waiting for the model."""
+    """Per agent: model calls, failed calls, tokens and seconds spent waiting for the model.
+
+    `seconds` is None when no call carried a latency (Aider reports tokens, not time).
+    """
     usage: dict[str, dict] = {}
     for e in events:
         if e.get("kind") != "llm_call":
             continue
-        row = usage.setdefault(str(e.get("agent") or "?"), {"calls": 0, "failed": 0, "tokens": 0, "seconds": 0.0})
+        row = usage.setdefault(str(e.get("agent") or "?"), {"calls": 0, "failed": 0, "tokens": 0, "seconds": None})
         row["calls"] += 1
         row["failed"] += e.get("ok") is False
         row["tokens"] += (e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)
-        row["seconds"] = round(row["seconds"] + (e.get("latency_s") or 0.0), 2)
+        if e.get("latency_s") is not None:
+            row["seconds"] = round((row["seconds"] or 0.0) + e["latency_s"], 2)
     return dict(sorted(usage.items(), key=lambda item: -item[1]["tokens"]))
 
 

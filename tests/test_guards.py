@@ -140,8 +140,10 @@ def test_check_command_refuses_destructive_commands_with_a_reason():
 def test_scrub_env_drops_database_and_cloud_variables():
     env = {"PATH": "/bin", "DATABASE_URL": "postgres://prod", "PGHOST": "db", "MONGODB_URI": "mongodb://x",
            "REDIS_URL": "redis://x", "AWS_PROFILE": "prod", "KUBECONFIG": "/k", "NODE_ENV": "test",
-           "SHOP_DATABASE_URL": "postgres://x", "HOME": "/h"}
-    assert scrub_env(env) == {"PATH": "/bin", "NODE_ENV": "test", "HOME": "/h"}
+           "SHOP_DATABASE_URL": "postgres://x", "HOME": "/h", "AZURE_MONITOR_DISTRO_VERSION": "1",
+           "AZURE_STORAGE_CONNECTION_STRING": "x", "VERCEL_ORG_ID": "x", "FLY_APP_NAME": "shop"}
+    assert scrub_env(env) == {"PATH": "/bin", "NODE_ENV": "test", "HOME": "/h", "AZURE_MONITOR_DISTRO_VERSION": "1",
+                              "FLY_APP_NAME": "shop"}
     assert scrub_env(env, keep=["database_url"])["DATABASE_URL"] == "postgres://prod"
 
 
