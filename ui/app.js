@@ -569,7 +569,10 @@ function viewRun(id) {
     const run = st.run;
     if (!run || typeof run.elapsed_s !== "number") return null;
     const running = !run.verdict && activeRun && activeRun.run_id === id && !st.failed;
-    return run.elapsed_s + (running ? (Date.now() - st.fetchedAt) / 1000 : 0);
+    // elapsed_s is frozen when status.json is written (every few minutes): count on from that moment
+    const since = typeof run.status_ts === "number" ? Date.now() / 1000 - run.status_ts
+      : (Date.now() - st.fetchedAt) / 1000;
+    return run.elapsed_s + (running ? Math.max(0, since) : 0);
   }
 
   function renderHeader() {

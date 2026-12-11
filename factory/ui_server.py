@@ -527,6 +527,12 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
                     status["questions"] = _read_json(run_dir / "questions.json", status.get("questions", []))
                     status["answers"] = _read_json(run_dir / "answers.json", {})
                     status["changes"] = list_changes(run_dir)
+                    # the reporter rewrites status.json only every status_interval_s, so the page counts elapsed
+                    # time on from when the snapshot was written, not from when it fetched it
+                    try:
+                        status["status_ts"] = (run_dir / "status.json").stat().st_mtime
+                    except OSError:
+                        status["status_ts"] = None
                     self._json(status)
                     return
                 if rest == ["events"]:
