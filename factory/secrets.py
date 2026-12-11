@@ -166,6 +166,23 @@ def scan(repo: Path, base: str) -> list[SecretHit]:
     return hits
 
 
+_ASSIGNED_VALUE = re.compile(
+    r"""((?:password|passwd|secret|token|api[_-]?key)\w*["']?\s*[:=]\s*["']?)([^"'\s,;]{8,})""", re.IGNORECASE
+)
+_PEM_BLOCK = re.compile(r"-----BEGIN [A-Z0-9 ]*PRIVATE KEY-----.*?(?:-----END [A-Z0-9 ]*PRIVATE KEY-----|\Z)", re.S)
+_BEARER = re.compile(r"(\b(?:Bearer|Basic|token)\s+)[A-Za-z0-9._~+/=-]{16,}", re.IGNORECASE)
+
+
+def redact(text: str) -> str:
+    """`text` with key-shaped strings, `secret = value` values and bearer tokens replaced by `[redacted]`; for log
+    excerpts that leave the machine (auto-tickets). Same patterns as the scan, plus the value of an assignment."""
+    text = _PEM_BLOCK.sub("[redacted]", text)
+    for _kind, pattern in _KEY_PATTERNS:
+        text = pattern.sub("[redacted]", text)
+    text = _ASSIGNED_VALUE.sub(lambda m: m.group(1) + "[redacted]", text)
+    return _BEARER.sub(lambda m: m.group(1) + "[redacted]", text)
+
+
 def format_hits(hits: list[SecretHit]) -> str:
     """One `path:line (kind)` line per hit; never the secret value."""
     return "\n".join(f"{h.path}:{h.line} ({h.kind})" for h in hits)

@@ -741,6 +741,7 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
         lines += ["ERROR: the pristine repository's HEAD or working tree changed during the run", ""]
     if not for_pr:
         lines += ["## Delivery", "", *delivery_lines(delivery_info(events)), ""]
+        lines += _tickets_section(events)
 
     baseline = next((e for e in reversed(events) if e.get("kind") == "stack_baseline"), None)
     lines += ["## Stack", ""]
@@ -851,6 +852,20 @@ def _superseded_section(events: list[dict]) -> list[str]:
         elif kind == "change_impact_failed":
             lines.append(f"- {name}: classification failed, built as additive ({e.get('error', '')})")
     return ["## Superseded tests", "", *lines, ""] if lines else []
+
+
+def _tickets_section(events: list[dict]) -> list[str]:
+    """Failed checks or deploys turned into a GitHub issue and a change request (empty when there were none)."""
+    lines = []
+    for e in events:
+        names = ", ".join(e.get("names") or [])
+        if e.get("kind") == "ticket":
+            issue = e.get("issue") or f"no issue ({e.get('issue_error') or e.get('error') or 'failed'})"
+            change = e.get("change") or "no change request"
+            lines.append(f"- {e.get('failure', '?')} {names}: {issue}; queued as {change} (built on resume)")
+        elif e.get("kind") == "ticket_skipped":
+            lines.append(f"- {e.get('failure', '?')} {names}: not ticketed ({e.get('reason', '')})")
+    return ["## Auto-tickets", "", *lines, ""] if lines else []
 
 
 def _secrets_section(events: list[dict]) -> list[str]:
