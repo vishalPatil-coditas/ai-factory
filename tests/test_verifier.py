@@ -910,3 +910,62 @@ def test_check_builds_leaves_the_working_tree_as_it_was(mini_repo):
                             check=True).stdout
     assert status.split() == ["??", "notes.txt"]  # new output gone, calc.py restored, the operator's file kept
     assert (mini_repo / "dist" / "app.js").exists()  # ignored output stays: nothing commits it
+
+
+NODE_ASSERT_FAILURE = """<testsuites><testcase name="AC1: npmrc" classname="test" file="/r/client/test/a.test.js">
+<failure type="testCodeFailure" message="npmrc must contain the sunset registry line">
+[Error [ERR_TEST_FAILURE]: npmrc must contain the sunset registry line] {
+  code: 'ERR_TEST_FAILURE',
+  failureType: 'testCodeFailure',
+  cause: AssertionError [ERR_ASSERTION]: npmrc must contain the sunset registry line
+      at TestContext.&lt;anonymous&gt; (file:///r/client/test/a.test.js:19:127)
+}
+</failure></testcase>
+<testcase name="AC2: broken" classname="test" file="/r/client/test/a.test.js">
+<failure type="testCodeFailure" message="require is not defined in ES module scope">
+[Error [ERR_TEST_FAILURE]: require is not defined in ES module scope] {
+  failureType: 'testCodeFailure',
+  cause: ReferenceError: require is not defined in ES module scope
+}
+</failure></testcase></testsuites>"""
+
+
+def test_node_test_failures_carry_the_thrown_errors_type(tmp_path):
+    # run 20261211-222201: a custom assertion message names no type, so correct tests were rejected 6 times
+    report = tmp_path / "r.xml"
+    report.write_text(NODE_ASSERT_FAILURE, encoding="utf-8")
+    _, _, failures = parse_junit_files([report])
+    assert failures["test::AC1: npmrc"] == "AssertionError: npmrc must contain the sunset registry line"
+    assert failures["test::AC2: broken"] == "ReferenceError: require is not defined in ES module scope"
+    node = BUILTIN["node-jest"]
+    assert failed_for_right_reason(failures["test::AC1: npmrc"], node)
+
+
+def _node_bin():
+    import os
+    import shutil
+    found = shutil.which("node")
+    if found:
+        return found
+    mise = Path(os.path.expanduser("~/.local/share/mise/installs/node"))
+    return next((str(p) for p in sorted(mise.glob("*/bin/node"), reverse=True)), None) if mise.is_dir() else None
+
+
+def test_a_node_test_file_that_fails_to_load_gets_its_error(tmp_path, monkeypatch):
+    import os
+
+    from factory.verifier import _explain_node_load_failures
+    node = _node_bin()
+    if node is None:
+        pytest.skip("node is not installed")
+    monkeypatch.setenv("PATH", f"{Path(node).parent}{os.pathsep}{os.environ.get('PATH', '')}")
+    (tmp_path / "test").mkdir()
+    (tmp_path / "package.json").write_text('{"type": "module"}', encoding="utf-8")
+    (tmp_path / "test" / "a.test.js").write_text(
+        'import { x } from "../src/missing.js";\nimport { test } from "node:test";\ntest("a", () => {});\n',
+        encoding="utf-8")
+    failures = {"test::test/a.test.js": "testCodeFailure: test failed", "test::other": "AssertionError: x"}
+    _explain_node_load_failures(tmp_path, failures)
+    assert failures["test::test/a.test.js"].startswith("testCodeFailure: test failed\nError [ERR_MODULE_NOT_FOUND]")
+    assert "Cannot find module" in failures["test::test/a.test.js"]
+    assert failures["test::other"] == "AssertionError: x"

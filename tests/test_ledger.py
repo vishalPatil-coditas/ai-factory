@@ -161,3 +161,12 @@ def test_a_criterion_the_plan_dropped_is_listed_and_marked():
     assert criteria_for(spec, {"acceptance_criteria": ["a works", "c holds"]}) == [
         "a works", "c holds", "b is checked (not in the plan)"]
     assert criteria_for(spec, {}) == ["`a` works.", "b is checked"]
+
+
+def test_tests_the_fix_loop_retired_are_listed_under_their_feature(tmp_path, mini_repo):
+    # run 20261211-221218: AC2 was retired in the fix loop but the PR listed only AC1
+    run_dir, state, events, _ = make_run(tmp_path, mini_repo)
+    events = [*events, {"kind": "tests_superseded", "feature": "f1", "name": "f1", "stage": "fix_loop",
+                        "tests": ["test::AC2: each navItem has correct navigation path"]}]
+    [f] = build_ledger(run_dir, state, events)
+    assert "test::AC2: each navItem has correct navigation path" in f.retired

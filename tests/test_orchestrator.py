@@ -559,7 +559,9 @@ def test_secret_in_green_state_reverted_with_feedback(mini_repo, tmp_path):
 
 
 def _react_repo(mini_repo: Path) -> None:
-    (mini_repo / "package.json").write_text('{"dependencies": {"react": "^19.0.0"}}\n', encoding="utf-8", newline="\n")
+    # the Sunset checks apply only to a repo that lists Sunset UI
+    (mini_repo / "package.json").write_text('{"dependencies": {"react": "^19.0.0", "@coditas-ai/sunset-ui": "^1.0.0"}}\n',
+                                            encoding="utf-8", newline="\n")
     _git(mini_repo, "add", "-A")
     _git(mini_repo, "commit", "--no-verify", "-m", "react app")
 
@@ -1655,3 +1657,30 @@ def test_a_retired_test_does_not_hide_another_broken_one(mini_repo, tmp_path):
 def test_the_in_loop_check_can_be_turned_off(mini_repo, tmp_path):
     out, _, llm = abs_run(mini_repo, tmp_path, FakeCoder([add_abs]), [], fix_loop_cap=1, supersede_in_loop=False)
     assert out.status == "failed" and ("planner", "change_impact") not in llm.calls
+
+
+# --- a green loop must also build -----------------------------------------------------------
+
+BUILD_OK = [sys.executable, "-c", "import sys; sys.exit('BROKEN' in open('calc.py').read())"]
+add_mul_broken_build = write("calc.py", ADD_MUL + "# BROKEN\n")  # the tests pass; the build does not
+
+
+def test_a_green_loop_whose_build_fails_is_reverted_with_the_build_output(mini_repo, tmp_path):
+    # run 20261211-222201: the code imported packages that were not installed; the tests (reading files as text)
+    # passed and only the end-of-run build failed
+    coder = FakeCoder([add_mul_broken_build, add_mul])
+    profile = PY.model_copy(update={"build_cmds": [BUILD_OK]})
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), coder, profile=profile)
+    assert out.status == "done" and out.loops == 2
+    reverts = [e for e in events(fc) if e["kind"] == "revert"]
+    assert [e["reason"] for e in reverts] == ["build"]
+    assert "The build fails" in (coder.feedbacks[1] or "")
+    assert "BROKEN" not in (fc.repo / "calc.py").read_text(encoding="utf-8")
+
+
+def test_the_loop_build_can_be_turned_off(mini_repo, tmp_path):
+    coder = FakeCoder([add_mul_broken_build])
+    profile = PY.model_copy(update={"build_cmds": [BUILD_OK]})
+    settings = settings_for(mini_repo, tmp_path, build_in_loop=False)
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED]), coder, profile=profile, settings=settings)
+    assert out.status == "done" and "revert" not in kinds(fc)

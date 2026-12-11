@@ -380,6 +380,7 @@ def test_aider_reads_test_files_and_suggests_no_shell_commands(monkeypatch, tmp_
     reads = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--read"]
     assert reads == [str(rules), str(test)]
     assert "--no-suggest-shell-commands" in cmd
+    assert "--no-detect-urls" in cmd  # never fetch URLs named in the rules or the problem
     assert cmd[-1:] == TASK.files
 
 

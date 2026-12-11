@@ -12,7 +12,7 @@ import shlex
 import sys
 from collections.abc import Callable
 from dataclasses import dataclass
-from pathlib import Path
+from pathlib import Path, PurePosixPath
 from typing import Literal
 
 from pydantic import ValidationError
@@ -30,6 +30,7 @@ from factory.stacks import (
     detect_profiles,
     get_profile,
     install_commands,
+    is_dependency_file,
     nested_node_profile,
     with_test_cmd,
 )
@@ -67,14 +68,22 @@ _ASSERTION_FAILURE = [
     r"ERR_ASSERTION",
     r"(?i)\bassert(?:ion)?\b",
     r"(?i)\bexpected\b",
+    # the code under test does not exist yet: a test of a new module fails to import it
+    r"Cannot find module",
+    r"ERR_MODULE_NOT_FOUND",
+    r"ModuleNotFoundError",
+    r"does not provide an export named",
 ]
 
 
 def _with_standard_reasons(profile: StackProfile) -> StackProfile:
-    """A guessed profile that accepts assertion failures and rejects test files that cannot load."""
+    """A guessed profile that accepts assertion failures, rejects test files that cannot load, and lets the Coder
+    edit dependency files: a guessed setup often protects package.json or a lockfile, and then the factory can never
+    add a library (run 20261211-222201). The built-in setups protect only test-runner config."""
     right = list(dict.fromkeys([*profile.right_reason, *_ASSERTION_FAILURE]))
     wrong = list(dict.fromkeys([*profile.wrong_reason, *_BROKEN_TEST_FILE]))
-    return profile.model_copy(update={"right_reason": right, "wrong_reason": wrong})
+    protected = [p for p in profile.protected_files if not is_dependency_file(PurePosixPath(p).name)]
+    return profile.model_copy(update={"right_reason": right, "wrong_reason": wrong, "protected_files": protected})
 
 
 _GENERIC = StackProfile(

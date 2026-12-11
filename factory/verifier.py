@@ -84,6 +84,15 @@ def _crash(message: str) -> TestResult:
 
 
 _LOCATION_TYPE = re.compile(r":\d+: (\S+)\s*$")
+# node:test wraps every thrown error in "testCodeFailure"; the thrown error's type is on the `cause:` line of the
+# element text ("cause: AssertionError [ERR_ASSERTION]: ..."). A custom assertion message names no type at all.
+_WRAPPER_TYPES = {"testCodeFailure"}
+_CAUSE_TYPE = re.compile(r"^\s*cause:\s*([A-Za-z_$][\w$.]*(?:Error|Exception|Failure))\b", re.MULTILINE)
+# node:test's report of a test file that failed to load: the file's own error is not in the report at all
+_NODE_FILE_FAILED = "testCodeFailure: test failed"
+_NODE_LOAD_ERROR = re.compile(
+    r"^\s*(?:\w*Error\b.*|Error \[\w+\]:.*|\w+Error \[\w+\]:.*)$", re.MULTILINE)
+NODE_LOAD_TIMEOUT_S = 30
 MIN_DEDUP_CHARS = 12  # shorter lines (brackets, "PASSED") repeat for a reason and are kept
 _ANSI = re.compile(r"\x1b\[[0-9;]*[A-Za-z]")
 _ANSI_LITERAL = re.compile(r"\\u001b\[[0-9;]*[A-Za-z]")  # escaped colour codes left in text
@@ -126,6 +135,8 @@ def _failure_detail(element: ET.Element) -> str:
     if message.startswith(_TEARDOWN_PREFIX):
         return f"TeardownError: {message}"
     declared_type = (element.get("type") or "").strip()
+    if declared_type in _WRAPPER_TYPES and (cause := _CAUSE_TYPE.search(text)):
+        declared_type = cause.group(1)
     match = _LOCATION_TYPE.search(text.splitlines()[-1]) if text and not declared_type else None
     if match:  # pytest
         exc_type = match.group(1)
@@ -310,7 +321,29 @@ def run_tests(
     # a non-zero exit means the runner saw failures; if junit shows none, the report is not to be trusted
     if returncode != 0 and not failed:
         return TestResult(passed, failed, True, output, failures)
+    _explain_node_load_failures(repo, failures)
     return TestResult(passed, failed, False, output, failures, empty=not passed and not failed)
+
+
+def _explain_node_load_failures(repo: Path, failures: dict[str, str]) -> None:
+    """node:test reports a test file that throws while loading (a missing module, a syntax error) as one failed
+    "test" named after the file, with only "test failed" and none of the error. Run that file alone with node to
+    get its error, so the factory can tell "the code is missing" from "the test is broken". Best effort."""
+    node = shutil.which("node")
+    for test_id, detail in failures.items():
+        if detail != _NODE_FILE_FAILED or node is None:
+            continue
+        rel = test_id.split("::", 1)[-1]
+        path = repo / rel
+        if not rel or not path.is_file():
+            continue
+        try:
+            outcome = run_with_timeout([node, rel], env=_child_env(), timeout=NODE_LOAD_TIMEOUT_S, cwd=repo)
+        except OSError:
+            continue
+        found = _NODE_LOAD_ERROR.search(_clean_text(outcome.output))
+        if found:
+            failures[test_id] = f"{detail}\n{found.group(0).strip()}"[:DETAIL_MAX_CHARS]
 
 
 BUILD_TAIL_CHARS = 1500

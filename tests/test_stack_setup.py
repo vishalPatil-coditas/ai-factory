@@ -462,3 +462,24 @@ def test_the_guessed_setup_in_use_has_the_standard_reasons(mini_repo, env, monke
                         _no_ask)
     assert res.source == "llm"
     assert "AssertionError" in res.profile.right_reason and "require is not defined" in res.profile.wrong_reason
+
+
+def test_a_guessed_setup_does_not_lock_dependency_files():
+    # run 20261211-222201: the guessed setup protected package.json, so the Coder could never add recharts
+    from factory.stack_setup import _with_standard_reasons
+    from factory.stacks import is_protected_path
+    guessed = PYTEST.model_copy(update={"protected_files": [
+        "package.json", "client/package-lock.json", "yarn.lock", "requirements*.txt", "pom.xml",
+        "jest.config.js", "vite.config.js", "conftest.py"]})
+    fixed = _with_standard_reasons(guessed)
+    assert fixed.protected_files == ["jest.config.js", "vite.config.js", "conftest.py"]
+    assert not is_protected_path(fixed, "client/package.json")
+    assert is_protected_path(fixed, "jest.config.js")
+
+
+def test_a_missing_module_is_the_right_reason_for_a_guessed_setup():
+    from factory.stack_setup import _with_standard_reasons
+    from factory.verifier import failed_for_right_reason
+    fixed = _with_standard_reasons(PYTEST.model_copy(update={"right_reason": ["nothing"], "wrong_reason": []}))
+    assert failed_for_right_reason(
+        "testCodeFailure: test failed\nError [ERR_MODULE_NOT_FOUND]: Cannot find module '/r/src/x.js'", fixed)

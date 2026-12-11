@@ -7,7 +7,7 @@ import pytest
 from factory.standards import StandardsHit, format_hits, scan
 from tests.conftest import _git
 
-REACT_PKG = json.dumps({"dependencies": {"react": "^19.0.0"}})
+REACT_PKG = json.dumps({"dependencies": {"react": "^19.0.0", "@coditas-ai/sunset-ui": "^1.0.0"}})
 
 
 def _repo(tmp_path: Path, files: dict[str, str] | None = None) -> tuple[Path, str]:
@@ -232,12 +232,20 @@ def test_sunset_rules_off_outside_web_ui_repo(tmp_path):
 
 @pytest.mark.parametrize(
     "package",
-    [{"dependencies": {"@coditas-ai/sunset-ui": "1"}}, {"devDependencies": {"react": "19"}}],
+    [{"dependencies": {"@coditas-ai/sunset-ui": "1"}}, {"devDependencies": {"@coditas-ai/sunset-ui": "1"}}],
 )
-def test_sunset_rules_on_when_only_sunset_listed_or_dev_dependency(tmp_path, package):
+def test_sunset_rules_on_when_sunset_listed_or_dev_dependency(tmp_path, package):
     repo, base = _repo(tmp_path, {"package.json": json.dumps(package)})
     hits = _scan(repo, base, {"src/a.ts": 'import { Plus } from "lucide-react"\n'})
     assert [h.rule for h in hits] == ["sunset-foreign-ui"]
+
+
+def test_sunset_rules_off_for_a_react_repo_without_sunset(tmp_path):
+    # run 20261211-222201: TaskFlow uses plain React; its pie chart may use colours and its own components
+    repo, base = _repo(tmp_path, {"package.json": json.dumps({"dependencies": {"react": "19"}})})
+    hits = _scan(repo, base, {"src/Chart.jsx": 'import { Plus } from "lucide-react"\nconst c = <p style="#f97316" />\n',
+                              "src/components/ui/button.jsx": "export const x = 1\n"})
+    assert hits == []
 
 
 def test_sunset_imports_are_fine(tmp_path):

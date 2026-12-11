@@ -1,3 +1,4 @@
+<!-- factory: only-if-repo-uses @coditas-ai/sunset-ui -->
 # Coditas standard: web UI with Sunset UI
 
 Applies when the feature adds or changes a web front end (React pages, components, forms, tables, dialogs, layout). Every Coditas web app builds its UI from **Sunset UI**, the package `@coditas-ai/sunset-ui` (React 19.2+, react-dom, recharts 3.8+ as peer dependencies). Source: https://sunset-ui.therixai.com/docs/getting-started

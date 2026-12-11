@@ -45,11 +45,14 @@ from factory.supersede import reassess_regressions
 from factory.verifier import (
     TestResult,
     _clean_text,
+    _dirty,
+    _undo_build_output,
     added_skip_markers,
     compile_crash_right_reason,
     failed_for_right_reason,
     missing_symbols,
     protected_violations,
+    run_build,
     run_lint,
     run_tests,
     summarize_failures,
@@ -77,7 +80,8 @@ FEEDBACK_INSTALL_CHARS = 3000
 LOG_TAIL_LOGGED = 2000  # of the Coder's output, in the loop's `coder` event
 # reverts of the Coder's own change: its next call hears what was undone
 _CODER_REVERTS = {"destructive", "protected_violation", "install_failed", "regression", "secrets", "standards",
-                  "security", "provider_error"}
+                  "security", "provider_error", "build"}
+FEEDBACK_BUILD_CHARS = 2000
 
 
 def _revert_note(gone: list[str]) -> str:
@@ -803,6 +807,21 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                     new_passed=now_new, checkpoint_new=checkpoint_new, to_sha=checkpoint_sha)
                 continue
 
+            if _changed(repo, checkpoint_sha, profile) and settings.build_check and settings.build_in_loop \
+                    and profile.build_cmds:
+                # the tests may only read source files as text: an import of a package that is not installed passes
+                # them and breaks only the build (run 20261211-222201), so a green loop must also build
+                before_build = _dirty(repo)
+                built = run_build(repo, profile, settings.build_timeout_s)
+                _undo_build_output(repo, before_build)
+                if built.status == "failed":
+                    restore(checkpoint_sha, "build")
+                    feedback = (f"The build fails ({' '.join(built.cmd)}). Fix the code so it builds; if it imports a "
+                                f"package, add that package to the dependency file:\n"
+                                + built.tail[-FEEDBACK_BUILD_CHARS:])
+                    log("revert", loop=loop, reason="build", cmd=built.cmd, tail=built.tail[-500:],
+                        to_sha=checkpoint_sha)
+                    continue
             if _changed(repo, checkpoint_sha, profile):
                 hits = scan(repo, checkpoint_sha)
                 if hits:  # a failed verify: back to the checkpoint, never committed
@@ -889,6 +908,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 log("holdout_committed", files=holdout)
             checkpoint_sha = commit_all(repo, f"factory: {tag} done: {title}")
             note = f"; unresolved review points: {'; '.join(unresolved)}" if unresolved else ""
+            if new_total == 0:
+                note += "; no new test checks it (every test set was rejected)"
             return outcome("done", f"done after {loops} loop(s){note}")
         if holdout:
             log("holdout_not_committed", reason=end_reason, files=holdout)

@@ -625,6 +625,22 @@ def is_test_path(profile: StackProfile, path: str) -> bool:
     return any(_glob_match(posix.name, g) or _glob_match(posix.as_posix(), g) for g in profile.test_globs)
 
 
+# Files that declare a project's dependencies. The Coder may change them (to add a library); a rule file may name a
+# dependency it applies to ("<!-- factory: only-if-repo-uses NAME -->"), checked against these files.
+DEPENDENCY_FILES = [
+    "package.json", "package-lock.json", "npm-shrinkwrap.json", "yarn.lock", "pnpm-lock.yaml", "bun.lock", "bun.lockb",
+    "requirements*.txt", "Pipfile", "Pipfile.lock", "poetry.lock", "uv.lock", "pyproject.toml", "setup.py",
+    "pom.xml", "build.gradle", "build.gradle.kts", "gradle.properties", "libs.versions.toml",
+    "go.mod", "go.sum", "Cargo.toml", "Cargo.lock", "Gemfile", "Gemfile.lock", "composer.json", "composer.lock",
+    "Directory.Packages.props", "packages.config",
+]
+
+
+def is_dependency_file(name: str) -> bool:
+    """True for a basename (or basename glob) that names a dependency file."""
+    return any(fnmatch.fnmatchcase(name, pattern) or fnmatch.fnmatchcase(pattern, name) for pattern in DEPENDENCY_FILES)
+
+
 def is_protected_path(profile: StackProfile, path: str) -> bool:
     """A test file, or runner config the Coder must not touch."""
     return is_test_path(profile, path) or _any_match(_posix(path).name, profile.protected_files)

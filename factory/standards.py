@@ -127,11 +127,13 @@ _COLOUR_MSG = (f"no hard-coded colours; read a Sunset token such as var(--sunset
 _TOKEN_MSG = f"never set --sunset-* or --sn-* variables; use Sunset's tokens as they are (see {SUNSET_DOC})"
 _COMPONENTS_UI_MSG = (f"do not create your own components/ui; import the component from "
                       f"@coditas-ai/sunset-ui (see {SUNSET_DOC})")
-_WEB_DEPS = re.compile(r'"(?:react|@coditas-ai/sunset-ui)"\s*:')
+# the Sunset checks apply only to a repo that uses Sunset UI (rules/coditas-sunset-ui.md says the same): a plain
+# React repo is not pushed onto a private package registry it cannot install from (run 20261211-222201)
+_WEB_DEPS = re.compile(r'"@coditas-ai/sunset-ui"\s*:')
 
 
 def is_web_ui_repo(repo: Path) -> bool:
-    """True when a package.json (outside node_modules and build output) lists react or Sunset UI."""
+    """True when a package.json (outside node_modules and build output) lists Sunset UI."""
     for folder, dirs, files in os.walk(repo):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         if "package.json" not in files:

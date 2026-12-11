@@ -605,9 +605,10 @@ def _retry_push(s: _Session) -> None:
 
 
 def _verdict(features: list[FeatureState]) -> Verdict:
-    """From the features' statuses only: a zero-test (`empty`) result is all-green but never a success."""
+    """From the features' statuses only: a zero-test (`empty`) result is all-green but never a success, and neither is
+    a feature that ended `done` with no new test (every test set was rejected: nothing checks it)."""
     if features and all(f.status == "done" for f in features):
-        return "full_green"
+        return "full_green" if all(f.new_total > 0 for f in features) else "partial"
     if any(f.status in ("done", "partial") for f in features):
         return "partial"
     return "no_progress"
@@ -637,12 +638,21 @@ def _conclude(s: _Session, verdict: Verdict) -> RunOutcome:
         verdict = "error"
     # before the verdict is saved: an interrupt during the (slow) GitHub steps leaves a run `resume` can finish
     _best_effort(s.log, "delivery_end", _delivery_end, s, verdict)
+    if verdict == "full_green" and _build_failed(s.log.read()):  # the merge was blocked: not a success
+        verdict = "partial"
+        s.log.log(AGENT, "verdict_downgraded", to=verdict, reason="the build check failed")
     s.state.verdict = verdict
     save_state(s.paths.run_dir, s.state)
     s.log.log(AGENT, "run_end", **_end_fields(s, verdict))
     outcome = RunOutcome(s.state.run_id, verdict, _final_sha(s), s.state.features, s.paths, s.state.delivery_branch)
     _best_effort(s.log, "report", lambda: write_report(s.paths, outcome, s.state, s.log.read()))
     return outcome
+
+
+def _build_failed(events: list[dict]) -> bool:
+    """True when this run's last end-of-run build check failed."""
+    last = next((e for e in reversed(events) if e.get("kind") == "build_check"), None)
+    return last is not None and last.get("status") == "failed"
 
 
 def _find_builds(s: _Session) -> None:

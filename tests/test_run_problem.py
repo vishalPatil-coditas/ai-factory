@@ -1013,11 +1013,15 @@ def _github(monkeypatch, mini_repo, push_error: Exception | None = None, url=GIT
     return url
 
 
-def test_build_check_runs_without_push_and_never_changes_the_verdict(mini_repo, settings, problem):
+def test_build_check_runs_without_push_and_a_failed_build_is_not_full_green(mini_repo, settings, problem):
+    # run 20261211-222201: the build failed and the merge was blocked, yet the run said full_green
     build, ship_spy = Spy(BuildResult("failed", ["npm", "run", "build"], "boom")), Spy()
     out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), build_check=build,
                                                       ship=ship_spy), n=1)
-    assert out.verdict == "full_green"
+    assert out.verdict == "partial"
+    assert [(e["to"], e["reason"]) for e in events_of(out, "verdict_downgraded")] == [
+        ("partial", "the build check failed")]
+    assert events_of(out, "run_end")[0]["verdict"] == "partial"
     (repo, profile, seen_settings), = build.calls
     assert repo == out.paths.repo and profile.name == "python-pytest" and seen_settings is settings
     (event,) = events_of(out, "build_check")
@@ -1282,3 +1286,15 @@ def test_no_build_search_when_the_build_check_is_off(mini_repo, settings, proble
     settings.build_check = False
     out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), find_builds=found), n=1)
     assert found.calls == [] and events_of(out, "build_found") == []
+
+
+def test_a_feature_done_without_any_new_test_is_not_full_green(mini_repo, settings, problem):
+    # run 20261211-222201: f2's three test sets were all rejected; it ended "done" with nothing checking it
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done(new=(0, 0))]})), n=1)
+    assert out.verdict == "partial"
+
+
+def test_a_passed_build_keeps_full_green(mini_repo, settings, problem):
+    build = Spy(BuildResult("passed", ["npm", "run", "build"], "ok"))
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), build_check=build), n=1)
+    assert out.verdict == "full_green" and events_of(out, "verdict_downgraded") == []

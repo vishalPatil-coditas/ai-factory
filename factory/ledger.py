@@ -215,6 +215,10 @@ def build_ledger(run_dir: Path, state, events: list[dict]) -> list[FeatureLedger
     retired: dict[str, list[str]] = {}
     for item in getattr(state, "superseded", []) or []:
         retired.setdefault(str(item.get("feature", "")), []).extend(item.get("tests") or [])
+    for e in events:  # tests the fix loop retired: logged, not in state.superseded
+        if e.get("kind") == "tests_superseded" and e.get("stage") == "fix_loop":
+            owner = retired.setdefault(str(e.get("feature") or e.get("name", "")), [])
+            owner.extend(t for t in e.get("tests") or [] if t not in owner)
     out = []
     for fs in state.features:
         spec = specs.get(fs.id)

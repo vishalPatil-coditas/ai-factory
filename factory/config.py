@@ -57,6 +57,7 @@ class Settings(BaseModel):
     push: bool = False
     build_check: bool = True  # build the finished code once at the end of a run (never changes the verdict)
     build_timeout_s: int = 600
+    build_in_loop: bool = True  # also build every green loop of a feature; a failing build is reverted with its output
     pr: bool = True  # with push: open (or update) a pull request for the delivery branch
     pr_review: bool = True  # post the factory's review as a comment on the pull request
     merge: bool = False  # squash-merge the pull request when every gate and the repo's checks pass (needs push)

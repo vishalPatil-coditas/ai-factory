@@ -211,3 +211,21 @@ def test_example_test_prefers_a_test_from_the_same_package(mini_repo):
     assert example_test(mini_repo, PY, near=["client/src/Sidebar.py"]).startswith("client/test/test_long_client.py")
     assert example_test(mini_repo, PY, near=["server/src/app.py"]).startswith("server/test/test_a.py")
     assert example_test(mini_repo, PY, near=["docs/x.md"]).startswith("server/test/test_a.py")  # no folder in common
+
+
+def test_a_rule_about_a_library_applies_only_to_a_repo_that_uses_it(mini_repo, tmp_path):
+    # run 20261211-222201: the Sunset UI rules sent a repo without Sunset to a private package registry
+    rules = tmp_path / "rules"
+    _write(rules, "sunset.md", "<!-- factory: only-if-repo-uses @coditas-ai/sunset-ui -->\nUSE SUNSET")
+    _write(rules, "potato.md", "login uses Potato")
+    out = collect_rules(mini_repo, rules)
+    assert "USE SUNSET" not in out and "login uses Potato" in out
+    _write(mini_repo, "client/package.json", '{"dependencies": {"@coditas-ai/sunset-ui": "^1.0.0"}}')
+    _commit(mini_repo, "sunset")
+    assert "USE SUNSET" in collect_rules(mini_repo, rules)
+
+
+def test_the_shipped_sunset_rules_carry_the_condition():
+    from pathlib import Path
+    text = (Path(__file__).resolve().parent.parent / "rules" / "coditas-sunset-ui.md").read_text(encoding="utf-8")
+    assert text.startswith("<!-- factory: only-if-repo-uses @coditas-ai/sunset-ui -->")

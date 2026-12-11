@@ -88,6 +88,9 @@ class AiderCoder(CoderAdapter):
                 "--no-show-model-warnings",
                 "--no-analytics",
                 "--no-suggest-shell-commands",
+                # Aider fetches every URL it sees in the message (the rules name docs and a package registry):
+                # an outbound request nobody asked for, and the page text eats the context window
+                "--no-detect-urls",
                 # Aider would append `.aider*` to the repo's tracked .gitignore, and write CRLF on Windows
                 # (turning every line of an edited file into a diff). Both are unwanted changes.
                 "--no-gitignore",

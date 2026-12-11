@@ -11,7 +11,12 @@ from pathlib import Path, PurePosixPath
 
 from factory import prompts
 from factory.llm import LLMClient
-from factory.stacks import StackProfile, count_test_decls, is_test_path
+from factory.stacks import (
+    StackProfile,
+    count_test_decls,
+    is_dependency_file,
+    is_test_path,
+)
 from factory.workspace import head
 
 MAX_INDEX_LINES = 300
@@ -172,6 +177,21 @@ def _read_text(path: Path) -> str | None:
         return None
 
 
+# A rule file that starts with this line applies only to a repo whose dependency files name NAME (run 20261211-222201:
+# the Sunset UI rules sent a repo without Sunset to a private package registry and broke its build).
+_ONLY_IF_USES = re.compile(r"^\s*<!--\s*factory:\s*only-if-repo-uses\s+(\S+)\s*-->", re.IGNORECASE)
+
+
+def _repo_uses(repo: Path, files: list[str], name: str) -> bool:
+    """True when a dependency file of the repo (package.json, pom.xml, ...) mentions `name`."""
+    for rel in files:
+        if is_dependency_file(PurePosixPath(rel).name):
+            text = _read_text(repo / rel)
+            if text and name in text:
+                return True
+    return False
+
+
 def collect_rules(repo: Path, rules_dir: Path | None) -> str:
     """Rules text for the agents: the factory's rules_dir files first (except its top-level README.md), then the repo's rules files."""
     blocks: list[tuple[str, str]] = []
@@ -183,6 +203,13 @@ def collect_rules(repo: Path, rules_dir: Path | None) -> str:
             if text:
                 blocks.append((f"{Path(rules_dir).name}/{path.relative_to(rules_dir).as_posix()}", text))
     files = _repo_files(Path(repo))
+    kept = []
+    for rel, text in blocks:
+        condition = _ONLY_IF_USES.match(text)
+        if condition and not _repo_uses(Path(repo), files, condition.group(1)):
+            continue  # the rule is about a library this repo does not use
+        kept.append((rel, text))
+    blocks = kept
     seen: set[str] = set()
     for pattern in RULES_PATTERNS:
         regex = _glob_regex(pattern)
