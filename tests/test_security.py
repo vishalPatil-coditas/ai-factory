@@ -185,3 +185,17 @@ def test_waived_finding_blocks_merge_and_shows_in_review_and_report():
     assert "Security waived: calc.py:2 [high] semgrep py.eval" in review_body(feats, None, events_)
     section = "\n".join(runner_mod._security_section(events_))
     assert "f1 WAIVED (still in the code): calc.py:2" in section and "pip-audit: pip-audit is not installed" in section
+
+
+def test_a_tool_outside_path_is_found_in_the_uv_tool_folder(tmp_path, monkeypatch):
+    """A terminal opened before `uv tool install pip-audit` lacks ~/.local/bin on PATH; the gate still finds it."""
+    home = tmp_path / "home"
+    bin_dir = home / ".local" / "bin"
+    bin_dir.mkdir(parents=True)
+    tool = bin_dir / "pip-audit"
+    tool.write_text("#!/bin/sh\nexit 0\n")
+    tool.chmod(0o755)
+    monkeypatch.setenv("PATH", str(tmp_path / "empty"))
+    monkeypatch.setattr(Path, "home", classmethod(lambda cls: home))
+    assert security._find_tool("pip-audit") == str(tool)
+    assert security._find_tool("no-such-tool-xyz") is None

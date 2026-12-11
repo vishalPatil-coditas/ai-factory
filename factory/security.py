@@ -18,6 +18,7 @@ used (it sends project metadata).
 """
 
 import json
+import os
 import re
 import shutil
 import tempfile
@@ -32,7 +33,17 @@ from factory.workspace import _git, diff_text
 
 SEVERITIES = ("low", "medium", "high", "critical")
 OUTPUT_TAIL = 300
-_which = shutil.which  # patched in tests
+def _find_tool(name: str) -> str | None:
+    """`name` on PATH, else in the folders `uv tool install` and Homebrew use, which a terminal opened before the
+    install may not have on its PATH (pip-audit lands in ~/.local/bin)."""
+    found = shutil.which(name)
+    if found:
+        return found
+    extra = [Path.home() / ".local" / "bin", Path("/opt/homebrew/bin"), Path("/usr/local/bin")]
+    return shutil.which(name, path=os.pathsep.join(str(p) for p in extra if p.is_dir()) or None)
+
+
+_which = _find_tool  # patched in tests
 Runner = Callable[[list[str], Path, float], ProcessOutcome]
 
 _SKIP_DIRS = frozenset({"node_modules", "dist", "build", "out", "coverage", ".next", ".venv", "venv", "__pycache__",
