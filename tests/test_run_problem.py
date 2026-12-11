@@ -1069,7 +1069,9 @@ def test_ship_input_body_is_the_report_without_local_paths(mini_repo, settings, 
     ship_spy = Spy()
     out = go(problem, url, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), ship=ship_spy), n=1)
     body = ship_spy.calls[0][0].body
-    assert body.startswith("# Run report: r1") and "Verdict: full_green" in body
+    # summary, ledger and gate results on top (factory/ledger.py), then the report
+    assert body.startswith("## What changed and why") and "\n# Run report: r1" in body
+    assert "Verdict: full_green" in body
     assert "Delivery branch: factory/r1" in body and "| f1 | Feature 1 | done |" in body
     for local in (str(mini_repo), str(out.paths.repo), str(out.paths.run_dir), "Check it out", "Run copy", "## Delivery"):
         assert local not in body, local
