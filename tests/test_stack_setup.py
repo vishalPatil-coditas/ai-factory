@@ -425,3 +425,9 @@ def test_an_invalid_wrong_reason_regex_is_reported():
     from factory.stack_setup import _check_regexes
     bad = PYTEST.model_copy(update={"wrong_reason": ["("]})
     assert _check_regexes(bad).startswith("invalid regex '('")
+
+
+def test_an_invalid_symbol_pattern_is_reported():
+    from factory.stack_setup import _check_regexes
+    bad = PYTEST.model_copy(update={"symbol_patterns": ["("]})
+    assert _check_regexes(bad).startswith("invalid regex '('")
