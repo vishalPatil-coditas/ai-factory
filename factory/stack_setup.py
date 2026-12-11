@@ -233,7 +233,7 @@ def _file_list(repo: Path) -> str:
 
 def _check_regexes(profile: StackProfile) -> str:
     for pattern in [profile.skip_pattern, profile.test_decl, *profile.right_reason, *profile.wrong_reason,
-                    *profile.compile_error]:
+                    *profile.compile_error, *profile.symbol_patterns]:
         try:
             re.compile(pattern)
         except re.error as exc:

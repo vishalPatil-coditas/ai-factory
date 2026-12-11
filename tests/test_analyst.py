@@ -95,6 +95,27 @@ def test_symbol_index_typescript(tmp_path):
     assert "src/cart.test.ts" in out.split("## Example test file")[1]
 
 
+def test_symbol_patterns_without_a_group_do_not_crash(tmp_path):
+    # run 20261211-212801: a guessed setup's patterns had no capture group -> IndexError: no such group
+    repo = _node_repo(tmp_path)
+    guessed = NODE.model_copy(update={"symbol_patterns": [
+        r"\bexport\s+(?:default\s+)?(?:function|class|const|let|var)\b",
+        r"\bmodule\.exports\b",
+    ]})
+    out = build_context(repo, FakeLLM({"analyst": ["sum"]}), tmp_path / "c", guessed)
+    symbols = out.split("## Symbols")[1].split("## Stack")[0]
+    assert "export function add(a: number, b: number): number {" in symbols  # the whole line
+    assert "export class Cart" in symbols
+
+
+def test_an_invalid_symbol_pattern_is_skipped(tmp_path):
+    repo = _node_repo(tmp_path)
+    guessed = NODE.model_copy(update={"symbol_patterns": ["(", r"^export\s+(class\s+\w+)"]})
+    out = build_context(repo, FakeLLM({"analyst": ["sum"]}), tmp_path / "c", guessed)
+    symbols = out.split("## Symbols")[1].split("## Stack")[0]
+    assert "export class Cart" not in symbols and "class Cart" in symbols
+
+
 def test_context_cache_key_includes_profile(mini_repo, tmp_path):
     cache = tmp_path / "cache"
     llm = FakeLLM({"analyst": ["one", "two"]})
