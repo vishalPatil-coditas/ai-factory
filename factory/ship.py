@@ -249,8 +249,9 @@ def review_body(features: list, build: Any, events: list[dict]) -> str:
         if changes:
             lines.append("- Required changes (last review):")
             lines += [f"  - {_one(c)}" for c in changes]
-        for kind, label in (("standards_found", "Standards fixed"), ("standards_waived", "Standards waived")):
-            hits = [hit for e in mine if e.get("kind") == kind for hit in e.get("hits") or []]
+        for kind, label in (("standards_found", "Standards fixed"), ("standards_waived", "Standards waived"),
+                            ("security_found", "Security fixed"), ("security_waived", "Security waived")):
+            hits = [hit for e in mine if e.get("kind") == kind for hit in e.get("hits") or e.get("findings") or []]
             if hits:
                 lines.append(f"- {label}: {_one('; '.join(str(h) for h in hits), 600)}")
         lines.append("")
@@ -274,6 +275,8 @@ def merge_blockers(verdict: str, features: list, build: Any, events: list[dict])
         reasons.append("a Coditas standards hit was waived and is still in the code")
     if any(e.get("kind") == "secrets_found" for e in events):
         reasons.append("the secrets scan found something during the run")
+    if any(e.get("kind") == "security_waived" for e in events):
+        reasons.append("a high-severity security finding was waived and is still in the code")
     return reasons
 
 

@@ -29,6 +29,7 @@ from factory.events import RunLog
 from factory.llm import LLMClient
 from factory.schemas import Plan
 from factory.secrets import format_hits, scan
+from factory.security import SecurityGate
 from factory.stack_setup import install
 from factory.standards import format_hits as format_standards
 from factory.standards import scan as scan_standards
@@ -479,6 +480,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         waiver_note = ""
         revision_done = False  # the single mid-run test revision has been used (accepted or rejected)
         rejections = 0
+        security = SecurityGate(settings, log) if settings.security_check else None
 
         def revise(loop: int, r: TestResult) -> TestResult | None:
             """One mid-run test revision. Returns the new verify result if accepted, else None (tree reset)."""
@@ -667,6 +669,12 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                                    "The automatic standards check flagged these twice and the Coder kept them; judge "
                                    "whether they really break rules/coditas-potato.md or rules/coditas-sunset-ui.md "
                                    "(require a change only if they do): " + "; ".join(sorted(standards_waived)))
+                security_feedback = security.check(repo, checkpoint_sha, loop) if security else None
+                if security_feedback:  # same shape again: never committed, the Coder hears what to fix
+                    restore(checkpoint_sha, "security")
+                    feedback = security_feedback
+                    log("revert", loop=loop, reason="security", to_sha=checkpoint_sha)
+                    continue
                 checkpoint_sha = commit_all(repo, f"factory: {tag} green after loop {loop}")
                 checkpoint_moved = True
                 if env_dirty:  # the installed dependencies now match this checkpoint

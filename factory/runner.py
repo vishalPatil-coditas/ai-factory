@@ -785,6 +785,7 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
     lines += ["## Known-failing baseline tests", "", *([f"- {t}" for t in known] or ["None."]), ""]
     lines += _secrets_section(events)
     lines += _standards_section(events)
+    lines += _security_section(events)
     lines += ["## Usage", "", f"Total tokens: {status['tokens']}", f"LLM calls: {status['llm_calls']}",
               f"Rate limited (429): {status['rate_limited']}", f"Wall time: {_duration(status['elapsed_s'])}", ""]
     lines += _quality_section(state, events)
@@ -866,6 +867,20 @@ def _standards_section(events: list[dict]) -> list[str]:
     for e in found:
         lines += [f"- {e.get('feature', '?')}: {hit}" for hit in e.get("hits") or []]
     return [*lines, *([""] if found else [])]
+
+
+def _security_section(events: list[dict]) -> list[str]:
+    """The security gate: findings fixed (reverted once), waived (kept by the Coder), advisory, and tools skipped."""
+    labels = {"security_found": "fixed", "security_waived": "WAIVED (still in the code)", "security_advisory": "advisory"}
+    lines = ["## Security", ""]
+    for e in events:
+        label = labels.get(e.get("kind"))
+        if label:
+            lines += [f"- {e.get('feature', '?')} {label}: {f}" for f in e.get("findings") or []]
+    skipped = sorted({f"{e.get('tool')}: {e.get('reason')}" for e in events if e.get("kind") == "security_skipped"})
+    if skipped:
+        lines.append("Skipped: " + "; ".join(skipped))
+    return [*(lines if len(lines) > 2 else [*lines, "No findings on the lines and dependencies the run added."]), ""]
 
 
 def _quality_section(state: RunState, events: list[dict]) -> list[str]:
