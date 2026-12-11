@@ -1,13 +1,11 @@
 """Stack resolution at the start of a run: how to install and test the target repo.
 
-Order (spec 5.2.1): explicit override, then the setup that last worked for this repository (remembered while its
-manifest and CI files stay the same), then a detected built-in profile, then a profile proposed by the planner model,
+Order (spec 5.2.1): explicit override, then a detected built-in profile, then a profile proposed by the planner model,
 then a question to the operator. A profile is accepted only if its install commands succeed and the baseline test run
 does not crash; a run with zero tests is accepted only for a repository without test files.
 """
 
 import fnmatch
-import hashlib
 import json
 import os
 import re
@@ -63,10 +61,9 @@ _CI_GLOBS = [
 ]
 _VENDOR_DIRS = {"node_modules", "vendor", "dist", "build", "target", ".venv", "venv", "__pycache__"}
 _TEST_WORKFLOW = re.compile(r"(?i)\bci\b|test|check|build|pr\b")
-MEMORY_DIR = ".stack-memory"  # next to the run folders: one file per repository
 _IMPORT_FAILURE = re.compile(r"ModuleNotFoundError|ImportError")
 _STACK_QUESTION = "What command runs the tests and writes a JUnit XML report? Use {junit} for the report path."
-Source = Literal["override", "remembered", "detected", "llm", "answer"]
+Source = Literal["override", "detected", "llm", "answer"]
 
 # Failures that mean the new test file itself cannot load, whatever the code under test does. The generic
 # right_reason accepts any "error", so without these a test that crashes on load counts as red for the right
@@ -338,52 +335,6 @@ def _manifests(repo: Path) -> str:
     return out if len(out) <= MAX_EVIDENCE_CHARS else out[:MAX_EVIDENCE_CHARS] + "\n... (cut)"
 
 
-def _fingerprint(repo: Path) -> str:
-    """A hash of the manifest and CI files: when it changes, a remembered setup may no longer fit."""
-    manifests, ci = _evidence_files(repo)
-    digest = hashlib.sha256()
-    for rel in sorted([*manifests, *ci]):
-        digest.update(rel.encode() + b"\0" + (_read(repo, rel) or "").encode() + b"\0")
-    return digest.hexdigest()
-
-
-def _memory_file(repo: Path, run_dir: Path) -> Path | None:
-    """Where this repository's last working setup is kept: keyed by its first commit, so every clone of it (with or
-    without a .git suffix on the URL) finds the same file. None for a repository without history."""
-    try:
-        roots = sorted(_git(repo, "rev-list", "--max-parents=0", "HEAD").split())
-    except FactoryError:
-        return None
-    if not roots:
-        return None
-    return Path(run_dir).parent / MEMORY_DIR / f"{hashlib.sha256(' '.join(roots).encode()).hexdigest()[:16]}.json"
-
-
-def _recall(memory: Path | None, fingerprint: str) -> StackProfile | None:
-    if memory is None or not memory.is_file():
-        return None
-    try:
-        saved = json.loads(memory.read_text(encoding="utf-8"))
-        if saved.get("fingerprint") != fingerprint:
-            return None
-        profile = StackProfile.model_validate(saved["profile"])
-    except (OSError, ValueError, KeyError, ValidationError):
-        return None
-    # a guessed setup gets today's standard reasons, which may have changed since it was saved
-    return _with_standard_reasons(profile) if saved.get("source") == "llm" else profile
-
-
-def _remember(memory: Path | None, fingerprint: str, profile: StackProfile, source: str) -> None:
-    if memory is None:
-        return
-    try:
-        memory.parent.mkdir(parents=True, exist_ok=True)
-        memory.write_text(json.dumps({"fingerprint": fingerprint, "source": source,
-                                      "profile": profile.model_dump(mode="json")}, indent=2), encoding="utf-8")
-    except OSError:
-        pass  # memory is a shortcut: without it the next run guesses again
-
-
 def _file_list(repo: Path) -> str:
     try:
         names = [n for n in _git(repo, "ls-files").splitlines() if n]
@@ -419,7 +370,7 @@ def _llm_profile(repo: Path, llm: LLMClient, settings: Settings, feedback: str) 
     )
 
 
-_GUESSED: tuple[Source, ...] = ("remembered", "detected", "llm")  # the factory's own guesses; the operator's are not second-guessed
+_GUESSED: tuple[Source, ...] = ("detected", "llm")  # the factory's own guesses; the operator's are not second-guessed
 
 
 MAX_TEST_FILES_SHOWN = 3
@@ -473,8 +424,6 @@ def resolve_stack(
     ask: Callable[[Question], str | None],
 ) -> StackResolution:
     repo, run_dir = Path(repo), Path(run_dir)
-    fingerprint = _fingerprint(repo)  # before any install, which may rewrite a lockfile
-    memory = _memory_file(repo, run_dir)
 
     def attempt(profile: StackProfile, source: Source) -> StackResolution | str:
         outcome = _attempt(repo, profile, run_dir, settings)
@@ -486,8 +435,6 @@ def resolve_stack(
                 reason=outcome.reason)
         if outcome.result is None:
             return outcome.reason
-        if source in ("llm", "answer"):
-            _remember(memory, fingerprint, profile, source)
         exclude_artifacts(repo, outcome.profile)
         log.log("stack", "stack", name=outcome.profile.name, source=source, test_cmd=outcome.profile.test_cmd,
                 baseline=_describe(outcome.result))
@@ -506,12 +453,6 @@ def resolve_stack(
         if isinstance(resolved, str):
             raise StackUnknown(f"the configured stack {profile.name!r} was rejected: {resolved}")
         return resolved
-
-    remembered = _recall(memory, fingerprint)
-    if remembered is not None:
-        resolved = attempt(remembered, "remembered")
-        if not isinstance(resolved, str):
-            return resolved
 
     for profile in detected:
         resolved = attempt(profile, "detected")

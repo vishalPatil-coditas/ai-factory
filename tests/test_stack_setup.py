@@ -536,63 +536,6 @@ def _commit_all(repo: Path, message: str = "change") -> None:
     _git(repo, "commit", "--no-verify", "-m", message)
 
 
-def _other_run(env) -> tuple[Path, RunLog]:
-    run_dir, _ = env
-    second = run_dir.parent / "run-2"
-    second.mkdir()
-    return second, RunLog(second / "events.jsonl")
-
-
-def test_a_setup_that_worked_is_tried_first_by_the_next_run(mini_repo, env, monkeypatch):
-    # runs 20261211-231516 and 20261212-000305 guessed TaskFlow's setup twice: right (110 tests), then wrong (0)
-    run_dir, log = env
-    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
-    first = resolve_stack(mini_repo, _settings(), FakeLLM({"stack": [_profile_json(_fake("llm-good"))]}), log,
-                          run_dir, _no_ask)
-    assert first.source == "llm"
-    assert len(list((run_dir.parent / stack_setup.MEMORY_DIR).glob("*.json"))) == 1
-    second_dir, second_log = _other_run(env)
-    again = resolve_stack(mini_repo, _settings(), FakeLLM({}), second_log, second_dir, _no_ask)  # no model call
-    assert again.source == "remembered" and again.profile.name == "llm-good"
-    assert "AssertionError" in again.profile.right_reason  # today's standard reasons
-
-
-def test_a_remembered_setup_is_not_used_after_the_manifests_change(mini_repo, env, monkeypatch):
-    run_dir, log = env
-    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
-    resolve_stack(mini_repo, _settings(), FakeLLM({"stack": [_profile_json(_fake("llm-good"))]}), log, run_dir, _no_ask)
-    (mini_repo / "requirements.txt").write_text("pytest\n", encoding="utf-8")
-    _commit_all(mini_repo)
-    second_dir, second_log = _other_run(env)
-    again = resolve_stack(mini_repo, _settings(), FakeLLM({"stack": [_profile_json(_fake("llm-new"))]}), second_log,
-                          second_dir, _no_ask)
-    assert again.source == "llm" and again.profile.name == "llm-new"
-
-
-def test_a_remembered_setup_that_fails_is_replaced(mini_repo, env, monkeypatch):
-    run_dir, log = env
-    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
-    resolve_stack(mini_repo, _settings(), FakeLLM({"stack": [_profile_json(_fake("llm-old", script=_EMPTY_SCRIPT)),
-                                                             _profile_json(_fake("llm-good"))]}), log, run_dir, _no_ask)
-    memory = next((run_dir.parent / stack_setup.MEMORY_DIR).glob("*.json"))
-    saved = json.loads(memory.read_text(encoding="utf-8"))
-    saved["profile"] = _fake("llm-broken", script=_FAIL_RUN_SCRIPT).model_dump(mode="json")  # it stopped working
-    memory.write_text(json.dumps(saved), encoding="utf-8")
-    second_dir, second_log = _other_run(env)
-    again = resolve_stack(mini_repo, _settings(), FakeLLM({"stack": [_profile_json(_fake("llm-new"))]}), second_log,
-                          second_dir, _no_ask)
-    assert again.profile.name == "llm-new"
-    tries = _events(second_log, "stack_try")
-    assert tries[0]["source"] == "remembered" and not tries[0]["ok"]
-    assert json.loads(memory.read_text(encoding="utf-8"))["profile"]["name"] == "llm-new"
-
-
-def test_an_override_is_not_remembered(mini_repo, env):
-    run_dir, log = env
-    resolve_stack(mini_repo, _settings(stack="python-pytest"), FakeLLM({}), log, run_dir, _no_ask)
-    assert not (run_dir.parent / stack_setup.MEMORY_DIR).exists()
-
-
 def test_the_model_sees_sub_folder_manifests_ci_files_and_test_imports(mini_repo):
     # run 20261212-000305: the model saw only the root package.json, not client/ and server/ nor ci.yml
     files = {
