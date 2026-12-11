@@ -81,3 +81,34 @@ def test_review_short_diff_has_no_marker():
     llm = Spy({"reviewer": [APPROVED]})
     review("small diff", "c", PLAN, llm, retries=3)
     assert "diff truncated" not in llm.prompts[0]
+
+
+def test_status_line_variants():
+    from factory.agents.reviewer import status_line
+
+    assert status_line(3, 2) == (
+        "All new tests for this feature pass (3 visible, 2 hidden), and the existing test suite is green."
+    )
+    assert status_line(1, 0) == (
+        "All new tests for this feature pass (1 visible, 0 hidden), and the existing test suite is green."
+    )
+    assert status_line(0, 0, 2) == ("No new tests were written for this feature; the existing test suite is green "
+                                    "(except 2 test(s) that already failed before this feature).")
+
+
+def test_review_prompt_has_test_status_contract_and_narrow_reject_rule():
+    llm = Spy({"reviewer": [APPROVED]})
+    plan = PLAN.model_copy(update={"contract": ["subtract(a, b)"]})
+    review("small diff", "c", plan, llm, retries=3, tests="STATUS-MARKER")
+    prompt = llm.prompts[0]
+    assert "STATUS-MARKER" in prompt
+    assert "Fixed contract (use these names exactly):\n- subtract(a, b)" in prompt
+    assert "Reject ONLY" in prompt and "is not a reason to reject" in prompt
+    assert prompt.index("small diff") < prompt.index("Reject ONLY")  # instructions after the long material
+
+
+def test_review_without_status_says_so():
+    llm = Spy({"reviewer": [APPROVED]})
+    review("d", "c", PLAN, llm, retries=3)
+    assert "(not reported)" in llm.prompts[0]
+    assert "Fixed contract (use these names exactly):\n(none)" in llm.prompts[0]

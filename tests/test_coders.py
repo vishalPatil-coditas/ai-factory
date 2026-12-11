@@ -348,3 +348,54 @@ def test_worker_limits_from_env():
 def test_worker_limits_reject_bad_values(bad):
     with pytest.raises(ValueError, match="OPENHANDS_MAX_OUTPUT_TOKENS"):
         worker_limits({"OPENHANDS_MAX_OUTPUT_TOKENS": bad})
+
+
+def test_coder_prompt_lists_read_only_tests_and_contract(tmp_path):
+    plan = PLAN.model_copy(update={"contract": ["Table.pluck(field) -> list"]})
+    test = tmp_path / "tests" / "test_factory_pluck.py"
+    prompt = coder_prompt(TASK, plan, None, [tmp_path / "RULES.md"], [test], tmp_path)
+    assert "Make these tests pass (read-only, do not edit):\n- tests/test_factory_pluck.py" in prompt
+    assert "Fixed contract (use these names exactly):\n- Table.pluck(field) -> list" in prompt
+    assert "Make these tests pass" not in coder_prompt(TASK, PLAN, None)
+    assert "Fixed contract (use these names exactly):\n(none)" in coder_prompt(TASK, PLAN, None)
+
+
+def test_coder_prompt_rules_without_cheap_test_run():
+    prompt = coder_prompt(TASK, PLAN, None)
+    assert "run the existing tests" not in prompt
+    assert "Export new public names" in prompt and "Do not add dependencies" in prompt
+    assert prompt.rstrip().endswith("one-line summary.")  # the instructions come last
+
+
+def test_aider_reads_test_files_and_suggests_no_shell_commands(monkeypatch, tmp_path):
+    captured = {}
+    monkeypatch.setattr("factory.coders.aider_coder.run_with_timeout",
+                        _fake_run(captured, ProcessOutcome(returncode=0, output="", timed_out=False)))
+    coder = AiderCoder(Settings(), RunLog(tmp_path / "e.jsonl"))
+    rules = tmp_path / "RULES.md"
+    test = tmp_path / "tests" / "test_factory_pluck.py"
+    coder.read_files, coder.test_files = [rules], [test]
+    coder.run(TASK, PLAN, tmp_path, None)
+    cmd = captured["cmd"]
+    reads = [cmd[i + 1] for i, arg in enumerate(cmd) if arg == "--read"]
+    assert reads == [str(rules), str(test)]
+    assert "--no-suggest-shell-commands" in cmd
+    assert cmd[-1:] == TASK.files
+
+
+def test_openhands_prompt_names_test_files(monkeypatch, tmp_path):
+    captured = {}
+
+    def run(cmd, env, timeout, cwd=None):
+        captured["prompt"] = Path(cmd[cmd.index("--prompt-file") + 1]).read_text(encoding="utf-8")
+        return ProcessOutcome(returncode=0, output="", timed_out=False)
+
+    monkeypatch.setattr("factory.coders.openhands_coder.run_with_timeout", run)
+    coder = OpenHandsCoder(Settings(), RunLog(tmp_path / "e.jsonl"))
+    coder.test_files = [tmp_path / "tests" / "test_factory_pluck.py"]
+    coder.run(TASK, PLAN, tmp_path, None)
+    assert "- tests/test_factory_pluck.py" in captured["prompt"]
+
+
+def test_coder_test_files_default_empty():
+    assert AiderCoder(Settings(), RunLog(Path("unused.jsonl"))).test_files == []

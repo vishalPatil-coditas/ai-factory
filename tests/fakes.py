@@ -26,14 +26,18 @@ class FakeLLM(LLMClient):
 
 
 class FakeCoder(CoderAdapter):
-    """Applies one scripted edit per `run` call; records the feedback each call received."""
+    """Applies one scripted edit per `run` call; records the feedback, test files and plan of each call."""
 
     def __init__(self, edits: list[Callable[[Path], None]]):
         self.edits = list(edits)
         self.feedbacks: list[str | None] = []
+        self.test_files_seen: list[list[Path]] = []  # the read-only test files each call was given
+        self.plans: list[Plan] = []
 
     def run(self, task: Task, plan: Plan, repo: Path, feedback: str | None) -> CoderResult:
         self.feedbacks.append(feedback)
+        self.test_files_seen.append(list(self.test_files))
+        self.plans.append(plan)
         if not self.edits:
             raise AssertionError("FakeCoder has no edit left")
         self.edits.pop(0)(repo)

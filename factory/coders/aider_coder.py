@@ -50,7 +50,7 @@ class AiderCoder(CoderAdapter):
         self.log = log
 
     def run(self, task: Task, plan: Plan, repo: Path, feedback: str | None) -> CoderResult:
-        prompt = coder_prompt(task, plan, feedback, self.read_files)
+        prompt = coder_prompt(task, plan, feedback, self.read_files, self.test_files, repo)
         env = child_env(self.settings, {"PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"})
         _exclude_aider_files(repo)
         with tempfile.TemporaryDirectory(prefix="factory-coder-") as tmp:
@@ -69,6 +69,7 @@ class AiderCoder(CoderAdapter):
                 "--no-check-update",
                 "--no-show-model-warnings",
                 "--no-analytics",
+                "--no-suggest-shell-commands",
                 # Aider would append `.aider*` to the repo's tracked .gitignore, and write CRLF on Windows
                 # (turning every line of an edited file into a diff). Both are unwanted changes.
                 "--no-gitignore",
@@ -80,7 +81,7 @@ class AiderCoder(CoderAdapter):
                 "diff",
                 "--message-file",
                 str(message_file),
-                *[arg for path in self.read_files for arg in ("--read", str(path))],
+                *[arg for path in [*self.read_files, *self.test_files] for arg in ("--read", str(path))],
                 *task.files,
             ]
             outcome = run_with_timeout(cmd, env=env, timeout=self.settings.coder_timeout_s, cwd=repo)

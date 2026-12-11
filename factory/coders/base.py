@@ -7,7 +7,7 @@ from pathlib import Path
 
 from factory.config import Settings
 from factory.proc import ProcessOutcome, is_secret_env_name, kill_tree as _kill_tree, run_with_timeout  # noqa: F401
-from factory.prompts import load
+from factory.prompts import bullets, load
 from factory.schemas import Plan, Task
 
 LOG_TAIL_CHARS = 4000
@@ -24,26 +24,47 @@ class CoderAdapter(ABC):
     # Extra read-only context such as the run's RULES.md (set by the run; Aider passes each as --read).
     # Assign a new list to an instance; never mutate this shared default.
     read_files: list[Path] = []
+    # The feature's visible test files (never the hold-out ones), set per feature by the orchestrator once they are
+    # committed; read-only for the Coder (Aider passes each as --read). Same rule: assign, never mutate.
+    test_files: list[Path] = []
 
     @abstractmethod
     def run(self, task: Task, plan: Plan, repo: Path, feedback: str | None) -> CoderResult:
         """Implement `task` in `repo`; `feedback` carries failures from the previous attempt."""
 
 
-def coder_prompt(task: Task, plan: Plan, feedback: str | None, read_files: list[Path] | None = None) -> str:
+def _shown(path: Path, repo: Path | None) -> str:
+    """`path` relative to `repo` (forward slashes) when it is inside it, else as given."""
+    if repo is not None:
+        try:
+            return Path(path).relative_to(repo).as_posix()
+        except ValueError:
+            pass
+    return str(path)
+
+
+def coder_prompt(task: Task, plan: Plan, feedback: str | None, read_files: list[Path] | None = None,
+                 test_files: list[Path] | None = None, repo: Path | None = None) -> str:
+    tests = (
+        "Make these tests pass (read-only, do not edit):\n"
+        + "\n".join(f"- {_shown(p, repo)}" for p in test_files) + "\n\n"
+        if test_files else ""
+    )
     rules = (
         "Follow the repository and organiser rules in these read-only files:\n"
-        + "\n".join(f"- {p}" for p in read_files) + "\n"
+        + "\n".join(f"- {p}" for p in read_files) + "\n\n"
         if read_files else ""
     )
     return load(
         "coder",
         description=task.description,
         summary=plan.summary,
-        criteria="\n".join(f"- {c}" for c in plan.acceptance_criteria),
-        files="\n".join(f"- {f}" for f in task.files),
+        criteria=bullets(plan.acceptance_criteria),
+        contract=bullets(plan.contract),
+        files=bullets(task.files),
+        tests=tests,
         rules=rules,
-        feedback=f"Feedback from the previous attempt (fix these problems):\n{feedback}\n" if feedback else "",
+        feedback=f"Feedback from the previous attempt (fix these problems):\n{feedback}\n\n" if feedback else "",
     )
 
 
