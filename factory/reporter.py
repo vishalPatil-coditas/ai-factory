@@ -28,7 +28,8 @@ if TYPE_CHECKING:
 
 
 STATION = {"orchestrator": "build", "stack": "understand", "analyst": "understand", "manager": "understand",
-           "planner": "plan", "test_writer": "test", "coder": "build", "verifier": "verify", "reviewer": "review"}
+           "planner": "plan", "test_writer": "test", "coder": "build", "verifier": "verify", "reviewer": "review",
+           "change_impact": "plan"}
 # The orchestrator agent logs these, so the event kind says more than the agent does.
 _KIND_STATION = {
     "baseline": "verify", "verify": "verify", "holdout_check": "verify", "checkpoint": "verify", "revert": "verify",
