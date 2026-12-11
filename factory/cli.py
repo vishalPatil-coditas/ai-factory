@@ -251,6 +251,23 @@ def cmd_resume(args: argparse.Namespace) -> int:
     return _guarded(lambda: resume_run(args.run_id, settings))
 
 
+def cmd_change(args: argparse.Namespace) -> int:
+    from factory.changes import submit_change
+
+    settings = load_settings(ROOT / "factory.toml")
+    run_dir = settings.runs_root / args.run_id
+    if not (run_dir / "state.json").exists():
+        print(f"no run {args.run_id!r} in {settings.runs_root}", file=sys.stderr)
+        return 1
+    try:
+        name = submit_change(run_dir, Path(args.file).read_text(encoding="utf-8"))
+    except (OSError, ValueError) as exc:
+        print(f"change not queued: {exc}", file=sys.stderr)
+        return 1
+    print(f"queued {name}: the run plans it as soon as its current feature ends (a stopped run: on Resume)")
+    return 0
+
+
 def cmd_eval(args: argparse.Namespace) -> int:
     from factory.evals import run_evals
 
@@ -322,6 +339,10 @@ def _main(argv: list[str] | None) -> int:
     res = sub.add_parser("resume", help="continue a stopped run from its last green commit")
     res.add_argument("run_id")
     res.set_defaults(func=cmd_resume)
+    ch = sub.add_parser("change", help="send a change request to a run; it is built as extra features")
+    ch.add_argument("run_id")
+    ch.add_argument("file", help="the change request as a text or markdown file")
+    ch.set_defaults(func=cmd_change)
     ev = sub.add_parser("eval", help="run the eval requests and score them with the hidden tests")
     ev.add_argument("--only", nargs="+", metavar="STEM", help="run only these request stems, e.g. 01-pluck")
     ev.set_defaults(func=cmd_eval)

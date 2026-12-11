@@ -14,7 +14,9 @@ Tick each line and write the result next to it.
 - [ ] Coditas standards are in `rules/coditas-potato.md` and `rules/coditas-sunset-ui.md` (login with Potato, UI with Sunset UI); the automatic standards check is on by default (`standards_check` in `factory.toml`).
 - [ ] Mac: `gh auth status` shows the account logged in with the `repo` and `workflow` scopes (the PR, merge and deploy steps use `gh`).
 - [ ] Open questions below sent to the organisers (list is also in section 7 of the guide).
-- [ ] Everyone who may operate the factory has started, stopped and resumed one run on the control screen.
+- [ ] Everyone who may operate the factory has started, stopped and resumed one run on the control screen, and sent one change request to a running run (the **Change request** box on the run page).
+- [ ] Backup recording of a whole run made (the organisers ask for one), on the laptop and on a USB stick.
+- [ ] A 4-minute pitch for the finals, rehearsed once.
 
 ## Open questions for the organisers (v2)
 
@@ -25,8 +27,11 @@ The factory delivers in three places and exports the status as a file, because w
 3. **What are the free-model sources?** Endpoint, model names, keys, context sizes, rate limits, per team or shared. Needed to fill `litellm.yaml` (four aliases: `coder`, `planner`, `reviewer`, `cheap`). Answer: _the organisers provide the keys on the day._ Still ask: the coder model's **context size** (Aider sends 10-15k tokens per request, up to ~36k) and the **daily request limit** per team (one 3-feature run used most of OpenRouter's 50/day).
 4. **Is changing a setting after the reveal "operating" or "editing code"?** (Budgets, a model name in `litellm.yaml`, the test command on a restart.) Answer: _open_.
 5. **Do hidden tests need a running server** (HTTP checks, a browser)? The factory only runs the repo's own test command. Answer: _open_.
-6. **Is the repo public or private, and may we push to it?** The factory clones with the Mac's own git; a private repo needs our GitHub account to have read access, and Push needs write access. If we may not push, how do they want the `factory/<run id>` branch handed over? Answer: _open_.
+6. **Is the repo public or private, and may we push to it?** Partly answered by the agenda: "Fork the repo". We fork it, give the factory the fork's URL and turn on Actions in the fork (a new fork has them off). The factory clones with the Mac's own git; a private repo needs our GitHub account to have read access, and Push needs write access. If we may not push, how do they want the `factory/<run id>` branch handed over? Answer: _open_.
 7. **May the factory open a PR, merge it and run their deploy?** With Push on, the factory opens a pull request (the run report is its description) and posts its review as a comment. Two more tick boxes, off unless we tick them: **Merge when checks pass** (squash merge, only when every feature is green, the Reviewer approved, the build and standards checks are clean and the repo's own CI passes; it never gets around a required human approval) and **Deploy after merge** (runs or watches their workflow with "deploy" in its name). Ask: may we merge into their main branch, and is there a deploy workflow we may run? Answer: _open_. Tested for real on a private sandbox repo on 10 Dec: PR, review comment, CI wait, merge, deploy (started by the merge and triggered by hand); a CI failure blocks the merge; a partial run opens a draft PR and never merges; Resume updates the same PR.
+
+8. **How does the 3:30 change request arrive** (text on screen, a file, an issue in the repo)? Is pasting it into our factory's Change request box "operating" (we read it as yes, like answering a question)? Answer: _open_.
+9. **Is a factory built before the day fine?** The agenda says the factory is built in the morning; ours was built beforehand and is adapted in the morning. Ask at check-in. Answer: _open_.
 
 ## v2 end-to-end results
 

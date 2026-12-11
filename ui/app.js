@@ -5,7 +5,7 @@
 const STACKS = ["auto", "python-pytest", "node-jest", "node-vitest", "java-maven", "java-gradle", "go", "dotnet",
   "rust-cargo", "ruby-rspec"];
 const CODERS = ["aider", "openhands"];
-const RUN_BUDGET_S = 10800; // the factory's default run budget (3 hours)
+const RUN_BUDGET_S = 6600; // run_budget_s in factory.toml (1 h 50 min); keep the two in step
 const POLL_MS = 2000;
 const TAIL_LINES = 50;
 const EVENT_PAGE = 200;
@@ -358,6 +358,11 @@ function viewRun(id) {
   const questionsBody = h("div", {});
   const sendBtn = h("button", { class: "btn btn-primary", type: "button", text: "Send answers", hidden: true });
   const questionsMsg = h("div", { class: "hint" });
+  const changeInput = h("textarea", { "aria-label": "Change request",
+    placeholder: "Paste the change request. The run adds it as new features after the feature it is building now." });
+  const changeBtn = h("button", { class: "btn btn-primary", type: "button", text: "Send change" });
+  const changeMsg = h("div", { class: "hint" });
+  const changeList = h("ul", { class: "feature-list" });
   const tailBody = h("div", { class: "tail-body", tabindex: "0", role: "log", "aria-label": "Event log, newest at the bottom" });
   const tailCount = h("span", { text: "" });
 
@@ -383,6 +388,8 @@ function viewRun(id) {
       h("div", { class: "stack" },
         h("section", { class: "card" }, h("h2", { text: "Questions" }), questionsBody,
           h("div", { class: "row" }, sendBtn, questionsMsg)),
+        h("section", { class: "card" }, h("h2", { text: "Change request" }), changeList, changeInput,
+          h("div", { class: "row" }, changeBtn, changeMsg)),
         branchCard)),
     h("section", { class: "tail", style: "margin-top:20px" },
       h("div", { class: "tail-head" }, h("h2", { text: "Event tail" }), tailCount), tailBody));
@@ -525,6 +532,38 @@ function viewRun(id) {
     tick();
   });
 
+  changeBtn.addEventListener("click", async () => {
+    const text = changeInput.value.trim();
+    if (!text) {
+      changeMsg.textContent = "Type or paste the change first.";
+      return;
+    }
+    changeBtn.disabled = true;
+    try {
+      const res = await api("POST", runUrl(id, "change"), { text });
+      if (res.ok) {
+        changeInput.value = "";
+        changeMsg.textContent = res.data && res.data.running
+          ? "Queued. The Manager plans it as soon as the current feature ends."
+          : "Saved, but this run is not going: press Resume to build it.";
+      } else {
+        changeMsg.textContent = errorText(res);
+      }
+    } catch (err) {
+      changeMsg.textContent = "Could not reach the control server. Your text is still here; try again.";
+    }
+    changeBtn.disabled = false;
+    tick();
+  });
+
+  const CHANGE_CHIP = { waiting: "pending", planned: "done", failed: "failed" };
+  function renderChanges(changes) {
+    const items = Array.isArray(changes) ? changes : [];
+    changeList.replaceChildren(...items.map((c) => h("li", {},
+      chip(c.state === "waiting" ? "waiting" : c.state, CHANGE_CHIP[c.state] || "pending"),
+      h("span", { class: "ftitle", text: c.first_line || c.name }))));
+  }
+
   /* rendering */
   function liveElapsed() {
     const run = st.run;
@@ -593,6 +632,7 @@ function viewRun(id) {
 
     humanEl.textContent = humanInputText(run.human_input);
     deliveryEl.replaceChildren(...deliveryNodes(run.delivery));
+    renderChanges(run.changes);
     // replaceChildren(null) would print the text "null": pass nothing instead
     stuckSlot.replaceChildren(...(run.stuck_on && run.stuck_on !== "nothing"
       ? [alertBox("warning", h("strong", { text: "Stuck on: " }), run.stuck_on)] : []));

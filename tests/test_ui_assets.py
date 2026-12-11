@@ -11,7 +11,7 @@ FILES = ("index.html", "app.js", "app.css")
 
 # Task 13 routes: the literals app.js may use as /api/ prefixes, and the per-run suffixes it may append.
 API_PREFIXES = {"/api/active", "/api/runs", "/api/runs/"}
-RUN_SUFFIXES = {"", "events", "status.md", "report.md", "answers", "stop", "resume"}
+RUN_SUFFIXES = {"", "events", "status.md", "report.md", "answers", "change", "stop", "resume"}
 
 
 def read(name: str) -> str:

@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any, Literal
 
 from factory.agents.manager import feature_request
+from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber
 from factory.coders import get_coder
 from factory.coders.base import CoderAdapter
 from factory.config import Settings
@@ -29,7 +30,7 @@ from factory.orchestrator import FeatureOutcome, _best_effort, _start_reporter, 
 from factory.reporter import (
     _duration, _test_quality_lines, build_status, delivery_info, delivery_lines, human_input_line, write_status,
 )
-from factory.schemas import ManagerPlan, Question
+from factory.schemas import Feature, ManagerPlan, Question
 from factory.ship import ShipInput, github_repo
 from factory.state import FeatureState, RunState, load_state, save_state
 from factory.verifier import BuildResult
@@ -131,6 +132,8 @@ class _Session:
     delivered_sha: str = ""
     pushed_sha: str = ""
     resumed_with_feedback: set[str] = field(default_factory=set)
+    # feature id -> (feature, the plan it came from, the answers for that plan); change requests add to it
+    feature_plans: dict[str, tuple[Feature, ManagerPlan, dict[str, str]]] = field(default_factory=dict)
 
 
 # ---- run_problem / resume_run ----
@@ -344,11 +347,14 @@ def _run_features(s: _Session) -> None:
     )
     if s.rules.strip():
         s.coder.read_files = [s.paths.rules]  # Aider passes these as --read
-    by_id = {f.id: f for f in plan.features}
-    total = len(state.features)
+    s.feature_plans = {f.id: (f, plan, s.answers) for f in plan.features}
+    for _name, change_plan in planned_changes(s.paths.run_dir):  # a resumed run keeps its earlier change requests
+        s.feature_plans.update({f.id: (f, change_plan, {}) for f in change_plan.features})
 
     def attempt(index: int, fs: FeatureState, retry_feedback: str | None) -> None:
-        request = feature_request(by_id[fs.id], plan, s.answers)
+        feature, from_plan, answers = s.feature_plans[fs.id]
+        request = feature_request(feature, from_plan, answers)
+        total = len(state.features)
         log.log(AGENT, "feature_start", index=index, total=total, id=fs.id, title=fs.title)
         before = fs.status
         fs.status, fs.attempts = "running", fs.attempts + 1
@@ -393,9 +399,16 @@ def _run_features(s: _Session) -> None:
         log.log(AGENT, "budget_exceeded", where=where, run_budget_s=settings.run_budget_s)
         return True
 
-    for index, fs in enumerate(state.features, 1):
-        if fs.status == "done":
-            continue
+    # one pass over the features; change requests are taken before each feature and once more at the end, and the
+    # features they add join this same pass
+    tried: set[str] = set()
+    while True:
+        _take_changes(s)
+        todo = [(i, f) for i, f in enumerate(state.features, 1) if f.status != "done" and f.id not in tried]
+        if not todo:
+            break
+        index, fs = todo[0]
+        tried.add(fs.id)
         if out_of_budget(f"before {fs.id}"):
             break
         feedback = fs.summary or None  # only set when a resumed run meets a feature that already had an attempt
@@ -414,6 +427,39 @@ def _run_features(s: _Session) -> None:
     # a resumed run may have crashed between a feature's state save and its delivery
     _deliver(s)
     _retry_push(s)
+
+
+def _take_changes(s: _Session) -> int:
+    """Plan every change request queued since the last look; their features are appended to the run. Returns how many
+    features were added. A Manager failure marks that request failed and the run goes on."""
+    added = 0
+    for path in pending_changes(s.paths.run_dir):
+        name = path.stem
+        try:
+            text = path.read_text(encoding="utf-8")
+        except OSError:
+            continue  # being written: the next look picks it up
+        first_line = (text.strip().splitlines() or [""])[0][:200]
+        s.log.log(AGENT, "change_request", name=name, chars=len(text), first_line=first_line)
+        known = [(f.id, f.title, f.status) for f in s.state.features]
+        try:
+            plan = s.hooks.make_features(change_problem(s.problem, text, known), s.context, s.rules, s.llm,
+                                         s.settings.json_retries, s.settings.max_features)
+            plan = renumber(plan, next_number([f.id for f in s.state.features]), [f.id for f in s.state.features])
+        except Exception as exc:
+            error = redact_url(f"{type(exc).__name__}: {exc}")[:500]
+            _best_effort(s.log, "change", write_atomic, path.with_suffix(".error"), error + "\n")
+            s.log.log(AGENT, "change_request_failed", name=name, error=error)
+            continue
+        write_atomic(path.with_suffix(".plan.json"), plan.model_dump_json(indent=2))
+        s.feature_plans.update({f.id: (f, plan, {}) for f in plan.features})
+        s.state.features.extend(FeatureState(id=f.id, title=f.title) for f in plan.features)
+        save_state(s.paths.run_dir, s.state)
+        s.log.log(AGENT, "change_request_planned", name=name, summary=plan.summary[:300],
+                  features=[{"id": f.id, "title": f.title} for f in plan.features],
+                  assumed=[q.default_assumption for q in plan.questions][:5])
+        added += len(plan.features)
+    return added
 
 
 def _deliver(s: _Session) -> None:
@@ -648,6 +694,7 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
     lines += [*warnings, *([""] if warnings else [])]
 
     lines += _questions_section(paths)
+    lines += _changes_section(events)
     known = (baseline or {}).get("known_failing") or []
     lines += ["## Known-failing baseline tests", "", *([f"- {t}" for t in known] or ["None."]), ""]
     lines += _secrets_section(events)
@@ -680,6 +727,21 @@ def _questions_section(paths: RunPaths) -> list[str]:
         else:
             lines.append(f"- {q.id}: {q.question} assumed: {answers.get(q.id, q.default_assumption)}")
     return [*lines, *([] if plan.questions else ["None."]), ""]
+
+
+def _changes_section(events: list[dict]) -> list[str]:
+    """Change requests received during the run and the features each one added (empty when there were none)."""
+    lines = []
+    for e in events:
+        when = datetime.fromtimestamp(e.get("ts", 0)).strftime("%H:%M") if e.get("ts") else "?"
+        if e.get("kind") == "change_request":
+            lines.append(f"- {when} received {e.get('name')}: {e.get('first_line', '')}")
+        elif e.get("kind") == "change_request_planned":
+            added = ", ".join(f"{f.get('id')} {f.get('title')}" for f in e.get("features") or [])
+            lines.append(f"- {when} planned {e.get('name')}: added {added or 'no feature'}")
+        elif e.get("kind") == "change_request_failed":
+            lines.append(f"- {when} FAILED to plan {e.get('name')}: {e.get('error', '')}")
+    return ["## Change requests", "", *lines, ""] if lines else []
 
 
 def _secrets_section(events: list[dict]) -> list[str]:

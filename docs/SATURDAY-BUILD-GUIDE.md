@@ -6,6 +6,21 @@
 
 Rules of the day (from the organisers' deck): free or open models only at run time (no Claude); after the reveal nobody edits code, but you may watch, restart and answer the factory's questions; every run must leave commits, logs and cost.
 
+**The organisers' agenda (sent 11 Dec).** It replaces every time further down this guide.
+
+| Time | What happens | What we do |
+|---|---|---|
+| 9:30 | Check in, set up | Mac on, proxy and control screen started. Ask whether bringing a factory built beforehand is fine. |
+| 10:00 | Kickoff: guidelines, reporting protocol, code standards, model access | Write down the reporting format, the standards and the model details (NOTES questions 2 and 3). |
+| 10:30 to 2:30 | Build window; checkpoints at 11:30, 12:30 and 2:00; working lunch at 1:00 | Adapt, do not rebuild: models into `litellm.yaml` and the model check, standards into `rules/`, the status report to their protocol, a dry run. Have the dry-run results and the control screen ready at each checkpoint. |
+| 2:30 | Problem revealed. Fork the repo, start the factory, hands off | "At reveal" below. |
+| 3:30 | Change request lands mid-run | "At 3:30: the change request" below. |
+| 4:30 | Factories stop, submissions close | Delivery checked by 4:20 (step 8 below). |
+| 4:30 to 5:15 | Judges verify every run, shortlist 5 | Stay by the Mac; open the report and the PR for them. |
+| 5:30 | Finals, 4 minutes per team | The pitch, with the backup recording ready. |
+
+Also from the organisers: teams of 1 to 3 (with 3, at least 2 on site); after the run starts only the free open models they share (no Claude or GPT); no touching the code after the reveal; no client code or data. Bring laptops, chargers, tools installed and **a backup recording of the demo**.
+
 ### Kickoff checklist (do before the reveal; most of it before Saturday)
 
 Do these in order. Each has a check.
@@ -20,25 +35,29 @@ Do these in order. Each has a check.
 5. **Drop the organisers' rules into `rules/`** as markdown (see [rules/README.md](../rules/README.md)). Check: the files are there; they are read at the start of each run into `RULES.md` in the run folder.
 6. **Set `factory.toml`:**
    - `team_name`: the team name for the status report.
-   - `run_budget_s`: seconds from the planned start to a few minutes before the 3:30 freeze (for 3 hours: 10800). A feature stops at `feature_budget_s` (2400 by default) or when the run budget ends, whichever comes first. A resume starts a fresh, full `run_budget_s`, so lower it in `factory.toml` before resuming close to the freeze.
+   - `run_budget_s`: seconds from the start to about 10 minutes before the 4:30 stop. It is already `6600` (1 h 50 min: start at 2:30, end about 4:20); if the run starts late, lower it by the delay. A feature stops at `feature_budget_s` (2400 by default) or when the run budget ends, whichever comes first. A resume starts a fresh, full `run_budget_s`, so lower it in `factory.toml` before resuming (for example at 3:50: 1800).
    - `prices_per_mtok` (optional): USD per 1M tokens per alias. Without it the status shows `$0.00` cost, tokens are still counted.
    - `status_export_path`: where the organisers want the status file. Leave it unset until you know (open question 3 in section 7). The status is always written to the run folder and to `latest-status.md` in the runs folder anyway.
    - Leave `push = false` unless the organisers collect code from a git URL (open question 9). Push works only when the repo was given as a URL; with a local path nothing is pushed.
 7. **Dry run on the evals.** With the proxy up: `uv run factory setup` (prepares `workspace/tinydb` and `workspace/ts-shop`), then
    `uv run factory eval --only 11-ts-shipping 01-pluck`.
    `11-ts-shipping` is the TypeScript repo (Jest), `01-pluck` the TinyDB (pytest) one. Pass: both rows `full_green` and all hidden tests passing in the table `evals-<timestamp>.md` in the runs folder. Expect 10 to 25 minutes each on slow free models. If time allows also run `05-multi-feature` (three features on TinyDB: proves the feature loop and resume). Do not start the dry run later than an hour before the reveal.
-8. **Try the control screen once.** `uv run factory ui`, open http://127.0.0.1:8765/, start a small run, wait until the Features list has appeared on the run page, press Stop (it asks you to confirm: **Yes, stop**), then press Resume. Resume refuses a run that was stopped before the Manager split the problem, so do not stop earlier. Everyone who may operate the factory should have done this once.
+8. **Backup recording (before Saturday).** Screen-record one whole run on the control screen (New run, Features, a question answered, a change request sent, the report and the PR). Keep it under 4 minutes after editing, on the laptop and on a USB stick. It is the fallback for the finals if a live run misbehaves.
+9. **Try the control screen once.** `uv run factory ui`, open http://127.0.0.1:8765/, start a small run, wait until the Features list has appeared on the run page, press Stop (it asks you to confirm: **Yes, stop**), then press Resume. Resume refuses a run that was stopped before the Manager split the problem, so do not stop earlier. Everyone who may operate the factory should have done this once.
 
 ### At reveal
 
 1. Save the problem statement to a file (for example `problem.md`) or keep it ready to paste. Get the repo URL or path and the ref from the organisers. Ask the open questions in `NOTES-for-saturday.md` if they are still open.
+   - **Fork the repo** on GitHub with the team's account and give the factory **the fork's URL**, never the organisers' repo. The PR, merge and deploy then all happen on the fork.
+   - **Turn on Actions in the fork:** a new fork has GitHub Actions off. Open the fork's **Actions** tab and press the button that enables workflows. Without that the repo's CI never runs on our PR (the checks show "none") and Deploy cannot start their workflow.
 2. Start the run: on the **New run** page paste the problem, the repo, the ref; leave Stack on `auto` and Test command empty unless you already know them; leave **Push** unticked unless the organisers collect from a URL (it pushes only if the repo is a URL). With Push on, the factory also opens a pull request with the report as its description and posts its review as a comment. Tick **Merge when checks pass** and **Deploy after merge** only if the organisers said yes (NOTES question 7); unticked, the run stops at the PR. With a local path and a ref, the factory checks out that ref in your repo (detached HEAD) and needs a clean working tree. Press **Start run**. Or from the shell:
    `uv run factory run --problem problem.md --repo <url-or-path> --ref <ref>`
 3. **Hands off the code from now on.** Allowed: watching, answering questions, Stop and Resume, restarting. Not allowed: editing the target repo, its tests, or the factory's code or prompts. **Not confirmed, ask the organisers first:** changing a setting such as a budget or a model in `litellm.yaml`. Until NOTES question 4 is answered, default to watch, restart and answer only.
 4. **Watch the first 5 minutes.** The station should move through understand (analyst, then Manager), then plan, test, build, verify, review. The baseline test run in the first minutes is where an unknown stack shows up: if the screen asks for the test command, answer it (see "When stuck").
 5. **Answer the Manager's questions** on the run page. Only `blocking` questions pause the run, for at most `question_timeout_s` (2 minutes); the others use their defaults immediately. A blank or missing answer means the Manager's default assumption is used; the report says which ones were assumed. The run id is shown at the top of the run page (for a screen-started run: start time plus a slug of the problem's first line).
-6. **Leave a trail.** The factory records commits, `events.jsonl`, `report.md` and `status.md` by itself. You add one line per intervention to a shared file: time, what you did, why. Do not delete run folders.
-7. **Before the 3:30 freeze:** open the report (**Open report**). Note the final sha and branch `factory/<run id>`. Confirm the code is where the organisers will look: the run copy, the local branch in the repo you gave, and the pushed branch (URL repos only, and only if push was on). If you must resume now, lower `run_budget_s` first. With Push on, also check the PR link and the Delivery lines (build, PR, checks, merge, deploy) at the top of the report and on the run page. If they want something else (a zip), that is a small step to add now.
+6. **At 3:30: the change request.** Do not stop the run. Paste the change into the **Change request** box on the run page and press **Send change** (or save it to a file and run `uv run factory change <run id> change.md`). When the feature being built now ends, the Manager plans only the work the change needs and adds it as new features (numbered after the existing ones); they show up in the Features list, are built in the same run and land on the same branch and PR. Its questions are not asked: their default assumptions are used and listed. The report gets a "Change requests" section with the time and the features added. If the run had already finished or was stopped, send the change and press **Resume**: Resume picks it up. Known limit: the factory keeps every earlier test passing, so a change that reverses behaviour a finished feature already tested cannot go green; that feature ends `partial` or `failed` and the report says why.
+7. **Leave a trail.** The factory records commits, `events.jsonl`, `report.md` and `status.md` by itself. You add one line per intervention to a shared file: time, what you did, why. Do not delete run folders.
+8. **By 4:20, before the 4:30 stop:** open the report (**Open report**). Note the final sha and branch `factory/<run id>`. Confirm the code is where the organisers will look: the run copy, the local branch in the repo you gave, and the pushed branch (URL repos only, and only if push was on). If you must resume now, lower `run_budget_s` first. With Push on, also check the PR link and the Delivery lines (build, PR, checks, merge, deploy) at the top of the report and on the run page. If they want something else (a zip), that is a small step to add now.
 
 ### When stuck
 
@@ -48,7 +67,7 @@ Do these in order. Each has a check.
 | The run ends `stack_unknown` with questions off (`--no-questions`, or "Skip questions" ticked) | With questions off the factory cannot ask for the test command, so an undetectable stack ends the run. Start a new run with `--stack <profile>` and/or `--test-cmd "<cmd with {junit}>"`. |
 | The screen asks for a test command, or the run ends `stack_unknown` | Give the command that runs the tests and writes a JUnit XML file, with `{junit}` where the report path goes. If the run already ended, start a new run with the override, for example `uv run factory run --problem problem.md --repo <url> --stack node-vitest --test-cmd "npx vitest run --reporter=junit --outputFile={junit}"`. Commands for each runner are in 3.12 (table A). |
 | Wrong stack detected | Start a new run with `--stack <profile>`. Profiles: `python-pytest`, `node-jest`, `node-vitest`, `java-maven`, `java-gradle`, `go`, `dotnet`, `rust-cargo`, `ruby-rspec`. |
-| No new events for 10+ minutes, or `stuck on: rate limited` | Look at the proxy terminal and `curl` the health URL. Fix or restart the proxy. Then **Stop** and **Resume** (or `uv run factory resume <run id>`). Resume goes back to the last green commit, keeps the finished features and keeps the run's overrides (`--push`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`); it starts a fresh, full `run_budget_s` and reads `factory.toml` again, so near the freeze lower `run_budget_s` first. |
+| No new events for 10+ minutes, or `stuck on: rate limited` | Look at the proxy terminal and `curl` the health URL. Fix or restart the proxy. Then **Stop** and **Resume** (or `uv run factory resume <run id>`). Resume goes back to the last green commit, keeps the finished features and keeps the run's overrides (`--push`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`); it starts a fresh, full `run_budget_s` and reads `factory.toml` again, so near the 4:30 stop lower `run_budget_s` first. |
 | A feature is `failed` | Leave it. The factory goes on with the next feature and retries failed ones once at the end if budget remains. |
 | The run stopped before the Manager finished (Resume refuses) | Start a new run; there is nothing to continue. |
 | Coder keeps failing or timing out | Check the `coder` alias in `litellm.yaml` (model name, quota). As a last resort start a new run with `--coder openhands` or `--coder aider`. |
@@ -196,7 +215,7 @@ Other differences, all checked by reading:
 
 ---
 
-AIFwd Buildathon, Saturday 12 Dec 2026. Team of 3. Build window 10:30-3:30, code freeze 3:30 pm. The factory runs on a teammate's Mac (Aider by default, OpenHands optional) on the event's open models.
+AIFwd Buildathon, Saturday 12 Dec 2026. Team of 3. (Trial plan: the times in this part are out of date; the organisers' agenda at the top of this guide is the real one.) The factory runs on a teammate's Mac (Aider by default, OpenHands optional) on the event's open models.
 
 **The trial guide starts here.** Section 5 (Mac checklist) still applies to the machine setup. The OpenHands smoke test there decides whether OpenHands or Aider is the coder; v2 defaults to Aider.
 

@@ -78,6 +78,7 @@ uv run factory run --problem FILE [--repo URL_OR_PATH] [--ref REF] [--stack NAME
                    [--test-cmd "CMD"] [--coder openhands|aider] [--push]
                    [--merge] [--deploy] [--no-questions] [--run-id NAME] [--team NAME]
 uv run factory resume RUN_ID
+uv run factory change RUN_ID FILE
 uv run factory eval [--only STEM ...]
 ```
 
@@ -92,6 +93,7 @@ uv run factory eval [--only STEM ...]
 | `--deploy` | Run the repo's deploy workflow after the merge (off by default). Needs `--merge`. |
 | `--no-questions` | Do not wait for answers; use the Manager's assumptions. |
 | `--team` | Team name in the status report (default: `team_name` in `factory.toml`). |
+| `change` | Sends a change request (a text or markdown file) to a run. The run plans it between features and builds it as extra features on the same branch; a stopped run picks it up on `resume`. The run page has the same thing as the **Change request** box. |
 | `eval` | Runs the requests in `evals/requests/` and scores them with the hidden tests. Stems: `01-pluck`, `02-between-query`, `03-search-limit`, `04-read-only`, `05-multi-feature`, `11-ts-shipping`, `12-ts-cart-merge`. |
 
 `--coder`, `--stack`, `--test-cmd`, `--push`, `--merge`, `--deploy`, `--no-questions` and `--team` apply to that run only; `factory.toml` is not changed.
@@ -143,7 +145,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | Setting | Default | Meaning |
 |---|---|---|
 | `team_name` | `ai-factory` | Name in the status report |
-| `run_budget_s` | 10800 | Whole run, wall clock |
+| `run_budget_s` | 6600 | Whole run, wall clock (1 h 50 min: the event's 2:30 to 4:30 window, less 10 minutes) |
 | `feature_budget_s` | 2400 | One feature |
 | `status_interval_s` | 180 | How often `status.md` is rewritten |
 | `status_export_path` | unset | Also copy the status here |

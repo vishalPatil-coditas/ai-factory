@@ -91,7 +91,7 @@ def test_prices_per_mtok_loads_from_toml(tmp_path):
 def test_factory_toml_v2_values():
     s = load_settings(Path(__file__).resolve().parent.parent / "factory.toml")
     assert (s.stack, s.team_name, s.status_interval_s) == ("auto", "ai-factory", 180)
-    assert (s.run_budget_s, s.feature_budget_s) == (10800, 2400)
+    assert (s.run_budget_s, s.feature_budget_s) == (6600, 2400)  # the event's 2:30-4:30 window, less 10 minutes
     assert s.test_cmd == []
 
 

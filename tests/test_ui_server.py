@@ -266,6 +266,18 @@ def test_post_answers_saved(env, monkeypatch):
     assert call_json(env.base, "/api/runs/nope/answers", "POST", {"q1": "x"})[0] == 404
 
 
+def test_post_change_queues_it_and_the_run_lists_it(env):
+    make_run(env.settings, "r1", {})
+    code, data = call_json(env.base, "/api/runs/r1/change", "POST", {"text": "Add a discount code.\nDetails."})
+    assert code == 201 and data["name"].startswith("cr-") and data["running"] is False
+    code, run = call_json(env.base, "/api/runs/r1")
+    assert run["changes"] == [{"name": data["name"], "state": "waiting", "first_line": "Add a discount code."}]
+    assert call_json(env.base, "/api/runs/r1/change", "POST", {"text": "  "})[0] == 400
+    assert call_json(env.base, "/api/runs/r1/change", "POST", {"text": 5})[0] == 400
+    assert call_json(env.base, "/api/runs/r1/change", "POST", {"text": "x", "extra": 1})[0] == 400
+    assert call_json(env.base, "/api/runs/nope/change", "POST", {"text": "x"})[0] == 404
+
+
 def test_events_after_paging(env):
     events = [{"ts": float(i), "agent": "a", "kind": f"k{i}"} for i in range(250)]
     make_run(env.settings, "r1", events=events)

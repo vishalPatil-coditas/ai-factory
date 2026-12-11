@@ -22,6 +22,7 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from factory.changes import list_changes, submit_change
 from factory.coders.base import child_env
 from factory.config import Settings
 from factory.events import RunLog
@@ -525,6 +526,7 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
                         status = {}
                     status["questions"] = _read_json(run_dir / "questions.json", status.get("questions", []))
                     status["answers"] = _read_json(run_dir / "answers.json", {})
+                    status["changes"] = list_changes(run_dir)
                     self._json(status)
                     return
                 if rest == ["events"]:
@@ -536,6 +538,9 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
             elif method == "POST" and len(rest) == 1:
                 if rest[0] == "answers":
                     self._answers(run_dir)
+                    return
+                if rest[0] == "change":
+                    self._change(run_id, run_dir)
                     return
                 if rest[0] == "resume":
                     try:
@@ -558,6 +563,18 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
             events = RunLog(run_dir / "events.jsonl").read()
             page = events[after:after + EVENTS_PAGE]
             self._json({"events": page, "next": after + len(page)})
+
+        def _change(self, run_id: str, run_dir: Path) -> None:
+            data = self._body()
+            text = data.get("text")
+            if set(data) != {"text"} or not isinstance(text, str):
+                raise _HttpError(400, "send {\"text\": \"<the change request>\"}")
+            try:
+                name = submit_change(run_dir, text)
+            except ValueError as exc:
+                raise _HttpError(400, str(exc)) from None
+            current = manager.active()
+            self._json({"name": name, "running": bool(current and current["run_id"] == run_id)}, 201)
 
         def _answers(self, run_dir: Path) -> None:
             data = self._body()
