@@ -90,8 +90,9 @@ def write_tests(
         test_cmd=" ".join(profile.test_cmd),
         hints=profile.test_writer_hints,
         example=example or "(the repository has no test file yet)",
-        plan=plan.model_dump_json(indent=2, exclude={"contract"}),
+        plan=plan.model_dump_json(indent=2, exclude={"contract", "acceptance_criteria"}),
         contract=prompts.bullets(plan.contract),
+        criteria=numbered_criteria(plan),
         context=context,
         feedback=(
             f"\nPrevious attempt failed with this output. Fix the tests so this does not recur:\n{feedback}\n"
@@ -118,6 +119,11 @@ def write_tests(
         return written
 
     return WrittenTests(visible=write(result.files), holdout=write(result.holdout_files))
+
+
+def numbered_criteria(plan: Plan) -> str:
+    """The plan's acceptance criteria as "AC1. ..." lines; the tags the ledger matches tests on (factory/ledger.py)."""
+    return "\n".join(f"AC{i}. {c}" for i, c in enumerate(plan.acceptance_criteria, 1))
 
 
 def remove_tests(paths: list[Path]) -> None:
@@ -178,8 +184,9 @@ def revise_tests(
         stack=profile.name,
         test_cmd=" ".join(profile.test_cmd),
         hints=profile.test_writer_hints,
-        plan=plan.model_dump_json(indent=2, exclude={"contract"}),
+        plan=plan.model_dump_json(indent=2, exclude={"contract", "acceptance_criteria"}),
         contract=prompts.bullets(plan.contract),
+        criteria=numbered_criteria(plan),
         context=context,
         tests=current,
         failures=failures,

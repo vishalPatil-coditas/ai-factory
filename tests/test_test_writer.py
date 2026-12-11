@@ -331,3 +331,18 @@ def test_test_writer_prompts_show_the_contract_once(mini_repo: Path):
     llm = FakeLLM({"test_writer": [revision("tests/test_factory_feature.py")]})
     revise_tests(plan, "CTX", mini_repo, llm, files, "FAIL", "DIFF", retries=1, profile=PY)
     assert "Fixed contract (use these names exactly):\n- subtract(a, b) -> int" in llm.prompts[0][1]
+
+
+def test_test_writer_prompts_number_the_criteria_for_ac_tags(mini_repo: Path):
+    plan = PLAN.model_copy(update={"acceptance_criteria": ["subtract(5, 3) returns 2", "subtract(0, 0) returns 0"]})
+    llm = FakeLLM({"test_writer": [reply("tests/test_factory_tags.py")]})
+    write_tests(plan, "CTX", mini_repo, llm, feedback=None, retries=1, profile=PY, example="")
+    prompt = llm.prompts[0][1]
+    assert "AC1. subtract(5, 3) returns 2\nAC2. subtract(0, 0) returns 0" in prompt
+    assert "test_ac2_" in prompt and "AC tag" in prompt
+    assert '"acceptance_criteria"' not in prompt.split("Respond with JSON")[0]  # listed once, numbered
+
+    files = _owned(mini_repo)
+    llm = FakeLLM({"test_writer": [revision("tests/test_factory_feature.py")]})
+    revise_tests(plan, "CTX", mini_repo, llm, files, "FAIL", "DIFF", retries=1, profile=PY)
+    assert "AC2. subtract(0, 0) returns 0" in llm.prompts[0][1] and "AC tag" in llm.prompts[0][1]

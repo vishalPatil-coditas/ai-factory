@@ -4,8 +4,9 @@ The ledger is built deterministically from run data only: features.json and the 
 acceptance criteria), plans/<id>.json (the Planner's criteria and summary), the JUnit reports under junit/<id>/ (test
 ids and whether they pass), git (the feature's commits), state.json and the run log (gates). It maps
 requirement/feature -> acceptance criterion -> test ids -> commit, then the gate results per feature (right-reason,
-hold-out, secrets, standards, security, reviewer) and the build. A test is matched to the criterion that shares the
-most words with its name; the ledger says so, and lists tests no criterion matched.
+hold-out, secrets, standards, security, reviewer) and the build. A test is matched to the criterion its AC tag
+names, else to the one that shares the most words with its name; the ledger says so, and lists tests no criterion
+matched.
 
 `pr_body` puts one short model-written "What changed and why" paragraph (the `cheap` alias, prompts/pr_summary.md,
 given only the ledger and the plan summaries) at the top, labelled as model-written, then the ledger, the gate results
@@ -116,12 +117,28 @@ def _words(text: str) -> set[str]:
     return {w for w in re.split(r"[^a-z0-9]+", text.lower()) if len(w) >= 3 and w not in _STOP}
 
 
+_AC_TAG = re.compile(r"(?<![a-z0-9])ac[ _-]?(\d+)(?![0-9])")
+
+
+def ac_tag(test_id: str) -> int | None:
+    """The criterion number a test's name is tagged with ("AC2: ...", test_ac2_..., ac2Foo, TestAC2Foo), or None."""
+    name = test_id.split("::", 1)[-1]
+    name = re.sub(r"([a-z0-9])([A-Z])", r"\1 \2", re.sub(r"([A-Z]+)([A-Z][a-z])", r"\1 \2", name))
+    found = _AC_TAG.search(name.lower())
+    return int(found.group(1)) if found else None
+
+
 def match_tests(criteria: list[str], tests: list[tuple[str, bool]]) -> tuple[list[CriterionRow], list]:
-    """Each test goes to the criterion sharing the most words with its name (first on a tie); none shared: unmatched."""
+    """Each test goes to the criterion its AC tag names (the Test Writer numbers them AC1.. in the plan's order);
+    an untagged test goes to the criterion sharing the most words with its name (first on a tie); else unmatched."""
     rows = [CriterionRow(c) for c in criteria]
     words = [_words(c) for c in criteria]
     unmatched = []
     for test_id, ok in tests:
+        tag = ac_tag(test_id)
+        if tag is not None and 1 <= tag <= len(rows):
+            rows[tag - 1].tests.append((test_id, ok))
+            continue
         name = _words(test_id.split("::", 1)[-1])
         scores = [len(name & w) for w in words]
         best = max(scores, default=0)
@@ -173,6 +190,23 @@ def feature_gates(fs, events: list[dict]) -> dict[str, str]:
     }
 
 
+def _same(text: str) -> str:
+    return " ".join(re.sub(r"[`'\".,;:]", " ", text).lower().split())
+
+
+def criteria_for(spec: Feature | None, plan: dict) -> list[str]:
+    """The plan's criteria in their order (the AC numbers the tests carry), then any Manager criterion the plan
+    dropped, marked as such; the same criterion worded twice (backticks, end punctuation) is listed once."""
+    planned = [c for c in plan.get("acceptance_criteria") or [] if isinstance(c, str)]
+    seen = {_same(c) for c in planned}
+    dropped = []
+    for c in (spec.acceptance_criteria if spec else []):
+        if _same(c) not in seen:
+            seen.add(_same(c))
+            dropped.append(c if not planned else f"{c} (not in the plan)")
+    return planned + dropped
+
+
 def build_ledger(run_dir: Path, state, events: list[dict]) -> list[FeatureLedger]:
     run_dir = Path(run_dir)
     specs = _feature_specs(run_dir)
@@ -183,8 +217,7 @@ def build_ledger(run_dir: Path, state, events: list[dict]) -> list[FeatureLedger
     for fs in state.features:
         spec = specs.get(fs.id)
         plan = _plan(run_dir, fs.id)
-        criteria = list(spec.acceptance_criteria) if spec else []
-        criteria += [c for c in plan.get("acceptance_criteria") or [] if isinstance(c, str) and c not in criteria]
+        criteria = criteria_for(spec, plan)
         rows, unmatched = match_tests(criteria, feature_tests(run_dir, fs.id))
         requirement = " ".join((spec.description if spec else fs.title).split())
         out.append(FeatureLedger(
@@ -210,6 +243,10 @@ def _cell(text: object) -> str:
     return str(text).replace("|", "\\|").replace("\n", " ")
 
 
+def _numbered(i: int, criterion: str) -> str:
+    return criterion if criterion.endswith("(not in the plan)") else f"AC{i}. {criterion}"
+
+
 def _tests_cell(tests: list[tuple[str, bool]]) -> str:
     if not tests:
         return "-"
@@ -224,7 +261,7 @@ def _feature_block(f: FeatureLedger) -> str:
              f"Commit: {commit}" + (f" ({len(f.commits)} commit(s): {', '.join(c.split(' ', 1)[0] for c in f.commits)})"
                                     if f.commits else ""), "",
              "| Acceptance criterion | Tests |", "|---|---|"]
-    lines += [f"| {_cell(r.criterion)} | {_tests_cell(r.tests)} |" for r in f.rows]
+    lines += [f"| {_cell(_numbered(i, r.criterion))} | {_tests_cell(r.tests)} |" for i, r in enumerate(f.rows, 1)]
     if f.unmatched:
         lines.append(f"| (no criterion matched by name) | {_tests_cell(f.unmatched)} |")
     if not f.rows and not f.unmatched:
@@ -236,7 +273,8 @@ def _feature_block(f: FeatureLedger) -> str:
 
 
 LEDGER_INTRO = ("Built from the run data (features, plans, JUnit reports, git, the run log); no model wrote it. "
-                "A test sits under the criterion that shares the most words with its name.")
+                "A test sits under the criterion its AC tag names (ACn = the plan's n-th criterion); an untagged test "
+                "sits under the criterion that shares the most words with its name.")
 
 
 def render_ledger(ledger: list[FeatureLedger], max_chars: int | None = None) -> str:

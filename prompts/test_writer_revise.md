@@ -6,6 +6,9 @@ Repository context:
 Plan:
 {plan}
 
+Acceptance criteria, numbered (tag each test with its number):
+{criteria}
+
 Fixed contract (use these names exactly):
 {contract}
 
@@ -33,6 +36,7 @@ Rules:
 - Do not weaken a test just to make it pass: never delete the assertion that checks the required behaviour, and never replace it with something trivially true.
 - Return EVERY one of your current test files, each exactly once, with the same path and the FULL new contents, in "files". Do not add files, do not return "holdout_files" (leave it out or empty) and do not touch any other file.
 - Keep the earlier rules: no network, no sleeping, deterministic tests, temporary directories for files.
+- Keep each test's AC tag at the start of its name (add the right tag if one is missing).
 
 Before you answer, check:
 1. Every one of your current test files is returned once, with its full contents.

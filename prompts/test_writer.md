@@ -9,6 +9,9 @@ Example of an existing test file in this repo (copy its style, imports and layou
 Plan:
 {plan}
 
+Acceptance criteria, numbered (tag each test with its number):
+{criteria}
+
 Fixed contract (use these names exactly):
 {contract}
 
@@ -27,6 +30,7 @@ Rules:
 - Write one or more visible test files in "files". Also write exactly one hold-out file in "holdout_files": a separate test file with edge cases and error cases for the SAME acceptance criteria (empty input, boundaries, invalid input, repeated calls). The Coder will never see the hold-out file, so it must test the criteria and nothing beyond them. The hold-out file name must contain "holdout" as well as "factory" (for example factory_cart_holdout.test.ts, test_factory_cart_holdout.py).
 - Tests must be deterministic: no network, no sleeping, no reliance on the current time or on test order. Use temporary directories for files.
 - Keep tests small and focused: one behaviour per test, with clear names.
+- Start every test's name with the tag of the acceptance criterion it checks: "AC2: free shipping from 5000 cents" in a test title, or test_ac2_free_shipping_from_5000 / ac2FreeShippingFrom5000 / TestAC2FreeShipping where names cannot hold spaces. One tag per test, using the numbers listed above. The factory uses the tag to show which test checks which criterion.
 - Every test must fail ONLY because the feature is missing. Set up fixtures and call existing code exactly as the repository context and the example test do (check argument types, for example whether an API wants a class or an instance), so that before the feature exists a test fails because a symbol or behaviour is missing, never because of an error in the test's own setup.
 - Do not modify or duplicate existing tests, and do not touch test runner configuration.
 
@@ -35,6 +39,7 @@ Before you answer, check:
 2. Imports match the example test (public entry point).
 3. No exact error message or status code that the problem or criteria do not state.
 4. Exactly one hold-out file, with "factory" and "holdout" in its name.
+5. Every test name starts with its AC tag (visible and hold-out tests).
 
 Respond with JSON matching this schema:
 {schema}
