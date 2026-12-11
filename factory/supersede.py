@@ -35,12 +35,14 @@ from factory.fsutil import write_atomic
 from factory.schemas import Feature, ManagerPlan
 from factory.stacks import StackProfile, count_test_decls, is_test_path
 from factory.verifier import parse_junit_files, run_tests
-from factory.workspace import _git, commit_all, head, reset_hard
+from factory.workspace import _git, commit_all, commit_paths, head, reset_hard
 
 AGENT = "change_impact"
 INITIAL = "problem"  # the name the initial problem statement is assessed under
 MAX_IDS_IN_PROMPT = 400
 MAX_CHANGE_CHARS = 12_000
+MAX_TEST_CODE_CHARS = 3_000  # one old test's declaration shown to the in-loop check
+MAX_FAILURE_CHARS = 800  # its failure message
 
 
 class ChangeImpact(BaseModel):
@@ -516,3 +518,96 @@ def assess(inp: ImpactInput) -> ImpactOutcome:
     record.update(retired=retirement.retired, sha=sha, feature=target)
     write_atomic(inp.marker, json.dumps(record, indent=2))
     return ImpactOutcome(plan, sha, retirement.retired, target)
+
+
+# ---- in the fix loop: old tests that only the change breaks ----
+#
+# The check before the features sees test NAMES only. A test whose name does not say what it asserts (run
+# 20261211-215348: "AC2: each navItem has correct navigation path" also pinned the old order) is then kept, fails as
+# soon as the Coder makes the change, and every loop is reverted. When a loop's new tests all pass and only tests that
+# passed before fail, the factory shows the model those tests' code once per feature. A test it says the change
+# replaces (backed by a word-for-word quote of the problem or a change request) is retired in its own commit.
+
+def request_texts(run_dir: Path) -> str:
+    """The problem statement and every change request of the run: what an evidence quote must come from."""
+    parts = []
+    for path in [run_dir / "problem.md", *sorted((run_dir / "changes").glob("cr-*.md"))]:
+        try:
+            parts.append(path.read_text(encoding="utf-8"))
+        except OSError:
+            continue
+    return "\n\n".join(parts)
+
+
+def _declaration(rel: str, text: str, test_id: str) -> str | None:
+    """The source of the test `test_id` declares in `text`: the span `remove_declaration` would cut."""
+    rest = remove_declaration(rel, text, test_id)
+    if rest is None:
+        return None
+    start = 0
+    while start < len(rest) and text[start] == rest[start]:
+        start += 1
+    end = 0
+    while end < len(rest) - start and text[-1 - end] == rest[-1 - end]:
+        end += 1
+    return text[start:len(text) - end].strip()
+
+
+@dataclass
+class Reassessment:
+    retirement: Retirement
+    sha: str = ""  # the commit that retired them; "" when nothing was retired
+    asked: list[str] = field(default_factory=list)
+    reason: str = ""
+
+
+def reassess_regressions(repo: Path, profile: StackProfile, run_dir: Path, feature_id: str, request: str,
+                         failures: dict[str, str], known: set[str], llm, settings, log) -> Reassessment:
+    """Ask whether the change replaces what these failing old tests check; retire those it does, in one commit of
+    the test files only (the Coder's change stays uncommitted). Nothing is retired without a quote of the change."""
+    files = tracked_test_files(repo, profile)
+    texts: dict[str, str] = {}
+    shown: list[str] = []
+    blocks: list[str] = []
+    for test_id, detail in sorted(failures.items()):
+        owners = _holders(repo, test_id, files, texts)
+        if len(owners) != 1:
+            continue
+        rel = next(iter(owners))
+        code = _declaration(rel, texts.get(rel) or (repo / rel).read_text(encoding="utf-8"), test_id)
+        if not code:
+            continue
+        shown.append(test_id)
+        blocks.append(f"Test id: {test_id}\nFile: {rel}\n```\n{code[:MAX_TEST_CODE_CHARS]}\n```\n"
+                      f"Failure after the change:\n{detail[:MAX_FAILURE_CHARS]}")
+    if not shown:
+        log.log(AGENT, "tests_reassessed", feature=feature_id, asked=sorted(failures)[:30], superseded=[],
+                reason="the code of the failing tests could not be located")
+        return Reassessment(Retirement(), asked=[], reason="not located")
+    change = request_texts(run_dir) or request
+    if len(change) > MAX_CHANGE_CHARS:
+        change = change[:MAX_CHANGE_CHARS] + "\n[... truncated ...]"
+    prompt = prompts.load("reassess_tests", change=change.strip(), feature=request.strip(),
+                          tests="\n\n".join(blocks), schema=json.dumps(ChangeImpact.model_json_schema()))
+    impact = llm.complete_json("planner", [{"role": "user", "content": prompt}], ChangeImpact, agent=AGENT,
+                               retries=settings.json_retries)
+    named = [i for i in dict.fromkeys(impact.superseded_tests) if i in shown]
+    quoted = quoted_in(impact.evidence, change)
+    verdict = "modifies" if impact.kind == "modifies" and named and quoted else "kept"
+    log.log(AGENT, "tests_reassessed", feature=feature_id, asked=shown[:30], impact=impact.kind, verdict=verdict,
+            superseded=named[:30], quoted=quoted, evidence=impact.evidence[:300], reason=impact.reason[:300])
+    if verdict != "modifies":
+        return Reassessment(Retirement(), asked=shown, reason=impact.reason)
+    cap = max(0, settings.supersede_max_tests)
+    retirement = retire_tests(repo, profile, named[:cap], known)
+    if retirement.skipped:
+        log.log(AGENT, "tests_supersede_failed", name=feature_id, tests=dict(list(retirement.skipped.items())[:50]),
+                reason="not retired")
+    touched = [*retirement.files_removed, *retirement.files_edited]
+    sha = ""
+    if retirement.retired and touched:
+        sha = commit_paths(repo, touched, f"factory: {feature_id} retire tests the change replaces")
+        log.log(AGENT, "tests_superseded", name=feature_id, tests=retirement.retired, reason=impact.reason[:300],
+                criteria=[], files_removed=retirement.files_removed, files_edited=retirement.files_edited, sha=sha,
+                stage="fix_loop")
+    return Reassessment(retirement, sha, shown, impact.reason)

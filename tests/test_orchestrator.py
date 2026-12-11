@@ -1586,3 +1586,72 @@ def test_the_test_writer_sees_the_files_the_plan_changes(mini_repo, tmp_path):
     [prompt] = [text for a, text in llm.prompts if a == "test_writer"]
     calc = (mini_repo / "calc.py").read_text(encoding="utf-8")
     assert f"File: calc.py\n```\n{calc}\n```" in prompt
+
+
+# --- the fix loop's check of old tests that only the change breaks ----------------------
+
+ABS_PROBLEM = "add should return the absolute value of the sum.\n\nadd(-1, -2) must now return 3.\n"
+ABS_REQUEST = "# Feature f1: Absolute sum\n\nadd returns the absolute value of the sum\n"
+ABS_TEST = "from calc import add\n\n\ndef test_add_abs():\n    assert add(-1, -2) == 3\n"
+add_abs = write("calc.py", "def add(a, b): return abs(a + b)\n")
+add_broken = write("calc.py", "def add(a, b): return abs(a + b) + (a > 0)\n")  # new test passes; test_add breaks
+OLD_NEGATIVE = "tests.test_calc::test_add_negative"
+
+
+def reassess_reply(tests=(OLD_NEGATIVE,), kind="modifies", evidence="add(-1, -2) must now return 3") -> str:
+    return json.dumps({"kind": kind, "reason": "test_add_negative asserts the old signed sum",
+                       "superseded_tests": list(tests), "evidence": evidence if kind == "modifies" else ""})
+
+
+def abs_run(mini_repo, tmp_path, coder, impact_replies, **settings_kw):
+    llm = make_llm([APPROVED], writer=writer_reply(ABS_TEST))
+    llm.replies["change_impact"] = list(impact_replies)
+    settings = settings_for(mini_repo, tmp_path, **settings_kw)
+    fc = make_fc(mini_repo, tmp_path, llm, coder, settings=settings)
+    (fc.run_dir / "problem.md").write_text(ABS_PROBLEM, encoding="utf-8")
+    return feature(fc, request=ABS_REQUEST), fc, llm
+
+
+def test_an_old_test_the_change_replaces_is_retired_in_the_loop(mini_repo, tmp_path):
+    # run 20261211-215348: every new test passed, only an old test of the old behaviour failed, 10 loops reverted
+    out, fc, llm = abs_run(mini_repo, tmp_path, FakeCoder([add_abs]), [reassess_reply()])
+    assert out.status == "done" and out.loops == 1
+    text = (fc.repo / "tests" / "test_calc.py").read_text(encoding="utf-8")
+    assert "test_add_negative" not in text and "def test_add():" in text
+    assert "factory: f1 retire tests the change replaces" in subjects(fc.repo)
+    retired = [e for e in events(fc) if e["kind"] == "tests_superseded"]
+    assert retired and retired[0]["tests"] == [OLD_NEGATIVE] and retired[0]["stage"] == "fix_loop"
+    prompt = next(p for a, p in llm.prompts if a == "change_impact")
+    assert "assert add(-1, -2) == -3" in prompt  # the test's code, not only its name
+    assert "add(-1, -2) must now return 3" in prompt  # the problem statement, from the run folder
+    assert "revert" not in kinds(fc)
+
+
+def test_the_model_keeping_the_test_reverts_as_before_and_is_asked_once(mini_repo, tmp_path):
+    out, fc, llm = abs_run(mini_repo, tmp_path, FakeCoder([add_abs, add_abs]), [reassess_reply(kind="additive")],
+                           fix_loop_cap=2)
+    assert out.status == "failed"
+    assert [a for _, a in llm.calls].count("change_impact") == 1
+    assert "test_add_negative" in (fc.repo / "tests" / "test_calc.py").read_text(encoding="utf-8")
+    assert [e["reason"] for e in events(fc) if e["kind"] == "revert"] == ["regression", "regression"]
+
+
+def test_no_quote_of_the_change_retires_nothing(mini_repo, tmp_path):
+    out, fc, _ = abs_run(mini_repo, tmp_path, FakeCoder([add_abs]), [reassess_reply(evidence="add is now abs")],
+                         fix_loop_cap=1)
+    assert out.status == "failed" and "tests_superseded" not in kinds(fc)
+    assert [e["verdict"] for e in events(fc) if e["kind"] == "tests_reassessed"] == ["kept"]
+
+
+def test_a_retired_test_does_not_hide_another_broken_one(mini_repo, tmp_path):
+    # the model may only retire what it was shown and named: test_add still fails, so the change is reverted
+    out, fc, _ = abs_run(mini_repo, tmp_path, FakeCoder([add_broken]), [reassess_reply()], fix_loop_cap=1)
+    assert out.status == "failed"
+    assert [e["reason"] for e in events(fc) if e["kind"] == "revert"] == ["regression"]
+    asked = next(e["asked"] for e in events(fc) if e["kind"] == "tests_reassessed")
+    assert sorted(asked) == ["tests.test_calc::test_add", OLD_NEGATIVE]
+
+
+def test_the_in_loop_check_can_be_turned_off(mini_repo, tmp_path):
+    out, _, llm = abs_run(mini_repo, tmp_path, FakeCoder([add_abs]), [], fix_loop_cap=1, supersede_in_loop=False)
+    assert out.status == "failed" and ("planner", "change_impact") not in llm.calls

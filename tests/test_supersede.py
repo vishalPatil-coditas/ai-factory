@@ -362,3 +362,19 @@ def test_problem_statement_that_changes_repo_tests_retires_them_before_f1(mini_r
     assert "Replaces earlier behaviour" in (out.paths.run_dir / "features.json").read_text(encoding="utf-8")
     state = load_state(out.paths.run_dir)
     assert state.superseded[0]["name"] == "problem" and (out.paths.run_dir / "impact.json").exists()
+
+
+def test_the_in_loop_check_sees_a_node_tests_code_and_the_run_requests(tmp_path):
+    from factory.supersede import _declaration, request_texts
+    text = ('import { test } from "node:test";\n\n'
+            'test("AC1: order", () => {\n  assert.ok(true);\n});\n\n'
+            'test("AC2: each navItem has correct navigation path", () => {\n'
+            '  assert.deepEqual(items, [{ label: "Profile" }, { label: "Tasks" }]);\n});\n')
+    code = _declaration("client/test/s.test.js", text, "test::AC2: each navItem has correct navigation path")
+    assert code.startswith('test("AC2: each navItem') and code.endswith("});")
+    assert 'label: "Profile"' in code and "AC1" not in code
+    run_dir = tmp_path / "run"
+    (run_dir / "changes").mkdir(parents=True)
+    (run_dir / "problem.md").write_text("Swap the links.", encoding="utf-8")
+    (run_dir / "changes" / "cr-001.md").write_text("Also rename Tasks.", encoding="utf-8")
+    assert request_texts(run_dir) == "Swap the links.\n\nAlso rename Tasks."

@@ -41,6 +41,7 @@ from factory.stacks import (
     is_artifact,
     is_protected_path,
 )
+from factory.supersede import reassess_regressions
 from factory.verifier import (
     TestResult,
     _clean_text,
@@ -425,6 +426,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
     checkpoint_result: TestResult | None = None  # the verify result of the tree the checkpoint commit holds
     dropped: list[str] = []  # partial: factory test files removed before the final commit
     dropped_names: list[str] = []
+    retired_ids: set[str] = set()  # old tests the fix loop retired: the change replaces what they check
 
     def outcome(status: FeatureStatus, summary: str) -> FeatureOutcome:
         return FeatureOutcome(feature_id, status, start_sha, head(repo), loops, checkpoint_new, new_total,
@@ -583,6 +585,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         standards_waived: set[str] = set()
         waiver_note = ""
         revision_done = False  # the single mid-run test revision has been used (accepted or rejected)
+        reassessed = False  # the single in-loop check of old tests that only the change breaks has been used
         rejections = 0
         provider_errors = 0  # Coder calls in a row stopped by a model-provider error
         security = SecurityGate(settings, log) if settings.security_check else None
@@ -608,7 +611,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             revised_ids = rr.ids - baseline.ids
             if rr.crashed or not revised_ids:
                 reason = "revised tests do not collect"
-            elif not baseline.passed <= rr.passed:
+            elif not baseline.passed - retired_ids <= rr.passed:
                 reason = "pre-existing tests no longer pass"
             elif len(revised_ids) < new_total:
                 reason = f"revision has fewer new tests ({len(revised_ids)}) than the original ({new_total})"
@@ -690,7 +693,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             _remove(repo, drop)
             checkpoint_sha = commit_all(repo, f"factory: {feature_id} partial \u2014 drop unfinished tests")
             after = tests("partial-drop")
-            green = not after.crashed and baseline.passed <= after.passed and after.green_except(known_failing)
+            green = (not after.crashed and baseline.passed - retired_ids <= after.passed
+                     and after.green_except(known_failing))
             reset_hard(repo, checkpoint_sha)  # run by-products out of the tree
             dropped.extend(drop)
             dropped_names.extend(_test_name(i) for i in failing)
@@ -768,7 +772,28 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             log("verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,
                 lint_ok=lint_ok, new_passed=now_new, new_total=new_total, failed_ids=sorted(r.failed)[:30])
 
-            old_ok = not r.crashed and baseline.passed <= r.passed
+            old_ok = not r.crashed and baseline.passed - retired_ids <= r.passed
+            broken = sorted(baseline.passed - retired_ids - r.passed)
+            if (not old_ok and not reassessed and settings.supersede_in_loop and not r.crashed and lint_ok
+                    and new_total > 0 and now_new >= new_total and 0 < len(broken) <= settings.supersede_max_tests):
+                # every new test passes and only old tests fail: does the change replace what they check?
+                reassessed = True
+                try:
+                    found = reassess_regressions(repo, profile, fc.run_dir, feature_id, request,
+                                                 {i: r.failures.get(i, "") for i in broken}, baseline.ids | r.ids,
+                                                 llm, settings, fc.log)
+                except Exception as exc:  # the check is optional: without it the loop reverts as before
+                    log("tests_reassess_failed", loop=loop, error=f"{type(exc).__name__}: {exc}"[:500])
+                    found = None
+                if found is not None and found.sha:
+                    retired_ids |= set(found.retirement.retired)
+                    tests_sha = checkpoint_sha = found.sha  # the retirement only; the Coder's change is on top
+                    r = tests(f"loop-{loop}-reassessed")
+                    now_new = new_passed(r)
+                    log("verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,
+                        lint_ok=lint_ok, new_passed=now_new, new_total=new_total, failed_ids=sorted(r.failed)[:30],
+                        after="tests_superseded")
+                    old_ok = not r.crashed and baseline.passed - retired_ids <= r.passed
             if not (old_ok and lint_ok and now_new >= checkpoint_new):
                 feedback = summarize_failures(r)
                 if not lint_ok:

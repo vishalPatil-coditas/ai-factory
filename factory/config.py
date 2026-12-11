@@ -74,6 +74,7 @@ class Settings(BaseModel):
     supersede_initial: bool = True  # the same for the problem statement against the repo's own tests
     supersede_max_tests: int = 10  # most tests one change may retire; the rest are logged, not retired
     supersede_initial_max_tests: int = 3  # the same cap for the problem statement (the repo's own tests)
+    supersede_in_loop: bool = True  # once per feature: retire old tests that only the change breaks (by their code)
     # status POSTed to the organisers' URL (factory/status_push.py)
     status_url: str = ""  # empty = off
     status_headers: dict[str, str] = {}  # header -> value; "${ENV_NAME}" is read from the environment

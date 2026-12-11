@@ -98,6 +98,13 @@ def commit_all(repo: Path, message: str) -> str:
     return head(repo)
 
 
+def commit_paths(repo: Path, paths: list[str], message: str) -> str:
+    """Commit only `paths` (edits and deletions); the rest of the working tree stays uncommitted."""
+    _git(repo, "add", "-A", "--", *paths)
+    _git(repo, "commit", "--no-verify", "-m", message, "--", *paths)
+    return head(repo)
+
+
 def reset_hard(repo: Path, sha: str) -> None:
     _git(repo, "reset", "--hard", sha)
     _git(repo, "clean", "-fd")
