@@ -49,6 +49,7 @@ STATIC = {
     "/app.css": ("app.css", "text/css; charset=utf-8"),
     "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
     "/flow.css": ("flow.css", "text/css; charset=utf-8"),
+    "/theme.js": ("theme.js", "text/javascript; charset=utf-8"),
     "/coditas-logo.png": ("coditas-logo.png", "image/png"),
 }
 

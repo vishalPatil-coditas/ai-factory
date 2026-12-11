@@ -844,9 +844,10 @@ function wfKv(obj) {
 }
 
 function workflowPanel(runId) {
-  const prefersDark = !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  // The card starts in the page theme (theme.js) and follows the header toggle; its own Dark button overrides it.
+  const pageTheme = () => (window.FactoryTheme ? window.FactoryTheme.get() : "light");
   const st = {
-    open: wfStore.get("open", true), theme: wfStore.get("theme", prefersDark ? "dark" : "light"),
+    open: wfStore.get("open", true), theme: wfStore.get("theme", pageTheme()),
     follow: wfStore.get("follow", false), feature: "", data: null, shown: null, selected: null, tab: "overview",
     inspShown: null, featKey: null, busy: false, failed: false,
   };
@@ -902,6 +903,9 @@ function workflowPanel(runId) {
     root.setAttribute("data-theme", theme);
     themeBtn.setAttribute("aria-pressed", String(theme === "dark"));
   }
+
+  function onPageTheme(event) { setTheme(event.detail === "dark" ? "dark" : "light"); }
+  window.addEventListener("factory-theme", onPageTheme);
 
   function setOpen(open) {
     st.open = open;
@@ -1144,6 +1148,7 @@ function workflowPanel(runId) {
     destroy() {
       document.removeEventListener("fullscreenchange", fullChanged);
       document.removeEventListener("keydown", onEsc);
+      window.removeEventListener("factory-theme", onPageTheme);
       if (document.fullscreenElement === root) document.exitFullscreen().catch(() => {});
       graph.destroy();
     },

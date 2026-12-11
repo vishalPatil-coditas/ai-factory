@@ -3,11 +3,11 @@
    grey group panels, a violet outer border. Status colours: idle grey, pending amber, running turquoise,
    completed green, failed red. */
 .wf-card {
-  --wf-bg: #ffffff; --wf-canvas: #fafafc; --wf-grid: #ecebf1; --wf-border: var(--coditas-grey-2);
+  --wf-bg: #ffffff; --wf-canvas: #fafafc; --wf-grid: #ecebf1; --wf-border: #EBE9EF;
   --wf-panel: #f3f2f7; --wf-panel-stroke: #e2dfea; --wf-node: #ffffff; --wf-node-stroke: #d6d2de;
-  --wf-text: var(--coditas-text); --wf-muted: var(--coditas-grey-1); --wf-edge: #a9a3b8;
+  --wf-text: #171717; --wf-muted: #736A85; --wf-edge: #a9a3b8;
   --wf-idle: #b9b3c6; --wf-pending: #d97706; --wf-running: #0aa5bd; --wf-running-bg: #ecfcfe;
-  --wf-completed: #16a34a; --wf-failed: #e0103f; --wf-failed-bg: #fff1f3; --wf-chip: var(--coditas-grey-3);
+  --wf-completed: #16a34a; --wf-failed: #e0103f; --wf-failed-bg: #fff1f3; --wf-chip: #f5f5f5;
   --wf-log-bg: #171717; --wf-log-text: #e8e6ee;
   background: var(--wf-bg); color: var(--wf-text); border: 1px solid var(--wf-border); border-radius: 12px;
   padding: 20px 24px 24px; margin-bottom: 20px; box-shadow: 0 1px 3px rgba(0, 0, 0, 0.06);

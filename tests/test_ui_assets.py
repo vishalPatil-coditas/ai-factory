@@ -7,8 +7,8 @@ from pathlib import Path
 import pytest
 
 UI = Path(__file__).resolve().parent.parent / "ui"
-FILES = ("index.html", "app.js", "app.css", "flow.js", "flow.css")
-SCRIPTS = ("app.js", "flow.js")
+FILES = ("index.html", "app.js", "app.css", "flow.js", "flow.css", "theme.js")
+SCRIPTS = ("app.js", "flow.js", "theme.js")
 
 # Task 13 routes: the literals app.js may use as /api/ prefixes, and the per-run suffixes it may append.
 API_PREFIXES = {"/api/active", "/api/runs", "/api/runs/"}
@@ -199,4 +199,14 @@ def test_workflow_animations_respect_reduced_motion():
 def test_workflow_has_light_and_dark_themes():
     css = read("flow.css")
     assert ".wf-card[data-theme=dark]" in css
-    assert "prefers-color-scheme: dark" in read("app.js")
+    assert "prefers-color-scheme: dark" in read("theme.js")
+    assert "factory-theme" in read("app.js")  # the card follows the page theme
+
+
+def test_page_has_a_dark_theme_and_a_header_toggle():
+    html = read("index.html")
+    assert re.search(r'<head>.*<script[^>]+src="/theme\.js".*</head>', html, re.S), "theme.js must run before first paint"
+    assert 'id="theme-toggle"' in html
+    css = read("app.css")
+    assert ":root[data-theme=dark]" in css
+    assert "color-scheme: dark" in css
