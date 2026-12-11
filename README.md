@@ -16,7 +16,7 @@ Operating it on Saturday: read [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUIL
    - **Coder** (Aider by default, OpenHands optional): edits source only. It may not touch tests or test config.
    - **Verifier**: runs the test command and reads the **JUnit XML**. This is the only judge of green. No model decides pass or fail.
    - Hold-out tests run once the visible tests are green; the coder only gets the names of the ones that fail.
-   - A **secrets scan** runs before every commit. A hit reverts the change.
+   - A **secrets scan** runs before every commit. A hit reverts the change. An optional **security gate** (semgrep on the added lines, pip-audit / npm audit on added dependencies) sends high-severity findings back to the Coder; missing tools are skipped and logged.
    - **Reviewer**: checks the diff against `checklists/standards.md` and `rules/`. It can reject once per feature, then green work ships.
 6. A feature that fails is reset to its last green commit and the next one continues. Failed or partial features get one retry at the end if budget remains.
 7. A **status report** (`status.md`, the shape on slide 20 of the organisers' deck) is rewritten every `status_interval_s` (default 180 s). Everything in it is computed from the run, never typed.
@@ -124,6 +124,9 @@ The runs folder is `../factory-runs` next to this repo (override with the enviro
 | `RULES.md` | the rules text the agents got (from `rules/` and the repo) |
 | `questions.json`, `answers.json` | the Manager's questions and your answers |
 | `answers-used.json` | which answers the features were built with, and which were assumed |
+| `impact.json`, `changes/*.impact.json` | whether the problem / a change request modifies tested behaviour, and the tests retired for it |
+| `pr-body.md` | the pull request description: summary, traceability ledger, gate results, report |
+| `status-outbox.jsonl`, `tickets.json` | status payloads not yet sent; auto-tickets opened |
 
 `<runs folder>/latest-status.md` always holds the newest status. If `status_export_path` is set in `factory.toml`, the status is also copied there on every update.
 
@@ -134,9 +137,9 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | Alias | Used by | Trial model |
 |---|---|---|
 | `coder` | Coder | OpenRouter free `nvidia/nemotron-3-ultra-550b-a55b:free`, fallback Groq `gpt-oss-120b` |
-| `planner` | Manager, planner, test writer | Groq `gpt-oss-120b`, fallback OpenRouter Nemotron |
+| `planner` | Manager, planner, test writer, change impact | Groq `gpt-oss-120b`, fallback OpenRouter Nemotron |
 | `reviewer` | Reviewer | Groq `qwen3.8-27b`, fallback OpenRouter Nemotron |
-| `cheap` | Analyst summary | Groq `gpt-oss-20b`, fallback OpenRouter Nemotron |
+| `cheap` | Analyst summary, PR "What changed and why" | Groq `gpt-oss-20b`, fallback OpenRouter Nemotron |
 
 ## Settings
 
@@ -166,6 +169,18 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `prices_per_mtok` | empty | USD per 1M tokens per alias, e.g. a `[prices_per_mtok]` table at the end of the file with `planner = 0.5`. Without it the status shows `$0.00` cost (tokens are still counted) |
 | `coder` | `aider` | `aider` or `openhands` |
 | `coder_timeout_s` | 300 | One coder call |
+| `supersede_tests` / `supersede_initial` | true / true | Classify each change request (and the problem statement, against the repo's own tests) as additive or modifying; retire the tests of replaced behaviour in a `factory: retire` commit |
+| `supersede_max_tests` | 10 | Most tests one change may retire; the rest are logged, not retired |
+| `status_url` | empty | POST the status JSON here every `status_interval_s` (empty = off); queued in `status-outbox.jsonl` when offline |
+| `status_fields` | `{}` | Payload key -> status field (`features_done`, `delivery.pr.url`), `"{tests_passed} of {tests_total}"` or `"=literal"`; dotted keys nest. `{}` = tasks done, stage, tests, commits, cost |
+| `status_headers` | `{}` | Extra headers; `${NAME}` is read from the environment, e.g. `Authorization = "Bearer ${STATUS_TOKEN}"` (a token literal is refused) |
+| `status_timeout_s` / `status_retries` / `status_queue_max` | 5 / 2 / 500 | Per POST |
+| `security_check` | true | Security gate before each green commit; `security_semgrep`, `security_dep_audit` switch the parts |
+| `security_semgrep_config` | `p/default` | semgrep ruleset (downloads, needs network) or a local rules file/folder |
+| `security_block_severity` / `security_timeout_s` | `high` / 300 | Findings at or above this go back to the Coder / limit per tool |
+| `tickets` / `tickets_max` | true / 3 | Failed PR checks or deploy: open a GitHub issue and queue a change request, at most this many per run |
+| `tickets_wait_checks` | false | Without `--merge`, still wait for the PR's checks so a failure is ticketed |
+| `pr_summary` | true | One `cheap` call for the PR's "What changed and why"; false = the fixed summary |
 
 ## Trial result (before v2)
 

@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING
 from factory.config import load_settings
 from factory.events import RunLog
 from factory.fsutil import write_atomic
+from factory.status_push import push_status
 from factory.usage import is_rate_limited
 
 if TYPE_CHECKING:
@@ -28,7 +29,8 @@ if TYPE_CHECKING:
 
 
 STATION = {"orchestrator": "build", "stack": "understand", "analyst": "understand", "manager": "understand",
-           "planner": "plan", "test_writer": "test", "coder": "build", "verifier": "verify", "reviewer": "review"}
+           "planner": "plan", "test_writer": "test", "coder": "build", "verifier": "verify", "reviewer": "review",
+           "change_impact": "plan"}
 # The orchestrator agent logs these, so the event kind says more than the agent does.
 _KIND_STATION = {
     "baseline": "verify", "verify": "verify", "holdout_check": "verify", "checkpoint": "verify", "revert": "verify",
@@ -211,6 +213,7 @@ def delivery_lines(info: dict) -> list[str]:
 def build_status(events: list[dict], now: datetime, commits: int | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     prices = prices_per_mtok or {}
+    events = [e for e in events if e.get("kind") != "status_push"]  # the export's own log lines are not progress
     llm_calls = [e for e in events if e.get("kind") == "llm_call"]
     tokens = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) for e in llm_calls)
     cost = sum(((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)) * prices.get(e.get("alias"), 0.0)
@@ -409,16 +412,20 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     runs_root = args.runs_root or args.run_dir.parent
     try:
-        prices = load_settings(PROJECT_ROOT / "factory.toml").prices_per_mtok
+        settings = load_settings(PROJECT_ROOT / "factory.toml")
+        prices = settings.prices_per_mtok
     except Exception:  # prices only turn tokens into dollars; free models cost 0 without them
-        prices = {}
+        settings, prices = None, {}
+    log = RunLog(args.run_dir / "events.jsonl")
     while True:
         try:
             status = write_status(args.run_dir, runs_root, args.team, args.export, prices)
         except Exception:  # e.g. a transient file lock; try again next interval
-            status = {"verdict": None}
-        if status["verdict"] is not None:
-            return 0
+            status = None
+        if status is not None and status["verdict"] is not None:
+            return 0  # the run sends the final status itself
+        if status is not None and settings is not None:
+            push_status(status, args.run_dir, settings, log)  # never raises; queues when offline
         time.sleep(args.interval)
 
 

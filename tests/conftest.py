@@ -36,3 +36,11 @@ def mini_repo(tmp_path: Path) -> Path:
     _git(repo, "add", "-A")
     _git(repo, "commit", "--no-verify", "-m", "initial")
     return repo
+
+
+@pytest.fixture(autouse=True)
+def _no_security_tools(monkeypatch):
+    """The security gate never runs a real semgrep / pip-audit / npm in tests (they may need network)."""
+    from factory import security
+
+    monkeypatch.setattr(security, "_which", lambda name: None)

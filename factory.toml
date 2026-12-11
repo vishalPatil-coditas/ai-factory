@@ -19,3 +19,8 @@ team_name = "ai-factory"
 lint_cmd = []
 checklist = "checklists/standards.md"
 standards_check = true       # Coditas standards scan (Potato login, Sunset UI) before each commit; false switches it off
+security_check = true        # semgrep + pip-audit / npm audit on what each loop adds (skipped when the tools are missing)
+# Status POST to the organisers ("" = off). Map their format with status_fields; tokens come from the environment:
+# status_url = "https://example.org/api/status"
+# status_headers = { Authorization = "Bearer ${STATUS_TOKEN}" }
+# status_fields = { team = "team", done = "features_done", stage = "station", cost = "cost_usd", tests = "{tests_passed} of {tests_total}" }

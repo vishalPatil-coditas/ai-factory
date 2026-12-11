@@ -249,8 +249,9 @@ def review_body(features: list, build: Any, events: list[dict]) -> str:
         if changes:
             lines.append("- Required changes (last review):")
             lines += [f"  - {_one(c)}" for c in changes]
-        for kind, label in (("standards_found", "Standards fixed"), ("standards_waived", "Standards waived")):
-            hits = [hit for e in mine if e.get("kind") == kind for hit in e.get("hits") or []]
+        for kind, label in (("standards_found", "Standards fixed"), ("standards_waived", "Standards waived"),
+                            ("security_found", "Security fixed"), ("security_waived", "Security waived")):
+            hits = [hit for e in mine if e.get("kind") == kind for hit in e.get("hits") or e.get("findings") or []]
             if hits:
                 lines.append(f"- {label}: {_one('; '.join(str(h) for h in hits), 600)}")
         lines.append("")
@@ -274,6 +275,8 @@ def merge_blockers(verdict: str, features: list, build: Any, events: list[dict])
         reasons.append("a Coditas standards hit was waived and is still in the code")
     if any(e.get("kind") == "secrets_found" for e in events):
         reasons.append("the secrets scan found something during the run")
+    if any(e.get("kind") == "security_waived" for e in events):
+        reasons.append("a high-severity security finding was waived and is still in the code")
     return reasons
 
 
@@ -485,16 +488,39 @@ def _log_pr(inp: ShipInput, pr: PrResult) -> None:
     inp.log.log(AGENT, "pr", **fields)
 
 
+def _auto_ticket(inp: ShipInput, gh: Gh, repo: str, kind: str, names: list[str], number: int | None,
+                 url: str = "") -> None:
+    """A failed check or deploy becomes a GitHub issue and a change request (factory/tickets.py; never raises)."""
+    from factory.tickets import ticket_failure
+
+    ticket_failure(inp, gh, repo, kind, names, number, url)
+
+
+def _checks(inp: ShipInput, gh: Gh, repo: str, number: int) -> ChecksResult:
+    """Wait for the PR's checks, log them, and ticket a failure."""
+    checks = wait_for_checks(gh, repo, number, inp.settings.checks_timeout_s)
+    inp.log.log(AGENT, "pr_checks", result=checks.result, failed=checks.failed, counts=checks.counts,
+                **({"error": checks.error} if checks.error else {}))
+    if checks.result == "failed":
+        _auto_ticket(inp, gh, repo, "checks", checks.failed, number)
+    return checks
+
+
+def _watch_for_tickets(inp: ShipInput, gh: Gh, repo: str, number: int) -> None:
+    """With `tickets_wait_checks`, the checks are waited for (and a failure ticketed) even when nothing merges."""
+    if inp.settings.tickets and inp.settings.tickets_wait_checks:
+        _checks(inp, gh, repo, number)
+
+
 def _merge_path(inp: ShipInput, gh: Gh, repo: str, number: int) -> MergeResult:
     """Gates, then the PR's checks, then the squash merge; each outcome is logged. Not merged: `ok=False`."""
-    settings, log = inp.settings, inp.log
+    log = inp.log
     blocked = merge_blockers(inp.verdict, inp.features, inp.build, inp.events)
     if blocked:
         log.log(AGENT, "merge", ok=False, blocked=blocked)
+        _watch_for_tickets(inp, gh, repo, number)
         return MergeResult(False, reason="; ".join(blocked))
-    checks = wait_for_checks(gh, repo, number, settings.checks_timeout_s)
-    log.log(AGENT, "pr_checks", result=checks.result, failed=checks.failed, counts=checks.counts,
-            **({"error": checks.error} if checks.error else {}))
+    checks = _checks(inp, gh, repo, number)
     if checks.result not in ("passed", "none"):
         reason = {"failed": f"checks failed: {', '.join(checks.failed)}",
                   "timeout": "the checks did not finish in time"}.get(checks.result) or checks.error or "checks error"
@@ -537,6 +563,7 @@ def deliver(inp: ShipInput, gh: Gh | None = None) -> ShipResult:
             log.log(AGENT, "pr_review", ok=posted.ok, **({"error": posted.error} if posted.error else {}))
 
         if not settings.merge:
+            _watch_for_tickets(inp, gh, repo, pr.number)
             return result
         merged = _merge_path(inp, gh, repo, pr.number)
         result.merged = merged.ok
@@ -545,6 +572,8 @@ def deliver(inp: ShipInput, gh: Gh | None = None) -> ShipResult:
                 dep = run_deploy(gh, repo, base.branch, merged.sha, settings.deploy_workflow, settings.deploy_timeout_s)
                 log.log(AGENT, "deploy", ok=dep.ok, workflow=dep.workflow, triggered=dep.triggered,
                         conclusion=dep.conclusion, url=dep.url, **({"reason": dep.reason} if dep.reason else {}))
+                if not dep.ok and dep.conclusion not in ("", "timeout"):  # the deploy ran and its checks failed
+                    _auto_ticket(inp, gh, repo, "deploy", [dep.workflow or "deploy"], pr.number, dep.url)
             else:
                 log.log(AGENT, "deploy", ok=False, reason="the pull request was not merged")
     except Exception as exc:  # the steps contain their own failures; this is the last line of defence

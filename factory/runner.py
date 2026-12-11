@@ -25,6 +25,7 @@ from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
+from factory.ledger import ledger_sections, pr_body
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.orchestrator import FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
 from factory.reporter import (
@@ -33,6 +34,8 @@ from factory.reporter import (
 from factory.schemas import Feature, ManagerPlan, Question
 from factory.ship import ShipInput, github_repo
 from factory.state import FeatureState, RunState, load_state, save_state
+from factory.status_push import push_status
+from factory.supersede import ImpactInput
 from factory.verifier import BuildResult
 from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
 
@@ -69,6 +72,10 @@ def _no_ship(inp: ShipInput) -> None:
     return None
 
 
+def _no_assess(inp: ImpactInput) -> None:
+    return None
+
+
 @dataclass
 class RunHooks:
     """The stages of a run. Real ones come from `_default_hooks`; tests pass fakes."""
@@ -86,6 +93,7 @@ class RunHooks:
     # the delivery end; the defaults do nothing, so fakes need not know about them
     build_check: Callable[..., BuildResult] = _no_build_check  # (repo, profile, settings) -> BuildResult
     ship: Callable[[ShipInput], Any] = _no_ship  # the GitHub steps (PR, review, checks, merge, deploy)
+    assess_change: Callable[[ImpactInput], Any] = _no_assess  # additive or modifying; retires superseded tests
 
 
 def _default_hooks() -> RunHooks:
@@ -94,6 +102,7 @@ def _default_hooks() -> RunHooks:
     from factory.orchestrator import FeatureContext, run_feature
     from factory.ship import deliver
     from factory.stack_setup import StackUnknown, resolve_stack
+    from factory.supersede import assess
     from factory.verifier import run_build
 
     return RunHooks(
@@ -109,6 +118,7 @@ def _default_hooks() -> RunHooks:
         stack_unknown_error=StackUnknown,
         build_check=lambda repo, profile, settings: run_build(repo, profile, settings.build_timeout_s),
         ship=deliver,
+        assess_change=assess,
     )
 
 
@@ -263,8 +273,10 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
         return _conclude(s, verdict)
     finally:
         # the final snapshot includes run_end; the reporter would have written it too, but not if it never started
-        _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root, settings.team_name,
-                     settings.status_export_path, settings.prices_per_mtok)
+        status = _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root, settings.team_name,
+                              settings.status_export_path, settings.prices_per_mtok)
+        if status is not None:
+            _best_effort(log, "status_push", push_status, status, paths.run_dir, settings, log)
         if reporter is not None:
             _best_effort(log, "stop", _stop_reporter, reporter)
 
@@ -292,6 +304,8 @@ def _prepare(s: _Session) -> bool:
     write_atomic(paths.rules, s.rules)
 
     plan = hooks.make_features(s.problem, s.context, s.rules, s.llm, settings.json_retries, settings.max_features)
+    if settings.supersede_initial and baseline.passed:  # does the problem change what the repo's own tests check?
+        plan = _assess_impact(s, "problem", s.problem, plan, paths.run_dir / "impact.json", test_ids=baseline.ids)
     s.plan = plan
     write_atomic(paths.features, plan.model_dump_json(indent=2))
     log.log(AGENT, "manager", features=[{"id": f.id, "title": f.title} for f in plan.features],
@@ -471,6 +485,7 @@ def _take_changes(s: _Session) -> int:
             _best_effort(s.log, "change", write_atomic, path.with_suffix(".error"), error + "\n")
             s.log.log(AGENT, "change_request_failed", name=name, error=error)
             continue
+        plan = _assess_impact(s, name, text, plan, path.with_suffix(".impact.json"))
         write_atomic(path.with_suffix(".plan.json"), plan.model_dump_json(indent=2))
         s.feature_plans.update({f.id: (f, plan, {}) for f in plan.features})
         s.state.features.extend(FeatureState(id=f.id, title=f.title) for f in plan.features)
@@ -480,6 +495,57 @@ def _take_changes(s: _Session) -> int:
                   assumed=[q.default_assumption for q in plan.questions][:5])
         added += len(plan.features)
     return added
+
+
+def _built_criteria(s: _Session) -> list[tuple[str, str, list[str]]]:
+    """(id, title, acceptance criteria) of every feature with work in the tree: the Manager's and the Planner's."""
+    out = []
+    for fs in s.state.features:
+        if fs.status not in ("done", "partial"):
+            continue
+        criteria = list(s.feature_plans[fs.id][0].acceptance_criteria) if fs.id in s.feature_plans else []
+        try:
+            planned = json.loads((s.paths.run_dir / "plans" / f"{fs.id}.json").read_text(encoding="utf-8"))
+            criteria += [c for c in planned.get("acceptance_criteria") or [] if c not in criteria]
+        except (OSError, ValueError, AttributeError):
+            pass
+        out.append((fs.id, fs.title, criteria))
+    return out
+
+
+def _test_files_by_feature(events: list[dict]) -> dict[str, list[str]]:
+    """The test files each feature's Test Writer wrote (visible and hold-out), from its last `tests_written`."""
+    out: dict[str, list[str]] = {}
+    for e in events:
+        if e.get("kind") == "tests_written" and e.get("feature") and e.get("collected"):
+            out[e["feature"]] = [*(e.get("files") or []), *(e.get("holdout") or [])]
+    return out
+
+
+def _assess_impact(s: _Session, name: str, text: str, plan: ManagerPlan, marker: Path,
+                   test_ids: set[str] | None = None) -> ManagerPlan:
+    """Best effort: does this change replace tested behaviour? If so the hook retires those tests in a commit (now
+    the last green sha) and returns the plan with the replacement feature told about it. Any failure: plan as is."""
+    if not s.settings.supersede_tests or s.state.profile is None:
+        return plan
+    repo = s.paths.repo
+    before = head(repo)
+    inp = ImpactInput(name=name, text=text, plan=plan, settings=s.settings, llm=s.llm, log=s.log, repo=repo,
+                      run_dir=s.paths.run_dir, profile=s.state.profile, earlier=_built_criteria(s), marker=marker,
+                      test_ids=test_ids, files_by_feature=_test_files_by_feature(s.log.read()))
+    try:
+        out = s.hooks.assess_change(inp)
+    except Exception as exc:
+        s.log.log(AGENT, "change_impact_failed", name=name, error=redact_url(f"{type(exc).__name__}: {exc}")[:500])
+        _best_effort(s.log, "change_impact_reset", reset_hard, repo, before)
+        return plan
+    if out is None:
+        return plan
+    if out.sha and not any(x.get("sha") == out.sha for x in s.state.superseded):
+        s.state.last_green_sha = out.sha
+        s.state.superseded.append({"name": name, "tests": out.retired, "sha": out.sha, "feature": out.feature})
+        save_state(s.paths.run_dir, s.state)
+    return out.plan
 
 
 def _deliver(s: _Session) -> None:
@@ -602,11 +668,16 @@ def _delivery_end(s: _Session, verdict: str) -> None:
         return
     events = s.log.read()
     outcome = RunOutcome(state.run_id, verdict, _final_sha(s), state.features, s.paths, state.delivery_branch)
+    report = render_report(s.paths, outcome, state, events, for_pr=True)
+    try:  # summary + ledger + gate results on top; the plain report if that fails
+        body = pr_body(s.paths.run_dir, state, events, report, verdict, s.llm if settings.pr_summary else None, s.log)
+    except Exception as exc:
+        s.log.log(AGENT, "pr_summary", source="none", reason=f"{type(exc).__name__}: {exc}"[:300])
+        body = report
     inp = ShipInput(
         settings=settings, url=state.url or "", branch=delivery_branch(state.run_id), run_id=state.run_id,
         ref=state.ref, pushed_sha=s.pushed_sha, verdict=verdict, features=state.features, build=build, events=events,
-        body=render_report(s.paths, outcome, state, events, for_pr=True), problem=s.problem, run_dir=s.paths.run_dir,
-        log=s.log,
+        body=body, problem=s.problem, run_dir=s.paths.run_dir, log=s.log,
     )
     result = s.hooks.ship(inp)
     if result is not None and getattr(result, "pr_number", None):
@@ -676,6 +747,7 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
         lines += ["ERROR: the pristine repository's HEAD or working tree changed during the run", ""]
     if not for_pr:
         lines += ["## Delivery", "", *delivery_lines(delivery_info(events)), ""]
+        lines += _tickets_section(events)
 
     baseline = next((e for e in reversed(events) if e.get("kind") == "stack_baseline"), None)
     lines += ["## Stack", ""]
@@ -712,13 +784,17 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
         if plan:
             warnings.append(f"Plan {f.id}: {plan}")
     lines += [*warnings, *([""] if warnings else [])]
+    if not for_pr:  # the PR body puts the ledger and gates at its top (factory/ledger.py, pr_body)
+        lines += ledger_sections(paths.run_dir, state, events)
 
     lines += _questions_section(paths)
     lines += _changes_section(events)
+    lines += _superseded_section(events)
     known = (baseline or {}).get("known_failing") or []
     lines += ["## Known-failing baseline tests", "", *([f"- {t}" for t in known] or ["None."]), ""]
     lines += _secrets_section(events)
     lines += _standards_section(events)
+    lines += _security_section(events)
     lines += ["## Usage", "", f"Total tokens: {status['tokens']}", f"LLM calls: {status['llm_calls']}",
               f"Rate limited (429): {status['rate_limited']}", f"Wall time: {_duration(status['elapsed_s'])}", ""]
     lines += _quality_section(state, events)
@@ -764,6 +840,42 @@ def _changes_section(events: list[dict]) -> list[str]:
     return ["## Change requests", "", *lines, ""] if lines else []
 
 
+def _superseded_section(events: list[dict]) -> list[str]:
+    """Changes that modify tested behaviour and the tests retired for them (empty when every change was additive)."""
+    lines = []
+    for e in events:
+        kind, name = e.get("kind"), e.get("name", "?")
+        if kind == "change_impact" and e.get("impact") == "modifies":
+            lines.append(f"- {name}: modifies earlier behaviour ({e.get('reason', '')})")
+        elif kind == "tests_superseded":
+            tests = e.get("tests") or []
+            lines.append(f"- {name}: retired {len(tests)} test(s) in commit {str(e.get('sha', ''))[:10]}: "
+                         f"{', '.join(tests)}")
+        elif kind == "tests_supersede_capped":
+            lines.append(f"- {name}: NOT retired (over the cap of {e.get('cap')}): "
+                         f"{', '.join(e.get('not_retired') or [])}")
+        elif kind == "tests_supersede_failed":
+            tests = e.get("tests") or []
+            lines.append(f"- {name}: could not retire ({e.get('reason', '')}): {', '.join(tests)}")
+        elif kind == "change_impact_failed":
+            lines.append(f"- {name}: classification failed, built as additive ({e.get('error', '')})")
+    return ["## Superseded tests", "", *lines, ""] if lines else []
+
+
+def _tickets_section(events: list[dict]) -> list[str]:
+    """Failed checks or deploys turned into a GitHub issue and a change request (empty when there were none)."""
+    lines = []
+    for e in events:
+        names = ", ".join(e.get("names") or [])
+        if e.get("kind") == "ticket":
+            issue = e.get("issue") or f"no issue ({e.get('issue_error') or e.get('error') or 'failed'})"
+            change = e.get("change") or "no change request"
+            lines.append(f"- {e.get('failure', '?')} {names}: {issue}; queued as {change} (built on resume)")
+        elif e.get("kind") == "ticket_skipped":
+            lines.append(f"- {e.get('failure', '?')} {names}: not ticketed ({e.get('reason', '')})")
+    return ["## Auto-tickets", "", *lines, ""] if lines else []
+
+
 def _secrets_section(events: list[dict]) -> list[str]:
     lines = ["## Secrets findings", ""]
     for e in events:
@@ -778,6 +890,20 @@ def _standards_section(events: list[dict]) -> list[str]:
     for e in found:
         lines += [f"- {e.get('feature', '?')}: {hit}" for hit in e.get("hits") or []]
     return [*lines, *([""] if found else [])]
+
+
+def _security_section(events: list[dict]) -> list[str]:
+    """The security gate: findings fixed (reverted once), waived (kept by the Coder), advisory, and tools skipped."""
+    labels = {"security_found": "fixed", "security_waived": "WAIVED (still in the code)", "security_advisory": "advisory"}
+    lines = ["## Security", ""]
+    for e in events:
+        label = labels.get(e.get("kind"))
+        if label:
+            lines += [f"- {e.get('feature', '?')} {label}: {f}" for f in e.get("findings") or []]
+    skipped = sorted({f"{e.get('tool')}: {e.get('reason')}" for e in events if e.get("kind") == "security_skipped"})
+    if skipped:
+        lines.append("Skipped: " + "; ".join(skipped))
+    return [*(lines if len(lines) > 2 else [*lines, "No findings on the lines and dependencies the run added."]), ""]
 
 
 def _quality_section(state: RunState, events: list[dict]) -> list[str]:

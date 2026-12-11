@@ -45,6 +45,8 @@ class RunState(BaseModel):
     features: list[FeatureState] = []
     verdict: str | None = None
     overrides: dict[str, Any] = {}  # CLI flags (--push, --coder, ...) re-applied by `factory resume`
+    # tests retired because a change replaced the behaviour they check: {name, tests, sha, feature, reason}
+    superseded: list[dict[str, Any]] = []
 
 
 def load_state(run_dir: Path) -> RunState:
