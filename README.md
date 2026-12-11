@@ -136,10 +136,10 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 
 | Alias | Used by | Trial model |
 |---|---|---|
-| `coder` | Coder | OpenRouter free `nvidia/nemotron-3-ultra-550b-a55b:free`, fallback Groq `gpt-oss-120b` |
-| `planner` | Manager, planner, test writer, change impact | Groq `gpt-oss-120b`, fallback OpenRouter Nemotron |
-| `reviewer` | Reviewer | Groq `qwen3.8-27b`, fallback OpenRouter Nemotron |
-| `cheap` | Analyst summary, PR "What changed and why" | Groq `gpt-oss-20b`, fallback OpenRouter Nemotron |
+| `coder` | Coder | OpenRouter free `nvidia/nemotron-3-ultra-550b-a55b:free`, fallback OpenRouter `meta/muse-ember-1.1:free`, then Groq `gpt-oss-120b` |
+| `planner` | Manager, planner, test writer, stack setup, change impact | OpenRouter Nemotron, fallback Muse Ember, then Groq `gpt-oss-120b` |
+| `reviewer` | Reviewer | OpenRouter Nemotron, fallback Muse Ember, then Groq `gpt-oss-120b` |
+| `cheap` | Analyst summary, PR "What changed and why" | Groq `gpt-oss-20b`, fallback Muse Ember |
 
 ## Settings
 
