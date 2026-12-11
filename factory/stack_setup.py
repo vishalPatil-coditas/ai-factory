@@ -27,10 +27,12 @@ from factory.proc import run_with_timeout
 from factory.schemas import Question
 from factory.stacks import (
     StackProfile,
+    count_test_decls,
     detect_profiles,
     get_profile,
     install_commands,
     is_dependency_file,
+    is_test_path,
     nested_node_profile,
     with_test_cmd,
 )
@@ -309,11 +311,43 @@ def _llm_profile(repo: Path, llm: LLMClient, settings: Settings, feedback: str) 
 _GUESSED: tuple[Source, ...] = ("detected", "llm")  # the factory's own guesses; the operator's are not second-guessed
 
 
-def _nothing_passes(baseline: TestResult) -> str:
-    """Why a guessed profile is rejected although its baseline ran: it failed every test (empty is fine)."""
+MAX_TEST_FILES_SHOWN = 3
+
+
+def _repo_test_files(repo: Path, profile: StackProfile) -> list[str]:
+    """Tracked files that look like tests (by this profile's or the generic globs and folders) and declare one."""
+    try:
+        tracked = [p for p in _git(repo, "ls-files", "-z").split("\0") if p]
+    except (FactoryError, OSError):  # not a git repository: no tracked test files to go by
+        return []
+    found = []
+    for rel in tracked:
+        if not (is_test_path(profile, rel) or is_test_path(_GENERIC, rel)):
+            continue
+        if PurePosixPath(rel).suffix not in {*profile.source_exts, *_GENERIC.source_exts, ".jsx", ".tsx", ".mjs"}:
+            continue
+        try:
+            text = (repo / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if count_test_decls(profile, text) or count_test_decls(_GENERIC, text):
+            found.append(rel)
+    return found
+
+
+def _nothing_passes(repo: Path, profile: StackProfile, baseline: TestResult) -> str:
+    """Why a guessed profile is rejected although its baseline ran: it failed every test, or it ran none in a
+    repository that has tests (run 20261212-000305: a guessed `node -e` script ran 0 of TaskFlow's 110 tests). An
+    empty baseline is fine only for a repository without tests."""
     if baseline.failed and not baseline.passed:
         return (f"no test passes in the baseline ({len(baseline.failed)} failed): the test command does not run "
                 "this repository's tests")
+    if baseline.empty and not baseline.passed and not baseline.failed:
+        files = _repo_test_files(repo, profile)
+        if files:
+            shown = ", ".join(files[:MAX_TEST_FILES_SHOWN])
+            return (f"the test command ran no tests, but the repository has {len(files)} test file(s) ({shown}): "
+                    "the test command does not run this repository's tests")
     return ""
 
 
@@ -332,7 +366,7 @@ def resolve_stack(
     def attempt(profile: StackProfile, source: Source) -> StackResolution | str:
         outcome = _attempt(repo, profile, run_dir, settings)
         if outcome.result is not None and source in _GUESSED:
-            outcome.reason = _nothing_passes(outcome.result)
+            outcome.reason = _nothing_passes(repo, outcome.profile, outcome.result)
             if outcome.reason:
                 outcome.result = None
         log.log("stack", "stack_try", name=profile.name, source=source, ok=outcome.result is not None,

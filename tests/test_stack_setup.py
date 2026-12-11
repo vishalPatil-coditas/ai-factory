@@ -27,6 +27,7 @@ _PASS_SCRIPT = (
     "open(sys.argv[1], 'w').write('<testsuite><testcase classname=\"C\" name=\"ok\"/></testsuite>')\n"
 )
 _FAIL_RUN_SCRIPT = "raise SystemExit(2)\n"  # crashes: not an ok exit code, no report
+_EMPTY_SCRIPT = "import sys\nopen(sys.argv[1], 'w').write('<testsuite/>')\n"  # runs, but no test
 
 
 def _fake(name: str = "fake", *, script: str = _PASS_SCRIPT, install_cmds=None, detect=None) -> StackProfile:
@@ -165,6 +166,29 @@ def test_zero_test_repo_empty_baseline_accepted(mini_repo, env):
     assert res.source == "detected"
     assert res.baseline.empty and not res.baseline.crashed
     assert _events(log, "stack")[0]["baseline"]["empty"] is True
+
+
+def test_a_guessed_setup_that_runs_no_tests_in_a_repo_with_tests_is_rejected(mini_repo, env, monkeypatch):
+    # run 20261212-000305: the guessed `node -e` test command ran 0 of TaskFlow's 110 tests and was accepted, so no
+    # feature could ever be checked
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    llm = FakeLLM({"stack": [_profile_json(_fake("llm-empty", script=_EMPTY_SCRIPT)), _profile_json(_fake("llm-good"))]})
+    res = resolve_stack(mini_repo, _settings(), llm, log, run_dir, _no_ask)
+    assert res.profile.name == "llm-good" and not res.baseline.empty
+    first = _events(log, "stack_try")[0]
+    assert first["name"] == "llm-empty" and not first["ok"]
+    assert "ran no tests" in first["reason"] and "tests/test_calc.py" in first["reason"]
+
+
+def test_a_guessed_setup_that_runs_no_tests_in_a_repo_without_tests_is_kept(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    (mini_repo / "tests" / "test_calc.py").unlink()
+    (mini_repo / "tests" / "latest_notes.py").write_text("x = 1\n", encoding="utf-8")  # a test-like name, no test
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    llm = FakeLLM({"stack": [_profile_json(_fake("llm-empty", script=_EMPTY_SCRIPT))]})
+    res = resolve_stack(mini_repo, _settings(), llm, log, run_dir, _no_ask)
+    assert res.profile.name == "llm-empty" and res.baseline.empty
 
 
 def test_install_excludes_artifacts_from_git(mini_repo):
