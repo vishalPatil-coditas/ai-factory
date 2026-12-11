@@ -5,7 +5,7 @@
 const STACKS = ["auto", "python-pytest", "node-jest", "node-vitest", "java-maven", "java-gradle", "go", "dotnet",
   "rust-cargo", "ruby-rspec"];
 const CODERS = ["aider", "openhands"];
-const RUN_BUDGET_S = 6600; // run_budget_s in factory.toml (1 h 50 min); keep the two in step
+const RUN_BUDGET_S = 10800; // fallback only: a run reports its own deadline (deadline_ts)
 const POLL_MS = 2000;
 const TAIL_LINES = 50;
 const EVENT_PAGE = 200;
@@ -582,7 +582,11 @@ function viewRun(id) {
     chipSlot.replaceChildren(chip(label, kind));
     const elapsed = liveElapsed();
     elapsedEl.textContent = elapsed === null ? "-" : fmtDur(elapsed);
-    budgetEl.textContent = elapsed === null ? "-" : fmtDur(RUN_BUDGET_S - elapsed);
+    // the run logs its own deadline (run_budget_s, or stop_at when that is sooner); older runs fall back to the default
+    const left = run && run.verdict ? null
+      : run && typeof run.deadline_ts === "number" ? run.deadline_ts - Date.now() / 1000
+      : elapsed === null ? null : RUN_BUDGET_S - elapsed;
+    budgetEl.textContent = left === null ? "-" : fmtDur(Math.max(0, left));
 
     const mine = !!(activeRun && activeRun.run_id === id);
     stopBtn.hidden = !mine || !confirmBox.hidden;

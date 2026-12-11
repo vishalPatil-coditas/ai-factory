@@ -20,7 +20,7 @@ from factory.agents.manager import feature_request
 from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber
 from factory.coders import get_coder
 from factory.coders.base import CoderAdapter
-from factory.config import Settings
+from factory.config import Settings, seconds_until_stop
 from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.fsutil import write_atomic
@@ -152,6 +152,7 @@ def run_problem(
 ) -> RunOutcome:
     """`overrides` are the CLI flags already applied to `settings`; they are saved so `resume_run` re-applies them."""
     problem_path = Path(problem_path)
+    budget_s = _budget_s(settings)  # a stop_at already past fails here, before any run directory exists
     if llm is None or coder is None:
         preflight(settings)  # fail fast, before any run directory exists
     try:
@@ -177,7 +178,8 @@ def run_problem(
     llm = llm or ProxyLLM(settings, log)
     coder = coder or get_coder(settings, log)
     s = _Session(settings, llm, coder, hooks, paths, log, state, pristine.path, pristine_before,
-                 deadline=_now() + settings.run_budget_s, problem=problem)
+                 deadline=_now() + budget_s, problem=problem)
+    _log_budget(log, settings, budget_s)
     return _drive(s, start_reporter, resumed=False)
 
 
@@ -197,6 +199,7 @@ def resume_run(
     if not state.features or not paths.features.exists():
         raise FactoryError(f"run {run_id} stopped before the Manager split the problem; start a new run instead")
     apply_overrides(settings, state.overrides)  # --push, --coder, ... given when the run started
+    budget_s = _budget_s(settings)
     if llm is None or coder is None:
         preflight(settings)
     hooks = hooks or _default_hooks()
@@ -210,7 +213,8 @@ def resume_run(
             features_done=sum(f.status == "done" for f in state.features), features_total=len(state.features))
     state.verdict = None
     s = _Session(settings, llm, coder, hooks, paths, log, state, Path(state.pristine), snapshot(Path(state.pristine)),
-                 deadline=_now() + settings.run_budget_s)
+                 deadline=_now() + budget_s)
+    _log_budget(log, settings, budget_s)
     try:
         s.problem = paths.problem.read_text(encoding="utf-8")
         s.plan = ManagerPlan.model_validate_json(paths.features.read_text(encoding="utf-8"))
@@ -223,6 +227,22 @@ def resume_run(
     if state.profile is None:
         raise FactoryError(f"cannot resume {run_id}: its state has no stack profile")
     return _drive(s, start_reporter, resumed=True)
+
+
+def _budget_s(settings: Settings) -> float:
+    """Seconds this run (or resume) may work: `run_budget_s`, cut to the time left before `stop_at` when it is set."""
+    left = seconds_until_stop(settings.stop_at)
+    if left is None:
+        return settings.run_budget_s
+    if left < 120:
+        raise FactoryError(f"stop_at {settings.stop_at} is less than 2 minutes away or has passed: "
+                           f"set a later time, or set stop_at = \"\" in factory.toml")
+    return min(settings.run_budget_s, left)
+
+
+def _log_budget(log: RunLog, settings: Settings, budget_s: float) -> None:
+    log.log(AGENT, "budget", seconds=round(budget_s), run_budget_s=settings.run_budget_s, stop_at=settings.stop_at,
+            deadline_ts=time.time() + budget_s)
 
 
 # ---- shared driver ----

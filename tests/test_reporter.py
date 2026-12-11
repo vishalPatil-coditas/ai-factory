@@ -535,3 +535,13 @@ def test_build_status_has_a_delivery_field_and_status_md_is_unchanged():
     assert build_status(events, NOW)["delivery"]["build"] is None
     assert render_status_md(status, TEMPLATE, "t", "10:00") == plain  # status.md is a fixed slide format
     assert "PR" not in plain and "merge" not in plain.lower()
+
+
+def test_status_carries_the_latest_deadline():
+    now = datetime(2026, 12, 12, 15, 0, tzinfo=timezone.utc)
+    base = [{"ts": 1.0, "agent": "orchestrator", "kind": "run_start", "run_id": "r1"}]
+    assert build_status(base, now)["deadline_ts"] is None
+    events = [*base, {"ts": 2.0, "agent": "orchestrator", "kind": "budget", "deadline_ts": 500.0},
+              {"ts": 3.0, "agent": "orchestrator", "kind": "run_resume"},
+              {"ts": 4.0, "agent": "orchestrator", "kind": "budget", "deadline_ts": 900.0}]
+    assert build_status(events, now)["deadline_ts"] == 900.0  # a resume's own deadline

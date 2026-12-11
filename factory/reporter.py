@@ -236,12 +236,14 @@ def build_status(events: list[dict], now: datetime, commits: int | None = None,
         task_total = run_end.get("features_total")
     passed, total = _last_test_run(events)
     questions = _open_questions(events, run_end_idx)
+    budget = next((e for e in reversed(events) if e.get("kind") == "budget"), None)  # the latest start or resume
     return {
         "run_id": run_start.get("run_id") if run_start else None,
         "team": run_start.get("team") if run_start else None,
         "stage": last["agent"] if last else None,
         "loop": max(loops) if loops else 0,
         "elapsed_s": round(elapsed),
+        "deadline_ts": budget.get("deadline_ts") if budget else None,
         "tokens": tokens,
         "llm_calls": len(llm_calls),
         "rate_limited": rate_limited,
