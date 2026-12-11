@@ -174,3 +174,24 @@ def test_feature_request_blank_answer_uses_default():
     plan = _plan_obj([])
     text = feature_request(plan.features[0], plan, {"q1": "  "})
     assert "Q: Which python? A (assumed): 3.12" in text
+
+
+def test_contract_of_reads_back_what_feature_request_wrote():
+    from factory.agents.manager import contract_of
+
+    contract = ["def add(a, b) -> int", "POST /api/items returns 201", "two\nlines"]
+    plan = _plan_obj(contract)
+    assert contract_of(feature_request(plan.features[0], plan, {})) == contract
+    assert contract_of(feature_request(_plan_obj([]).features[0], _plan_obj([]), {})) == []
+    assert contract_of("# Feature f1: x\n\nno sections\n") == []
+
+
+def test_manager_prompt_asks_for_examples_coverage_and_names():
+    llm = FakeLLM({"manager": [_plan(1)]})
+    make_features("p", "c", "r", llm, retries=1, max_features=3)
+    prompt = llm.prompts[0][1]
+    assert "`pluck('a')` on `[{a:1},{b:2}]` returns `[1]`" in prompt  # doubled braces render as single ones
+    assert "Every requirement in the problem statement" in prompt
+    assert "pick one name yourself" in prompt
+    assert "changes existing behaviour" in prompt
+    assert "Before you answer, check:" in prompt

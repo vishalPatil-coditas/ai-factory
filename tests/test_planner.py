@@ -60,3 +60,12 @@ def test_make_plan_passes_rules_and_checkable_rule_instruction():
     assert "Login uses Potato." in seen[0]
     assert "acceptance criteria" in seen[0].lower() and "rule" in seen[0].lower()
     make_plan("r", "c", FakeLLM({"planner": [json.dumps(VALID)]}), retries=3)  # rules are optional
+
+
+def test_planner_schema_has_no_contract_and_prompt_names_it():
+    llm = FakeLLM({"planner": [json.dumps(VALID)]})
+    plan = make_plan("r", "c", llm, retries=3)
+    prompt = llm.prompts[0][1]
+    assert '"contract"' not in prompt  # the orchestrator sets it from the feature
+    assert "Fixed contract" in prompt and "never drop or weaken" in prompt
+    assert plan.contract == []
