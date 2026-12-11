@@ -117,6 +117,55 @@ def test_retire_skips_a_partly_named_parametrised_test_and_unknown_files(mini_re
     assert sorted(out.retired) == ["tests.test_calc::test_p[1]", "tests.test_calc::test_p[2]"]
 
 
+def _node_test_repo(tmp_path):
+    """Two node --test files: every JUnit id is "test::<title>", which names no file."""
+    repo = tmp_path / "node-repo"
+    (repo / "client" / "test").mkdir(parents=True)
+    (repo / "client" / "test" / "factory_sidebar.test.js").write_text(
+        'import { test } from "node:test";\n\n'
+        'test("AC1: order is Dashboard, Profile", () => {});\n\n'
+        'test("AC2: each item has a path", () => {});\n', encoding="utf-8")
+    (repo / "client" / "test" / "pomodoro.test.js").write_text(
+        'import { test } from "node:test";\n\ntest("starts at 25 minutes", () => {});\n', encoding="utf-8")
+    git(repo.parent, "init", "-q", str(repo))
+    git(repo, "add", "-A")
+    git(repo, "-c", "user.email=f@x", "-c", "user.name=f", "commit", "-qm", "init")
+    return repo
+
+
+NODE_KNOWN = {"test::AC1: order is Dashboard, Profile", "test::AC2: each item has a path", "test::starts at 25 minutes"}
+
+
+def test_retire_finds_the_file_of_a_node_test_id_by_its_declaration(tmp_path):
+    # run 20261211-214126: "test::AC1: ..." fitted every *.test.js file -> "more than one file could hold it"
+    repo = _node_test_repo(tmp_path)
+    node = BUILTIN["node-jest"]
+    out = retire_tests(repo, node, ["test::AC1: order is Dashboard, Profile"], NODE_KNOWN)
+    assert out.retired == ["test::AC1: order is Dashboard, Profile"] and not out.skipped
+    assert out.files_edited == ["client/test/factory_sidebar.test.js"]
+    text = (repo / "client" / "test" / "factory_sidebar.test.js").read_text(encoding="utf-8")
+    assert "AC1" not in text and "AC2: each item has a path" in text
+    assert "starts at 25 minutes" in (repo / "client" / "test" / "pomodoro.test.js").read_text(encoding="utf-8")
+
+
+def test_retire_removes_a_node_file_when_all_its_tests_are_named(tmp_path):
+    repo = _node_test_repo(tmp_path)
+    named = ["test::AC1: order is Dashboard, Profile", "test::AC2: each item has a path"]
+    out = retire_tests(repo, BUILTIN["node-jest"], named, NODE_KNOWN)
+    assert out.files_removed == ["client/test/factory_sidebar.test.js"] and sorted(out.retired) == named
+    assert (repo / "client" / "test" / "pomodoro.test.js").exists()
+
+
+def test_retire_still_skips_a_title_declared_in_two_files(tmp_path):
+    repo = _node_test_repo(tmp_path)
+    (repo / "client" / "test" / "pomodoro.test.js").write_text(
+        'import { test } from "node:test";\n\ntest("AC1: order is Dashboard, Profile", () => {});\n',
+        encoding="utf-8")
+    out = retire_tests(repo, BUILTIN["node-jest"], ["test::AC1: order is Dashboard, Profile"], NODE_KNOWN)
+    assert out.retired == [] and out.skipped == {"test::AC1: order is Dashboard, Profile":
+                                                 "more than one file could hold it"}
+
+
 # ---- in a run ----
 
 def test_modifying_change_retires_the_old_test_in_a_commit_and_plans_replacements(mini_repo, settings, problem):

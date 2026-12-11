@@ -431,3 +431,34 @@ def test_an_invalid_symbol_pattern_is_reported():
     from factory.stack_setup import _check_regexes
     bad = PYTEST.model_copy(update={"symbol_patterns": ["("]})
     assert _check_regexes(bad).startswith("invalid regex '('")
+
+
+def test_a_guessed_setup_accepts_assertion_failures_and_rejects_broken_files():
+    # run 20261211-214126: the guessed node-test setup only accepted "missing name" errors, so every correct test of
+    # a reorder (it can only fail on an assertion) was rejected three times
+    from factory.stack_setup import _with_standard_reasons
+    from factory.verifier import failed_for_right_reason
+    guessed = PYTEST.model_copy(update={"name": "node-test", "wrong_reason": [], "right_reason": [
+        "Cannot find module", "is not a function", "is not defined"]})
+    before = ("testCodeFailure: Expected values to be strictly deep-equal:\n+ actual - expected\n\n"
+              "  [\n    'Dashboard',\n+   'Profile',")
+    assert not failed_for_right_reason(before, guessed)
+    fixed = _with_standard_reasons(guessed)
+    assert failed_for_right_reason(before, fixed)
+    for detail in ["AssertionError: 1 == 2", "ERR_ASSERTION: values differ",
+                   "org.opentest4j.AssertionFailedError: expected: <3> but was: <2>", "assert 2 == 3"]:
+        assert failed_for_right_reason(detail, fixed), detail
+    for detail in ["ReferenceError: require is not defined in ES module scope",
+                   "SyntaxError: Unexpected token '<'", "SyntaxError: Expected ';'"]:
+        assert not failed_for_right_reason(detail, fixed), detail
+    assert fixed.right_reason[:3] == guessed.right_reason  # the model's own rules stay, first
+    assert _with_standard_reasons(fixed) == fixed
+
+
+def test_the_guessed_setup_in_use_has_the_standard_reasons(mini_repo, env, monkeypatch):
+    run_dir, log = env
+    monkeypatch.setattr(stack_setup, "detect_profiles", lambda repo: [])
+    res = resolve_stack(mini_repo, _settings(), FakeLLM({"stack": [_profile_json(_fake("llm-good"))]}), log, run_dir,
+                        _no_ask)
+    assert res.source == "llm"
+    assert "AssertionError" in res.profile.right_reason and "require is not defined" in res.profile.wrong_reason

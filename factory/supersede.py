@@ -348,20 +348,39 @@ def remove_declaration(rel: str, text: str, test_id: str) -> str | None:
     return None
 
 
+def _holders(repo: Path, test_id: str, files: list[str], texts: dict[str, str]) -> set[str]:
+    """The files that hold a test id. When its owner part fits several files (node --test reports every test under
+    the class name "test"), the one file whose text declares the test, if exactly one does."""
+    owners = owning_files(test_id, files)
+    if len(owners) < 2:
+        return owners
+    declaring = set()
+    for rel in owners:
+        if rel not in texts:
+            try:
+                texts[rel] = (repo / rel).read_text(encoding="utf-8")
+            except (OSError, UnicodeDecodeError):
+                texts[rel] = ""
+        if remove_declaration(rel, texts[rel], test_id) is not None:
+            declaring.add(rel)
+    return declaring if len(declaring) == 1 else owners
+
+
 def retire_tests(repo: Path, profile: StackProfile, ids: list[str], known: set[str]) -> Retirement:
     """Remove the named tests from the working tree (no commit). A file whose every known test is named is deleted; a
     parametrised test is removed only when all its cases are named."""
     out = Retirement()
     files = tracked_test_files(repo, profile)
+    texts: dict[str, str] = {}
     by_file: dict[str, list[str]] = {}
     for test_id in ids:
-        owners = owning_files(test_id, files)
+        owners = _holders(repo, test_id, files, texts)
         if len(owners) != 1:
             out.skipped[test_id] = "no test file holds it" if not owners else "more than one file could hold it"
             continue
         by_file.setdefault(owners.pop(), []).append(test_id)
     for rel, named in sorted(by_file.items()):
-        in_file = {i for i in known if rel in owning_files(i, files)} | set(named)
+        in_file = {i for i in known if rel in _holders(repo, i, files, texts)} | set(named)
         path = repo / rel
         if in_file <= set(named):
             path.unlink(missing_ok=True)

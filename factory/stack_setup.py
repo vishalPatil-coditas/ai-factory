@@ -57,6 +57,26 @@ _BROKEN_TEST_FILE = [
     r"SyntaxError(?!.*does not provide an export named)",
 ]
 
+# A failed assertion in a new test means "the code does not do this yet": the right reason, in any language. A
+# guessed setup's own right_reason often lists only "missing name" errors, which rejects every correct test of a
+# change to existing behaviour (run 20261211-214126: a reorder can only fail on an assertion). Guessed setups get
+# these added; _BROKEN_TEST_FILE is added to their wrong_reason, which is checked first.
+_ASSERTION_FAILURE = [
+    r"AssertionError",
+    r"AssertionFailedError",
+    r"ERR_ASSERTION",
+    r"(?i)\bassert(?:ion)?\b",
+    r"(?i)\bexpected\b",
+]
+
+
+def _with_standard_reasons(profile: StackProfile) -> StackProfile:
+    """A guessed profile that accepts assertion failures and rejects test files that cannot load."""
+    right = list(dict.fromkeys([*profile.right_reason, *_ASSERTION_FAILURE]))
+    wrong = list(dict.fromkeys([*profile.wrong_reason, *_BROKEN_TEST_FILE]))
+    return profile.model_copy(update={"right_reason": right, "wrong_reason": wrong})
+
+
 _GENERIC = StackProfile(
     name="custom",
     detect=[],
@@ -326,7 +346,7 @@ def resolve_stack(
         if feedback:
             log.log("stack", "stack_try", name=profile.name, source="llm", ok=False, reason=feedback)
             continue
-        resolved = attempt(profile, "llm")
+        resolved = attempt(_with_standard_reasons(profile), "llm")
         if not isinstance(resolved, str):
             return resolved
         feedback = resolved
