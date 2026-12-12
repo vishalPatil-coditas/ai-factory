@@ -101,15 +101,28 @@ def _last(events: list[dict], kind: str) -> dict | None:
     return next((e for e in reversed(events) if e.get("kind") == kind), None)
 
 
+def readable_cmd(cmd: list[str]) -> str:
+    """The test command as a person would type it: the factory's placeholders filled in."""
+    words = {"{python}": "python", "{junit}": "<junit report>"}
+    return " ".join(words.get(part, part) for part in cmd)
+
+
 def _tested_lines(state, events: list[dict]) -> list[str]:
     lines = []
     baseline = _last(events, "stack_baseline")
+    again = next((e for e in events if e.get("kind") == "baseline"), None)  # the first feature's own baseline
     if baseline:
-        lines.append(f"- Baseline before any change: {baseline.get('passed', 0)} tests passing, "
-                     f"{baseline.get('failed', 0)} already failing.")
+        failed = baseline.get("failed", 0)
+        line = f"- Baseline before any change: {baseline.get('passed', 0)} tests passing, {failed} failing."
+        if again is not None and failed and again.get("failed", 0) < failed:
+            line += (f" Run again just before the first feature, {again.get('failed', 0)} failed: the others are "
+                     "flaky (they fail on a first, cold run), not broken.")
+        elif failed:
+            line += " The factory left those as they were and kept every other test passing."
+        lines.append(line)
     profile = getattr(state, "profile", None)
     if profile is not None:
-        lines.append(f"- Test command ({profile.name}): `{' '.join(profile.test_cmd)}`")
+        lines.append(f"- Test command ({profile.name}): `{readable_cmd(profile.test_cmd)}`")
     for f in state.features:
         review = {True: "approved", False: "not approved", None: "not reviewed"}[f.reviewer_approved]
         lines.append(f"- {f.id} {_line(f.title, 120)}: {f.status}; new tests {f.new_passed} of {f.new_total} passing; "

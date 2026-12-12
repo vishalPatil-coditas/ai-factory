@@ -426,3 +426,70 @@ def test_a_failing_migrate_still_asks_when_the_ports_are_taken(tmp_path):
     assert services.ensure(repo, Settings(), RunLog(tmp_path / "e.jsonl"), lambda q: asked.append(q),
                            run=run) is False
     assert "db:migrate" in asked[0].question
+
+
+# ---- run 20261212-114318: review over test files, a misplaced hold-out, the FACTORY.md baseline ----
+
+RUN_REVIEW = ('(c) criterion: "The change is limited to reordering the existing toggles in '
+              'packages/frontend/src/components/layout/Header.tsx and updating assertions in '
+              'packages/frontend/src/components/layout/Header.test.tsx." The diff adds '
+              'packages/frontend/src/components/layout/factory_header_view_mode_order.test.tsx instead of updating '
+              'Header.test.tsx; move the assertions into Header.test.tsx and remove the extra test files.')
+
+
+def test_a_review_about_test_files_only_is_dropped():
+    from factory.agents.reviewer import cited_only
+    from factory.schemas import ReviewResult
+
+    real = "(c) criterion: \"order\" packages/frontend/src/components/layout/Header.tsx still renders List first"
+    secret = "(b) security: factory_header.test.tsx hard-codes an API token"
+    result, dropped = cited_only(ReviewResult(approved=False, required_changes=[RUN_REVIEW]))
+    assert result.approved and dropped == [RUN_REVIEW]
+    result, _ = cited_only(ReviewResult(approved=False, required_changes=[RUN_REVIEW, real, secret]))
+    assert result.required_changes == [real, secret]
+
+
+def test_the_reviewer_never_sees_test_files_in_the_contract():
+    from factory.agents import reviewer
+    from factory.schemas import Plan, ReviewResult
+
+    seen = {}
+
+    class LLM:
+        def complete_json(self, alias, messages, model, agent, retries):
+            seen["prompt"] = messages[0]["content"]
+            return ReviewResult(approved=True, required_changes=[])
+
+    plan = Plan(summary="s", acceptance_criteria=["a"], tasks=[{"id": "t1", "description": "d", "files": ["x.ts"]}],
+                test_plan=[], assumptions=[], contract=["src/Header.tsx", "src/Header.test.tsx", "Header"])
+    reviewer.review("diff", "checklist", plan, LLM(), 0)
+    contract = seen["prompt"].split("Fixed contract (use these names exactly):", 1)[1].split("Test status", 1)[0]
+    assert "src/Header.tsx" in contract and "Header.test.tsx" not in contract
+
+
+def test_a_hold_out_file_listed_as_visible_is_kept_hidden(tmp_path):
+    from factory.agents.test_writer import _validating_models
+    from factory.stacks import BUILTIN
+
+    model = _validating_models(tmp_path, BUILTIN["pnpm-vitest"])
+    files = model.model_validate({"files": [{"path": "src/factory_order.test.tsx", "content": "a"},
+                                            {"path": "src/factory_order_holdout.test.tsx", "content": "b"}]})
+    assert [f.path for f in files.files] == ["src/factory_order.test.tsx"]
+    assert [f.path for f in files.holdout_files] == ["src/factory_order_holdout.test.tsx"]
+    try:
+        model.model_validate({"files": [{"path": "src/factory_order_holdout.test.tsx", "content": "b"}]})
+    except ValueError as exc:
+        assert "visible test file" in str(exc)
+    else:
+        raise AssertionError("a test set with only a hold-out file must be rejected")
+
+
+def test_factory_md_names_flaky_baseline_failures_and_a_readable_command(tmp_path):
+    from factory.stacks import BUILTIN
+
+    state = RunState(run_id="r1", problem_path="p", repo_source="s", pristine="x", url=None, ref=None,
+                     profile=BUILTIN["pnpm-vitest"])
+    events = [{"kind": "stack_baseline", "passed": 467, "failed": 34}, {"kind": "baseline", "passed": 520, "failed": 0}]
+    lines = "\n".join(trail._tested_lines(state, events))
+    assert "34 failing" in lines and "0 failed: the others are flaky" in lines
+    assert "`python -m factory.vitest_workspace <junit report>`" in lines and "{python}" not in lines

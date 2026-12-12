@@ -17,7 +17,7 @@ Rules:
 - Never list test files in any task's "files"; tests are written separately.
 - All file paths are relative to the repo root, use forward slashes, and never contain ".." or drive letters.
 - Do not ask questions. If something is unclear, make a reasonable choice and record it in "assumptions".
-- "acceptance_criteria" must be concrete, checkable behaviours (at least one).
+- "acceptance_criteria" must be concrete, checkable behaviours (at least one). They describe behaviour and source code only: never name test files or say where tests go (the factory writes its own tests in new files), and drop any such wording from the feature request.
 - A criterion must not change behaviour the feature request does not ask to change. Where a criterion restates existing behaviour (for example the order, labels or routes of existing links), it must match what the code does now; if it does not, correct it to the current behaviour and say so in "assumptions". A list of items is not an order unless the request asks for that order.
 - "test_plan" lists what the tests should verify.
 - Follow the repository and organiser rules above. Where a rule can be checked by a test (for example a required

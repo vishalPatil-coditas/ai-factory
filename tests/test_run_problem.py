@@ -254,6 +254,7 @@ def test_second_feature_fails_first_kept_partial(mini_repo, settings, problem):
     assert [f.status for f in out.features] == ["done", "failed"]
     assert out.features[1].summary == "boom again" and out.features[1].attempts == 2
     assert out.final_sha == out.features[0].end_sha  # f1 kept
+    assert (out.paths.run_dir / "requests" / "f1.md").is_file()  # the prompt, for the trail
     assert git(mini_repo, "rev-parse", "factory/r1") == out.features[0].end_sha
 
 

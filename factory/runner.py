@@ -470,7 +470,7 @@ def _run_features(s: _Session) -> None:
     def attempt(index: int, fs: FeatureState, retry_feedback: str | None) -> None:
         feature, from_plan, answers = s.feature_plans[fs.id]
         request = feature_request(feature, from_plan, answers)
-        _best_effort(log, "request", write_atomic, s.paths.run_dir / "requests" / f"{fs.id}.md", request)
+        _best_effort(log, "request", _save_request, s.paths.run_dir, fs.id, request)
         total = len(state.features)
         log.log(AGENT, "feature_start", index=index, total=total, id=fs.id, title=fs.title)
         before = fs.status
@@ -576,6 +576,13 @@ def _wait_for_issues(s: _Session) -> bool:
             return True
     s.log.log(AGENT, "issues_wait_end", reason="no new issue arrived")
     return False
+
+
+def _save_request(run_dir: Path, feature_id: str, request: str) -> None:
+    """The feature request (the prompt the feature's agents work from), for the trail in factory-logs/."""
+    folder = run_dir / "requests"
+    folder.mkdir(parents=True, exist_ok=True)
+    write_atomic(folder / f"{feature_id}.md", request)
 
 
 def _take_changes(s: _Session) -> int:
