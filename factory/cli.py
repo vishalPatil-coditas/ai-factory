@@ -200,7 +200,8 @@ def _print_outcome(outcome) -> int:
         print("note: already_satisfied: the code already does what the problem asks; nothing was changed")
         return 0
     if outcome.verdict == "needs_input":
-        print("warning: needs_input: the problem describes the code differently from how it is; see the report",
+        print("warning: needs_input: the run stopped for an answer it did not get (the problem does not match the "
+              "code, or the database did not start); see the report",
               file=sys.stderr)
     return 0 if outcome.verdict in ("full_green", "partial") else 1
 

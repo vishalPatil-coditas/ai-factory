@@ -390,3 +390,39 @@ def test_trail_rewrites_its_readme_section(tmp_path):
     readme = (paths.repo / "README.md").read_text(encoding="utf-8")
     assert readme.count(trail.BEGIN) == 1 and "- Filters (partly done)" in readme
     assert git(paths.repo, "status", "--porcelain").strip() == ""
+
+
+def test_services_held_by_the_operator_and_a_broken_seed_do_not_stop_the_run(tmp_path):
+    """Run 20261212-113937: compose collided on a port the operator's own containers held, migrate worked, and the
+    seed script was missing from the repo."""
+    repo = _compose_repo(tmp_path)
+    write(repo / "package.json", json.dumps({"scripts": {"db:migrate": "m", "db:seed": "s"}}))
+    calls = []
+
+    def run(cmd, **kw):
+        calls.append(cmd)
+        if cmd[:2] == ["docker", "compose"] and "up" in cmd:
+            return SimpleNamespace(returncode=1, stdout="", stderr="Bind for 127.0.0.1:6379 failed: port is already "
+                                                                    "allocated")
+        failed = cmd[-1] == "db:seed"
+        return SimpleNamespace(returncode=1 if failed else 0, stdout="ERR_MODULE_NOT_FOUND" if failed else "",
+                               stderr="")
+
+    asked = []
+    assert services.ensure(repo, Settings(), RunLog(tmp_path / "e.jsonl"), asked.append, run=run) is True
+    assert asked == [] and ["docker", "compose", "-f", "compose.yaml", "down"] in calls
+
+
+def test_a_failing_migrate_still_asks_when_the_ports_are_taken(tmp_path):
+    repo = _compose_repo(tmp_path)
+    write(repo / "package.json", json.dumps({"scripts": {"db:migrate": "m"}}))
+
+    def run(cmd, **kw):
+        if "up" in cmd:
+            return SimpleNamespace(returncode=1, stdout="address already in use", stderr="")
+        return SimpleNamespace(returncode=1 if cmd[-1] == "db:migrate" else 0, stdout="ECONNREFUSED", stderr="")
+
+    asked = []
+    assert services.ensure(repo, Settings(), RunLog(tmp_path / "e.jsonl"), lambda q: asked.append(q),
+                           run=run) is False
+    assert "db:migrate" in asked[0].question
