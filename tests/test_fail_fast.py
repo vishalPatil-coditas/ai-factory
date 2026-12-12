@@ -275,3 +275,34 @@ def test_served_by_reads_the_model_and_the_proxy_headers():
 def test_factory_toml_has_the_fail_fast_settings():
     s = load_settings(Path(__file__).resolve().parent.parent / "factory.toml")
     assert (s.coder_map_tokens, s.provider_wait_s, s.provider_error_cap, s.coder_typecheck) == (512, 60, 3, True)
+
+
+# ---- setup_errors (new test files the feature can never make type-check) ----
+
+TURBO_OUT = """\
+@lede/frontend:typecheck: > tsc --noEmit
+@lede/frontend:typecheck: src/stores/factory_view_holdout.test.ts(1,42): error TS2591: Cannot find name 'node:fs'. \
+Do you need to install type definitions for node?
+@lede/frontend:typecheck: src/stores/factory_view_holdout.test.ts(2,1): error TS2307: Cannot find module \
+'node:path' or its corresponding type declarations.
+@lede/frontend:typecheck: src/stores/factory_view.test.ts(3,10): error TS2305: Module '"./ui.store"' has no \
+exported member 'DEFAULT_VIEW'.
+@lede/frontend:typecheck: src/stores/factory_view.test.ts(4,1): error TS2582: Cannot find name 'describe'. Do you \
+need to install type definitions for a test runner?
+@lede/frontend:typecheck: src/other.ts(1,1): error TS2591: Cannot find name 'process'.
+@lede/frontend:typecheck: src/stores/factory_view.test.ts(5,1): error TS2307: Cannot find module './viewMode'.
+"""
+FILES = ["packages/frontend/src/stores/factory_view_holdout.test.ts", "packages/frontend/src/stores/factory_view.test.ts"]
+
+
+def test_setup_errors_keeps_only_type_setup_errors_in_the_new_test_files():
+    found = typecheck.setup_errors(TURBO_OUT, FILES)
+    assert [line.split(": error ")[1][:6] for line in found] == ["TS2591", "TS2307", "TS2582"]
+    assert all(line.startswith("src/stores/factory_view") for line in found)  # turbo's prefix is gone
+    # a missing export or module is the missing feature: the Coder adds it, so it is never flagged
+    assert not any("DEFAULT_VIEW" in line or "./viewMode" in line for line in found)
+
+
+def test_setup_errors_matches_files_by_path_suffix_only():
+    assert typecheck.setup_errors(TURBO_OUT, ["packages/frontend/src/other.test.ts"]) == []
+    assert typecheck.setup_errors(TURBO_OUT, ["src/other.ts"]) == ["src/other.ts(1,1): error TS2591: Cannot find name 'process'."]

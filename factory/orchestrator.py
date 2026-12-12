@@ -71,6 +71,7 @@ from factory.verifier import (
     run_lint,
     run_tests,
     summarize_failures,
+    new_test_type_errors,
     wrong_reason_rule,
 )
 from factory.workspace import (
@@ -168,6 +169,16 @@ def _wrong_reason_feedback(wrong: dict[str, str], profile: StackProfile) -> str:
                for test_id, detail in wrong.items()],
         rule="before the feature exists, every new test must fail only because the feature is missing (a missing "
              "module or name, a wrong signature, or a failed assertion); fix the test code, not the feature")])
+
+
+def _type_error_feedback(errors: list[str]) -> str:
+    """New test files the repo's type check rejects for a reason the feature can never fix."""
+    return render([Finding(
+        "test_types", f"the repository's type check rejects your test files ({len(errors)} error(s))",
+        where=errors[:20],
+        rule="the build type-checks test files too, with the package's own tsconfig: use only what that package "
+             "already has types for. No Node built-ins (node:fs, node:path, process, __dirname) in a browser "
+             "package, and no reading the repository's files from a test; test the code's behaviour instead")])
 
 
 def _not_collected_feedback(r: TestResult, files: list[str], profile: StackProfile) -> str:
@@ -582,6 +593,17 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 _remove(repo, holdout)
                 holdout = []
                 tw_feedback = guards.FEEDBACK_HEAD + guards.format_hits(blocked)
+                continue
+            # the hold-out is stashed out of the repo for every loop, so its type errors would surface only in the
+            # build check at the end (run 20261212-134502): check every new file now, while all are in the repo
+            typed = new_test_type_errors(repo, profile, visible_rel + holdout, settings.build_timeout_s) \
+                if settings.test_typecheck and settings.build_check else []
+            if typed:
+                log("tests_type_errors", attempt=attempt, errors=typed[:20])
+                remove_tests(visible)
+                _remove(repo, holdout)
+                holdout = []
+                tw_feedback = _type_error_feedback(typed)
                 continue
             r = tests(f"tests-{attempt}")
             check = _check_new_tests(r, baseline, visible_rel + holdout, profile)

@@ -40,7 +40,7 @@ STAGES: list[dict] = [
     {"id": "planner", "label": "Planner", "sub": "writes the plan", "group": "feature", "slot": (1, 0),
      "kinds": ("feature_start",), "agents": ("planner",)},
     {"id": "test_writer", "label": "Test Writer", "sub": "visible + hold-out", "group": "feature", "slot": (1, 1),
-     "kinds": ("tests_written", "tests_wrong_reason", "tests_revised", "tests_reassessed", "tests_reassess_failed",
+     "kinds": ("tests_written", "tests_wrong_reason", "tests_type_errors", "tests_revised", "tests_reassessed", "tests_reassess_failed",
                "tests_superseded", "tests_supersede_failed", "tests_supersede_capped"), "agents": ("test_writer",)},
     {"id": "coder", "label": "Coder", "sub": "Aider, guarded edits", "group": "feature", "slot": (1, 2),
      "kinds": ("destructive_blocked",), "agents": ("coder",)},

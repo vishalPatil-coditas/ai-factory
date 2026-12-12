@@ -29,6 +29,8 @@ Stack notes:
 {feedback}
 Rules:
 - Test only the behaviour described by the acceptance criteria and the test plan. Do not test internals.
+- Tests run the code; they never inspect the repository. Do not read source files, check that files exist or are unchanged, or grep code from a test. A criterion that only limits which files, packages or layers change (for example "no backend files change") gets no test: the reviewer checks it in the diff.
+- Use only what the test file's own package already has types and dependencies for; the build type-checks test files too. In a browser package, no Node built-ins (`node:fs`, `node:path`, `process`, `__dirname`).
 - Everything the feature does not set out to change keeps its current behaviour, and the existing tests above decide what that is. Never write a test that contradicts an existing test: where a criterion restates existing behaviour (for example the order, names or routes of existing links) and differs from what an existing test expects, follow the existing test. A list of items in the problem is not an order unless the problem asks for that order.
 - Use every Fixed contract name (function, class, endpoint, file name, signature) EXACTLY as written above, so that tests written now match the code written later.
 - Import the code under test the same way the existing tests do: through the public entry point the example test uses (for example the package itself or `src/index.ts`), not through internal files.
@@ -48,6 +50,7 @@ Before you answer, check:
 4. Exactly one hold-out file, with "factory" and "holdout" in its name.
 5. Every test name starts with its AC tag (visible and hold-out tests).
 6. No test contradicts an existing test shown above.
+7. No test reads, lists or checks the repository's files, and no test file imports a Node built-in in a browser package.
 
 Respond with JSON matching this schema:
 {schema}

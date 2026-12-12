@@ -25,6 +25,7 @@ from factory.intake import redact_url
 from factory.proc import is_secret_env_name, run_with_timeout
 from factory.stacks import (
     BUILTIN,
+    TYPECHECK_SCRIPTS,
     StackProfile,
     build_commands,
     is_artifact,
@@ -32,6 +33,7 @@ from factory.stacks import (
     render_cmd,
     render_env,
 )
+from factory.typecheck import setup_errors
 from factory.workspace import _git, changed_files, diff_text
 
 OUTPUT_TAIL_CHARS = 8000
@@ -414,6 +416,36 @@ def run_build(repo: Path, profile: StackProfile, timeout_s: int, python: str | N
         if result.status != "passed":
             return result
     return BuildResult("passed", _joined(cmds), result.tail)
+
+
+def typecheck_commands(profile: StackProfile, repo: Path) -> list[list[str]]:
+    """The build commands that only type-check (a `typecheck`-like script, or tsc itself): fast, and their output
+    names the file of every error."""
+    return [cmd for cmd in build_commands(profile, repo)
+            if any(t in TYPECHECK_SCRIPTS or Path(t).name in ("tsc", "vue-tsc") for t in cmd)]
+
+
+def new_test_type_errors(repo: Path, profile: StackProfile, files: list[str], timeout_s: int) -> list[str]:
+    """Type-check `repo` with the repo's own type-check commands and return the errors in `files` that the
+    feature's code can never fix (typecheck.setup_errors). New tests fail the type check anyway while the
+    feature is missing; only these errors matter here. No command, a crash or a timeout: no errors (never
+    blocks). The working tree is left as it was."""
+    found: list[str] = []
+    for cmd in typecheck_commands(profile, Path(repo)):
+        if refusal(cmd):
+            continue
+        try:
+            before = _dirty(repo)
+            try:
+                outcome = run_with_timeout([_resolve_argv0(cmd[0], repo), *cmd[1:]], env=_child_env(),
+                                           timeout=timeout_s, cwd=repo)
+            finally:
+                _undo_build_output(repo, before)
+        except (OSError, FactoryError):
+            continue
+        if not outcome.timed_out:
+            found += setup_errors(_clean_text(outcome.output), files)
+    return list(dict.fromkeys(found))
 
 
 def _dirty(repo: Path) -> set[str]:

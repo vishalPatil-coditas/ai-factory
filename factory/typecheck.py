@@ -54,6 +54,37 @@ def errors_for(output: str, files: list[str]) -> str:
     return "\n".join(kept)[:MAX_CHARS]
 
 
+# Errors that say the project's type setup does not cover the code, never that a feature is missing: a test file
+# that uses Node built-ins in a package without Node's types, or a test runner's globals without its types. The
+# feature's code can never fix these, so new tests that cause them are the Test Writer's to fix (run
+# 20261212-134502: a hold-out test imported node:fs in the frontend, every test passed, and only the build check at
+# the end failed, which blocked the merge).
+SETUP_CODES = frozenset({"TS2580", "TS2582", "TS2591", "TS2592", "TS2593", "TS2688"})
+_ANY_ERROR = re.compile(r"(?P<path>[^\s(:]+\.[cm]?[jt]sx?)\(\d+,\d+\): error (?P<code>TS\d+): (?P<msg>.*)")
+_NODE_MODULE = re.compile(r"Cannot find module 'node:")
+
+
+def _same_file(reported: str, rel: str) -> bool:
+    """`reported` is relative to the package tsc ran in (a monorepo prints src/x.ts for packages/web/src/x.ts) or
+    absolute; `rel` is relative to the repo root."""
+    a, b = _key(reported), _key(rel)
+    return a == b or b.endswith("/" + a) or a.endswith("/" + b)
+
+
+def setup_errors(output: str, files: list[str]) -> list[str]:
+    """The type errors in one of `files` that only the test code can fix (SETUP_CODES, or an import of a `node:`
+    module tsc has no types for), one line each, prefixes such as turbo's `pkg:typecheck: ` removed."""
+    found: list[str] = []
+    for line in output.splitlines():
+        match = _ANY_ERROR.search(line)
+        if not match or not any(_same_file(match.group("path"), f) for f in files):
+            continue
+        if match.group("code") in SETUP_CODES or (match.group("code") == "TS2307"
+                                                   and _NODE_MODULE.search(match.group("msg"))):
+            found.append(match.group(0).strip())
+    return list(dict.fromkeys(found))
+
+
 def main(argv: list[str], repo: Path | None = None) -> int:
     repo = repo or Path.cwd()
     cmd = tsc_command(repo)
