@@ -9,7 +9,7 @@ Operating it on the day: read [docs/BUILD-GUIDE.md](docs/BUILD-GUIDE.md), sectio
 1. **Intake.** A git URL is cloned once into `workspace/<name>` (the pristine copy, never edited); `<name>` is the last two parts of the URL path joined with `-`, for example `acme-shop`. A local path is used as is; with `--ref`, the factory checks that ref out in the given repo (detached HEAD) and refuses if the working tree has uncommitted changes. The factory then works on a separate copy in the runs folder.
 2. **Stack.** It detects the language and test runner from the repo (Python/pytest, Node/Jest or Vitest, Java Maven or Gradle, Go, .NET, Rust, Ruby/RSpec). Each stack is a profile in `factory/stacks.py`. If detection fails it asks for the test command on the screen; with questions off (`--no-questions`) it ends `stack_unknown` instead. Dependencies are installed and the existing tests run once as a baseline.
 3. **Analyst.** Reads the file tree, a symbol index and the rules files, and writes `CONTEXT.md`.
-4. **Manager.** Splits the problem into 1 to 8 ordered features. It may ask up to 5 questions; you answer them on the screen. Only `blocking` questions pause the run, for at most `question_timeout_s` (default 120 s); the others use the Manager's stated assumption straight away. A blocking question left unanswered also falls back to its assumption.
+4. **Manager.** Splits the problem into 1 to `max_features` ordered features (3 in `factory.toml`). Besides the Analyst's context it gets excerpts of the source the problem names (`factory/code_sources.py`: names such as `viewMode` for "view mode", found with `git grep`; logged as `manager_inputs`) and only the title and "Applies when" line of each house standard, and it is told to plan the smallest change. It may ask up to 5 questions; you answer them on the screen. Only `blocking` questions pause the run, for at most `question_timeout_s` (default 120 s); the others use the Manager's stated assumption straight away. A blocking question left unanswered also falls back to its assumption.
 5. **Per feature**, in order, each on top of the last green commit:
    - **Planner**: a plan of up to 6 tasks.
    - **Test writer**: tests the coder can see, plus a **hold-out** file of edge-case tests the coder never sees. Both are checked to fail for the right reason before any code is written.
@@ -197,7 +197,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `rules_dir` | `rules` | Folder of organiser rules, see [rules/README.md](rules/README.md) |
 | `stack` | `auto` | A profile name, or `auto` |
 | `test_cmd` | `[]` | Test command override, as a list of arguments |
-| `max_features` | 8 | Upper limit of features |
+| `max_features` | 8 | Upper limit of features the Manager may plan (`factory.toml` sets 3: hackathon problems are small) |
 | `prices_per_mtok` | empty | USD per 1M tokens per alias, e.g. a `[prices_per_mtok]` table at the end of the file with `planner = 0.5`. Without it the status shows `$0.00` cost (tokens are still counted) |
 | `coder` | `aider` | `aider` or `openhands` |
 | `coder_timeout_s` | 300 | One coder call |
