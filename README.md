@@ -26,7 +26,7 @@ Everything except the Verifier (reporter, reviewer, push, delivery, secrets tool
 ## Prerequisites
 
 - [uv](https://docs.astral.sh/uv/), git, Python 3.12 (`uv python install 3.12`).
-- Free-model API keys for the proxy (the trial used Groq and OpenRouter; see `.env.example`).
+- The Team AIFWD model token for the proxy (`AIFWD_API_KEY` in `.env`; see `.env.example`).
 - The toolchain of the language you will build in (for example Node for TypeScript, a JDK and Maven for Java). The factory installs the project's dependencies but not the language itself.
 
 ## Setup (once per machine)
@@ -165,14 +165,14 @@ The runs folder is `../factory-runs` next to this repo (override with the enviro
 
 ## Models (`litellm.yaml`, proxy key `sk-factory-local`)
 
-Agents never call a provider directly; they use four aliases through the proxy. On Saturday, edit `litellm.yaml` to point them at the organisers' free models. Do not add aliases. The file also has two fallback routes (`coder-fallback`, `openrouter-fallback`) and a `router_settings.fallbacks` block that send failed requests to Groq and OpenRouter. When you switch, edit or delete those too, so that every route uses only the organisers' endpoint.
+Agents never call a provider directly; they use four aliases through the proxy. All four point at the organisers' (Team AIFWD) OpenAI-compatible endpoint, with no fallback routes. Do not add aliases.
 
-| Alias | Used by | Trial model |
+| Alias | Used by | Model |
 |---|---|---|
-| `coder` | Coder | OpenRouter paid `deepseek/deepseek-v4.1-flash-1017`, fallback OpenRouter `nvidia/nemotron-3-ultra-550b-a55b:free`, then Groq `gpt-oss-120b` |
-| `planner` | Manager, planner, test writer, stack setup, change impact | OpenRouter DeepSeek V4.1 Flash 1017, fallback Nemotron, then Groq `gpt-oss-120b` |
-| `reviewer` | Reviewer | OpenRouter DeepSeek V4.1 Flash 1017, fallback Nemotron, then Groq `gpt-oss-120b` |
-| `cheap` | Analyst summary, PR "What changed and why" | OpenRouter DeepSeek V4.1 Flash 1017, fallback Nemotron, then Groq `gpt-oss-120b` |
+| `coder` | Coder | Team AIFWD `qwen3-coder-next` (`https://tokens.therixai.com/v1`), no fallback |
+| `planner` | Manager, planner, test writer, stack setup, change impact | Team AIFWD `qwen3-coder-next`, no fallback |
+| `reviewer` | Reviewer | Team AIFWD `qwen3-coder-next`, no fallback |
+| `cheap` | Analyst summary, PR "What changed and why" | Team AIFWD `qwen3-coder-next`, no fallback |
 
 ## Settings
 
