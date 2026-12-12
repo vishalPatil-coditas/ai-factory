@@ -6,7 +6,7 @@ Repository context:
 Example of an existing test file in this repo (copy its style, imports and layout):
 {example}
 
-Current contents of the files the plan changes (read them: your tests must match their real structure, names and module style, not a guess):
+Current contents of the files the plan changes and the files its contract names (read them: your tests must match their real structure, names and module style, not a guess):
 {sources}
 
 Existing tests that check the code this feature touches (they record behaviour the feature must keep):
@@ -29,6 +29,8 @@ Stack notes:
 {feedback}
 Rules:
 - Test only the behaviour described by the acceptance criteria and the test plan. Do not test internals.
+- Test UI through the markup the files above really have. Render the component that contains the element you check, not a page that may only include it. Find elements by the roles, labels and text in that source; never use a test id, label or element the source does not have.
+- If no file above shows where an element is rendered, do not guess: test the state or function behind it instead (for example a store's default value, or what a component renders for a given state).
 - Tests run the code; they never inspect the repository. Do not read source files, check that files exist or are unchanged, or grep code from a test. A criterion that only limits which files, packages or layers change (for example "no backend files change") gets no test: the reviewer checks it in the diff.
 - Use only what the test file's own package already has types and dependencies for; the build type-checks test files too. In a browser package, no Node built-ins (`node:fs`, `node:path`, `process`, `__dirname`).
 - Everything the feature does not set out to change keeps its current behaviour, and the existing tests above decide what that is. Never write a test that contradicts an existing test: where a criterion restates existing behaviour (for example the order, names or routes of existing links) and differs from what an existing test expects, follow the existing test. A list of items in the problem is not an order unless the problem asks for that order.
@@ -50,7 +52,8 @@ Before you answer, check:
 4. Exactly one hold-out file, with "factory" and "holdout" in its name.
 5. Every test name starts with its AC tag (visible and hold-out tests).
 6. No test contradicts an existing test shown above.
-7. No test reads, lists or checks the repository's files, and no test file imports a Node built-in in a browser package.
+7. Every element a test looks for (role, label, text, test id) appears in the files shown above.
+8. No test reads, lists or checks the repository's files, and no test file imports a Node built-in in a browser package.
 
 Respond with JSON matching this schema:
 {schema}

@@ -142,19 +142,28 @@ MAX_SOURCES_CHARS = 30000  # all of them together
 
 
 def plan_sources(repo: Path, plan: Plan, profile: StackProfile) -> str:
-    """The current text of the existing, non-test files the plan's tasks change, for the Test Writer.
+    """The current text of the existing, non-test files the plan's tasks change, then of those its contract names,
+    for the Test Writer.
 
-    Without them it can only guess the shape of the code it tests (field order, names, module style).
-    Long files are cut; files past the total cap are named but not shown.
+    Without them it can only guess the shape of the code it tests (field order, names, module style). The contract
+    names files the feature reads but does not change, such as the components that render a store's state (run
+    20261212-144029: the Test Writer saw only the store and the page, guessed the page's markup, and wrote tests
+    no correct change could pass). Long files are cut; files past the total cap are named but not shown.
     """
     parts: list[str] = []
     total = 0
     seen: set[str] = set()
-    for rel in (f for task in plan.tasks for f in task.files):
+    root = repo.resolve()
+    for rel in (*(f for task in plan.tasks for f in task.files), *plan.contract):
         if rel in seen or is_test_path(profile, rel):
             continue
         seen.add(rel)
         path = repo / rel
+        try:
+            if not path.resolve().is_relative_to(root):  # a contract entry is text from the model
+                continue
+        except (OSError, ValueError):
+            continue
         try:
             text = path.read_text(encoding="utf-8") if path.is_file() else None
         except (OSError, UnicodeDecodeError):
