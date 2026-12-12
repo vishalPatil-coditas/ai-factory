@@ -53,7 +53,7 @@ STAGES: list[dict] = [
     {"id": "delivery", "label": "Delivery", "sub": "branch in your repo", "group": None, "slot": (3, 1),
      "kinds": ("delivery", "push"), "agents": ()},
     {"id": "trail", "label": "Trail", "sub": "status.md every 3 min, report.md + ledger", "group": None,
-     "slot": (3, 2.5), "side": True, "kinds": ("status_push", "reporter_error", "run_end"), "agents": ("reporter",)},
+     "slot": (3, 2.5), "side": True, "kinds": ("status_push", "floor_push", "reporter_error", "run_end"), "agents": ("reporter",)},
     {"id": "build_check", "label": "Build check", "sub": "repo's own build", "group": "ship", "slot": (4, 0),
      "kinds": ("build_check", "build_found"), "agents": ()},
     {"id": "pr", "label": "Pull request", "sub": "summary + ledger", "group": "ship", "slot": (4, 1),

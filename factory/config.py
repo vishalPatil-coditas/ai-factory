@@ -46,7 +46,7 @@ class Settings(BaseModel):
     question_timeout_s: int = 120
     ask_questions: bool = True
     status_export_path: Path | None = None
-    team_name: str = "ai-factory"
+    team_name: str = "PromptStorm"
     reviewer_max_rejections: int = 2  # at 1 the review points never reached the Coder (runs of 11 Dec)
     reviewer_cited_only: bool = True
     destructive_guard: bool = True  # block destructive operations in code the agents add, before anything runs it
@@ -83,6 +83,9 @@ class Settings(BaseModel):
     status_timeout_s: float = 5.0
     status_retries: int = 2
     status_queue_max: int = 500  # unsent payloads kept in status-outbox.jsonl
+    # Factory Floor live screen (factory/floor.py): URL and token come from FACTORY_FLOOR_URL / FACTORY_FLOOR_TOKEN
+    # in the environment or .env; this is only how often a heartbeat goes out
+    floor_interval_s: float = 60
     # security gate before each green commit (factory/security.py)
     security_check: bool = True
     security_semgrep: bool = True

@@ -23,6 +23,7 @@ from factory.coders.base import CoderAdapter
 from factory.config import Settings, seconds_until_stop
 from factory.errors import FactoryError
 from factory.events import RunLog
+from factory.floor import start_floor
 from factory.guards import scrub_process_env
 from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
@@ -267,6 +268,10 @@ def _log_budget(log: RunLog, settings: Settings, budget_s: float) -> None:
 
 def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
     settings, log, paths = s.settings, s.log, s.paths
+    # the Factory Floor screen: reads its URL and token before the environment is scrubbed; None when not configured
+    floor = _best_effort(log, "floor", start_floor, settings, log)
+    floor_verdict: str | None = None
+    floor_error: BaseException | None = None
     if settings.guard_env:  # before any child process starts: tests, installs, the Coder, the reporter
         log.log("orchestrator", "env_guard", removed=scrub_process_env(settings.guard_env_keep),
                 kept=sorted(settings.guard_env_keep))
@@ -279,9 +284,12 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
             else:
                 verdict = "stack_unknown"
         except BaseException as exc:  # incl. KeyboardInterrupt: record it, then let it propagate unchanged
+            floor_error = exc
             _fail(s, exc)
             raise
-        return _conclude(s, verdict)
+        outcome = _conclude(s, verdict)
+        floor_verdict = outcome.verdict
+        return outcome
     finally:
         # the final snapshot includes run_end; the reporter would have written it too, but not if it never started
         status = _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root, settings.team_name,
@@ -290,6 +298,8 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
             _best_effort(log, "status_push", push_status, status, paths.run_dir, settings, log)
         if reporter is not None:
             _best_effort(log, "stop", _stop_reporter, reporter)
+        if floor is not None:  # `done` for a finished run; a last `blocked` heartbeat for one that stopped
+            _best_effort(log, "floor_end", floor.finish, floor_verdict, floor_error)
 
 
 def _prepare(s: _Session) -> bool:
