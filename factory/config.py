@@ -76,8 +76,8 @@ class Settings(BaseModel):
     browser_max_pages: int = 5  # the home page plus the app's own links, clicked one by one
     # the run's trail committed into the repo: factory-logs/<run id>/, FACTORY.md, README section (factory/trail.py)
     trail: bool = True
-    # new GitHub issues of the repo become change requests (factory/issues.py)
-    issues: bool = True
+    # new GitHub issues of the repo become change requests (factory/issues.py); off: the run never reads issues
+    issues: bool = False
     issues_watch_s: int = 0  # after the last feature, keep looking for new issues this long (0: do not wait)
     pr_review: bool = True  # post the factory's review as a comment on the pull request
     merge: bool = False  # squash-merge the pull request when every gate and the repo's checks pass (needs push)

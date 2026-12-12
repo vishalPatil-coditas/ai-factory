@@ -134,6 +134,7 @@ class FakeGh:
 
 
 URL = "https://github.com/acme/shop.git"
+ON = Settings(issues=True)  # off by default
 SINCE = 1_800_000_000.0  # 2027-01-15
 
 
@@ -148,19 +149,19 @@ def test_new_issues_become_change_requests_once(tmp_path):
         {"number": 4, "title": "factory: CI checks failed: test", "body": "", "createdAt": _iso(SINCE + 90)},
     ]
     log = RunLog(tmp_path / "e.jsonl")
-    queued = issues.poll(tmp_path, URL, SINCE, Settings(), log, gh=FakeGh(listing))
+    queued = issues.poll(tmp_path, URL, SINCE, ON, log, gh=FakeGh(listing))
     assert len(queued) == 1
     text = (tmp_path / "changes" / f"{queued[0]}.md").read_text(encoding="utf-8")
     assert text.startswith("GitHub issue #3: Add tags") and "Tasks can have tags." in text
-    assert issues.poll(tmp_path, URL, SINCE, Settings(), log, gh=FakeGh(listing)) == []  # never twice
+    assert issues.poll(tmp_path, URL, SINCE, ON, log, gh=FakeGh(listing)) == []  # never twice
     assert [e["number"] for e in log.read() if e["kind"] == "issue_taken"] == [3]
 
 
 def test_issue_poll_failures_are_logged_not_raised(tmp_path):
     log = RunLog(tmp_path / "e.jsonl")
-    assert issues.poll(tmp_path, URL, SINCE, Settings(), log, gh=FakeGh(None, code=1)) == []
+    assert issues.poll(tmp_path, URL, SINCE, ON, log, gh=FakeGh(None, code=1)) == []
     assert log.read()[-1]["kind"] == "issues_poll" and log.read()[-1]["ok"] is False
-    assert issues.poll(tmp_path, "/local/repo", SINCE, Settings(), log, gh=FakeGh([])) == []
+    assert issues.poll(tmp_path, "/local/repo", SINCE, ON, log, gh=FakeGh([])) == []
     assert issues.poll(tmp_path, URL, SINCE, Settings(issues=False), log, gh=FakeGh([])) == []
 
 
@@ -169,13 +170,19 @@ def test_wait_for_issues_is_off_by_default(tmp_path):
     assert runner._wait_for_issues(s) is False
 
 
+def test_issues_are_never_read_by_default(tmp_path):
+    gh = FakeGh([{"number": 3, "title": "Add tags", "body": "", "createdAt": _iso(SINCE + 60)}])
+    assert issues.poll(tmp_path, URL, SINCE, Settings(), RunLog(tmp_path / "e.jsonl"), gh=gh) == []
+    assert gh.calls == []
+
+
 def test_wait_for_issues_returns_when_one_arrives(tmp_path, monkeypatch):
     clock = [0.0]
     monkeypatch.setattr(runner, "_now", lambda: clock[0])
     monkeypatch.setattr(runner, "_sleep", lambda sec: clock.__setitem__(0, clock[0] + sec))
     polls = []
     monkeypatch.setattr(runner, "poll_issues", lambda *a: polls.append(1) or (["cr-1"] if len(polls) == 2 else []))
-    s = SimpleNamespace(settings=Settings(issues_watch_s=600), state=SimpleNamespace(url=URL, features=[]),
+    s = SimpleNamespace(settings=Settings(issues=True, issues_watch_s=600), state=SimpleNamespace(url=URL, features=[]),
                         paths=SimpleNamespace(run_dir=tmp_path), log=RunLog(tmp_path / "e.jsonl"), deadline=10_000,
                         issues_since=1.0)
     assert runner._wait_for_issues(s) is True
@@ -187,7 +194,7 @@ def test_wait_for_issues_ends_at_the_watch_limit(tmp_path, monkeypatch):
     monkeypatch.setattr(runner, "_now", lambda: clock[0])
     monkeypatch.setattr(runner, "_sleep", lambda sec: clock.__setitem__(0, clock[0] + sec))
     monkeypatch.setattr(runner, "poll_issues", lambda *a: [])
-    s = SimpleNamespace(settings=Settings(issues_watch_s=150), state=SimpleNamespace(url=URL, features=[]),
+    s = SimpleNamespace(settings=Settings(issues=True, issues_watch_s=150), state=SimpleNamespace(url=URL, features=[]),
                         paths=SimpleNamespace(run_dir=tmp_path), log=RunLog(tmp_path / "e.jsonl"), deadline=10_000,
                         issues_since=1.0)
     assert runner._wait_for_issues(s) is False
