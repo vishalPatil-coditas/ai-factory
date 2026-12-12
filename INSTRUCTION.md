@@ -175,6 +175,16 @@ Open the report with **Open report** or read `<runs folder>/<run id>/report.md`.
 - the Delivery section (build, pull request, checks, merge, deploy);
 - the guardrails table, token usage, and known-failing baseline tests.
 
+### The trail in the delivered repo
+
+At the end of a run that built something (and before each mid-run push), the factory commits a trail into the repo itself, in one commit. Nobody writes it by hand. It is built from the run's events, with no model call, and secrets are redacted first.
+
+- **`FACTORY.md`** at the root: how the factory works, how it tested its own work, the decisions it made and why, and where it got stuck and what the operator did.
+- **`factory-logs/<run id>/`**: the event log (every agent's steps, model calls and test runs), the problem, the plan, each feature's plan and request, questions and answers, change requests, the impact check, the last report, browser screenshots, and `prompts/` with the agent prompt templates. `.env` files are never copied.
+- **`README.md`**: a "Changes by the factory" section between markers. It is rebuilt on every run, so earlier runs' entries stay.
+
+To switch the trail off, set `trail = false` in `factory.toml`. The code is in `factory/trail.py`.
+
 Exit codes of `run` and `resume`: 0 for `full_green` or `partial`, 2 for `no_progress`, 1 for anything else, 130 after Ctrl+C.
 
 ## 7. Settings you are likely to change
