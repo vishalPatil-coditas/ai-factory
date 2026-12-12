@@ -51,6 +51,10 @@ def nodes_of(graph: dict) -> dict:
     return {n["id"]: n for n in graph["nodes"]}
 
 
+def edges_by(graph: dict) -> dict:
+    return {(e["source"], e["target"]): e for e in graph["edges"]}
+
+
 def test_every_stage_of_the_diagram_is_a_node():
     g = build_workflow([], {}, active=False, now=NOW)
     nodes = nodes_of(g)
@@ -181,9 +185,40 @@ def test_failed_ci_checks_and_optional_steps_after_the_run():
     assert nodes["ci_checks"]["status"] in ("failed", "completed")
     assert nodes["merge"]["status"] == "idle" and nodes["merge"]["note"] == "not ticked"
     assert nodes["deploy"]["status"] == "idle"
-    assert nodes["trail"]["status"] == "completed" and g["verdict"] == "partial"
+    assert nodes["trail"]["status"] == "idle" and nodes["trail"]["background"] and g["verdict"] == "partial"
+    assert nodes["trail"]["duration_s"] is None and nodes["trail"]["note"] == "no writes yet"
     assert not g["running"] and g["current"] is None
     assert {n["status"] for n in g["nodes"]} <= {"idle", "completed", "failed"}
+
+
+def test_trail_pushes_never_take_the_running_stage():
+    log = start_run(Log())
+    log("orchestrator", "feature_start", id="F1", title="Tags", index=1, total=2)
+    log("coder", "llm_call", feature="F1", ok=True, latency_s=3.0, prompt_tokens=10, completion_tokens=5)
+    log("reporter", "floor_push", type="heartbeat", host="floor", ok=True, http_status=200)
+    log("reporter", "status_write", files=["status.json", "status.md"], features_done=0, tests="0 of 0")
+    g = build_workflow(log.events, {}, active=True, now=log.ts + 2)
+    nodes = nodes_of(g)
+    assert g["current"] == "coder" and nodes["coder"]["status"] == "running"
+    trail = nodes["trail"]
+    assert trail["status"] == "running" and trail["background"] and trail["note"] == "sent 2s ago"
+    assert trail["metrics"]["writes"] == 1 and trail["metrics"]["pushes"] == 1
+    assert [e["kind"] for e in trail["logs"]] == ["floor_push", "status_write"]
+    assert edges_by(g)[("group:feature", "trail")]["active"]
+    # a few seconds later the trail rests again; the coder still holds the run
+    later = build_workflow(log.events, {}, active=True, now=log.ts + 60)
+    assert nodes_of(later)["trail"]["status"] == "idle" and nodes_of(later)["trail"]["note"] == "sent 1m ago"
+    assert later["current"] == "coder" and not edges_by(later)[("group:feature", "trail")]["active"]
+    # the trail's own lines are not progress: the heartbeat counts from the coder's last event
+    assert later["health"]["last_event_s"] == 62
+
+
+def test_a_failed_push_marks_the_trail_failed():
+    log = start_run(Log())
+    log("reporter", "status_push", host="organisers", ok=False, error="HTTP 500")
+    g = build_workflow(log.events, {}, active=True, now=log.ts + 30)
+    assert nodes_of(g)["trail"]["status"] == "failed" and nodes_of(g)["trail"]["metrics"]["failed_sends"] == 1
+    assert g["current"] == "manager"
 
 
 def test_pr_checks_failed_marks_ci_checks_failed():

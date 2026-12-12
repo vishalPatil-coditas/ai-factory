@@ -872,7 +872,8 @@ function workflowPanel(runId) {
   const inspector = h("aside", { class: "wf-inspector", "aria-label": "Stage details" });
   const legend = h("div", { class: "wf-legend", "aria-label": "Legend" },
     WF_STATUS.map((s) => h("span", {}, h("i", { class: s }), s)),
-    h("span", {}, h("i", { class: "dashed" }), "optional step"));
+    h("span", {}, h("i", { class: "dashed" }), "optional step"),
+    h("span", {}, h("i", { class: "background" }), "background (blinks when it sends)"));
   const body = h("div", { class: "wf-body" },
     h("div", { class: "wf-toolbar", role: "toolbar", "aria-label": "Graph controls" },
       btn("−", "Zoom out", () => graph.zoomBy(1 / 1.2)), zoomLabel, btn("+", "Zoom in", () => graph.zoomBy(1.2)),
@@ -1127,6 +1128,9 @@ function workflowPanel(runId) {
     };
     const out = [wfKv(overview), h("h4", { text: "Metrics" }), wfKv(node.metrics)];
     if (node.id === "trail") {
+      out.push(h("h4", { text: "Activity" }), wfKv({
+        last_sent: node.last_sent_ts ? fmtTime(node.last_sent_ts) + " (" + (node.note || "") + ")" : "nothing sent yet",
+        how: "blinks for a few seconds each time status.md is written or a status is pushed; every send is in Logs" }));
       out.push(h("h4", { text: "Files" }), h("div", { class: "wf-deps" },
         h("a", { class: "wf-btn", href: runUrl(runId, "status.md"), target: "_blank", rel: "noopener", text: "status.md" }),
         h("a", { class: "wf-btn", href: runUrl(runId, "report.md"), target: "_blank", rel: "noopener", text: "report.md" })));

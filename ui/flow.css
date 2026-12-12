@@ -93,6 +93,12 @@
 .flow-node.status-running .flow-node-box { stroke: var(--wf-running); stroke-width: 2.4; fill: var(--wf-running-bg);
   filter: drop-shadow(0 0 6px color-mix(in srgb, var(--wf-running) 45%, transparent)); animation: flow-glow 2s ease-in-out infinite; }
 .flow-node.status-idle .flow-label, .flow-node.status-idle .flow-sub { opacity: .72; }
+/* a background stage (the trail): muted and dashed; it lights up only while a write or push goes out */
+.flow-node.background .flow-node-box { fill: var(--wf-panel); stroke-dasharray: 3 4; stroke-width: 1.2; }
+.flow-node.background .flow-label { font-size: 13.5px; }
+.flow-node.background.status-idle .flow-label, .flow-node.background.status-idle .flow-sub { opacity: .6; }
+.flow-node.background.status-running .flow-node-box { stroke-width: 1.8; stroke-dasharray: 3 4;
+  filter: drop-shadow(0 0 4px color-mix(in srgb, var(--wf-running) 35%, transparent)); }
 
 /* edges */
 .flow-edge { fill: none; stroke: var(--wf-edge); stroke-width: 1.6; }
@@ -124,6 +130,7 @@
 .wf-legend i.completed { background: var(--wf-completed); }
 .wf-legend i.failed { background: var(--wf-failed); }
 .wf-legend i.dashed { border-radius: 2px; background: none; border: 1.5px dashed var(--wf-muted); }
+.wf-legend i.background { border-radius: 2px; background: var(--wf-panel); border: 1.5px dotted var(--wf-idle); }
 
 /* inspector */
 .wf-inspector { background: var(--wf-chip); border: 1px solid var(--wf-panel-stroke); border-radius: 12px; display: flex;

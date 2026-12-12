@@ -100,6 +100,13 @@ def test_the_stage_follows_the_last_event_that_names_one():
     assert current_stage([]) == floor_stages()[0]
 
 
+def test_the_trails_own_lines_are_quiet_for_the_floor():
+    assert {"status_write", "status_push", "floor_push"} <= set(floor._QUIET_KINDS)
+    events = [{"ts": 1, "agent": "coder", "kind": "llm_call"},
+              {"ts": 2, "agent": "reporter", "kind": "status_write", "files": ["status.md"]}]
+    assert current_stage(events) == "Coder"
+
+
 @pytest.mark.parametrize("status, expected", [
     ({"verdict": None, "questions": [], "stuck_on": "nothing"}, "working"),
     ({"verdict": None, "questions": [{"id": "q1"}], "stuck_on": "waiting"}, "waiting_on_human"),

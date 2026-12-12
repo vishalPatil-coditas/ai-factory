@@ -302,7 +302,7 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
     finally:
         # the final snapshot includes run_end; the reporter would have written it too, but not if it never started
         status = _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root, settings.team_name,
-                              settings.status_export_path, settings.prices_per_mtok)
+                              settings.status_export_path, settings.prices_per_mtok, log)
         if status is not None:
             _best_effort(log, "status_push", push_status, status, paths.run_dir, settings, log)
         if reporter is not None:

@@ -6,6 +6,8 @@ from collections.abc import Callable
 from pathlib import Path
 
 _SECRET_MARKERS = ("gsk_", "sk-or-")  # Groq and OpenRouter key prefixes
+# The trail's own lines (status.md writes, status and Factory Floor pushes): activity worth showing, but not progress
+QUIET_KINDS = ("status_write", "status_push", "floor_push")
 
 
 def _scrub(value):

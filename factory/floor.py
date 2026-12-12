@@ -30,7 +30,7 @@ from pathlib import Path
 from typing import Any
 
 from factory.envfile import parse_env_file
-from factory.events import RunLog
+from factory.events import QUIET_KINDS, RunLog
 from factory.reporter import _task_line, build_status, delivery_info, human_input
 from factory.workflow import CALL_ACTIVE_S, INFRA_AGENTS, STAGES, stage_of
 
@@ -51,7 +51,7 @@ MAX_LINKS = 5
 
 STAGE_LABEL = {s["id"]: s["label"] for s in STAGES if not s.get("side")}  # the trail is a side output, not a step
 FIRST_STAGE = next(iter(STAGE_LABEL.values()))
-_QUIET_KINDS = ("floor_push", "status_push")  # our own log lines: not progress, and they must not wake us
+_QUIET_KINDS = QUIET_KINDS  # our own log lines: not progress, and they must not wake us
 _INTERVENTION_KINDS = ("questions_done", "change_request", "run_resume")
 
 Opener = Callable[..., Any]  # urllib.request.urlopen(request, timeout=...)
