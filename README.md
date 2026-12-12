@@ -124,7 +124,7 @@ An empty URL turns reporting off. The environment wins over `.env`. Reporting ru
 
 **Try it locally:**
 
-1. `uv run factory floor-mock` (accepts the token `dev-token`, team `local`; add `--token alpha=t1 --token beta=t2` for more teams).
+1. `uv run factory floor-mock` (accepts the token `dev-token` for team `PromptStorm`; add `--token alpha=t1 --token beta=t2` for more teams).
 2. Open `http://127.0.0.1:8787/`.
 3. Put the two lines it prints into `.env` and start a run.
 
@@ -177,7 +177,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `team_name` | `ai-factory` | Name in the status report |
+| `team_name` | `PromptStorm` | Name in the status report and on the Factory Floor mock |
 | `run_budget_s` | 10800 | Longest a run or a resume may work, wall clock (3 h) |
 | `stop_at` | `2026-12-12 16:25` | Local clock time at which a run winds up (report, branch, PR), whenever it started: `HH:MM` (today) or `YYYY-MM-DD HH:MM`; `""` = off. The earlier of this and `run_budget_s` wins. A run refuses to start when it is less than 2 minutes away or past. |
 | `feature_budget_s` | 2400 | One feature |

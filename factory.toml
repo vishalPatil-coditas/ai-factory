@@ -18,7 +18,7 @@ run_budget_s = 10800         # longest a run (or a resume) may work: 3 h
 stop_at = "2026-12-12 16:25" # wind up at this local time whenever the run started (factories stop at 4:30); "" = off
 feature_budget_s = 2400      # per-feature wall-clock budget (40 min)
 stack = "auto"               # or a profile name: python-pytest, node-jest, node-vitest, java-maven, ...
-team_name = "ai-factory"
+team_name = "PromptStorm"
 lint_cmd = []
 checklist = "checklists/standards.md"
 standards_check = true       # Coditas standards scan (Potato login, Sunset UI) before each commit; false switches it off

@@ -370,7 +370,7 @@ def _duration(seconds: float) -> str:
     return f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
 
 
-def write_status(run_dir: Path, runs_root: Path, team: str = "ai-factory", export_path: Path | None = None,
+def write_status(run_dir: Path, runs_root: Path, team: str = "PromptStorm", export_path: Path | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     run_dir = Path(run_dir)
     runs_root = Path(runs_root)
@@ -469,7 +469,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--interval", type=float, default=60)
     parser.add_argument("--runs-root", type=Path, default=None)
-    parser.add_argument("--team", default="ai-factory")
+    parser.add_argument("--team", default="PromptStorm")
     parser.add_argument("--export", type=Path, default=None)
     args = parser.parse_args(argv)
     runs_root = args.runs_root or args.run_dir.parent

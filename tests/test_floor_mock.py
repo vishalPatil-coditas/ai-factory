@@ -137,8 +137,8 @@ def test_the_log_never_shows_the_token(state):
 
 
 def test_parse_tokens():
-    assert parse_tokens(None) == {"dev-token": "local"}
-    assert parse_tokens(["alpha=t1", "t2"]) == {"t1": "alpha", "t2": "local"}
+    assert parse_tokens(None) == {"dev-token": "PromptStorm"}
+    assert parse_tokens(["alpha=t1", "t2"]) == {"t1": "alpha", "t2": "PromptStorm"}
 
 
 # ---- over HTTP ----
