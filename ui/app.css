@@ -57,7 +57,10 @@ a { color: var(--coditas-violet); }
   border-bottom: 2px solid transparent; }
 .nav-link:hover, .nav-link.active { color: var(--coditas-violet); }
 .nav-link.active { border-bottom-color: var(--coditas-violet); }
-.active-pill { margin-left: auto; font: 600 0.8125rem/1 var(--font-body); color: #fff; background: var(--coditas-purple);
+.topbar-end { margin-left: auto; display: flex; align-items: center; gap: 16px; min-width: 0; }
+/* the team's PromptStorm logo: white lettering, so it sits on a dark badge to stay readable on the white bar */
+.team-logo { height: 44px; width: auto; display: block; background: #16102E; border-radius: 10px; padding: 3px 10px; }
+.active-pill { font: 600 0.8125rem/1 var(--font-body); color: #fff; background: var(--coditas-purple);
   padding: 8px 14px; border-radius: 999px; text-decoration: none; max-width: 360px; overflow: hidden;
   text-overflow: ellipsis; white-space: nowrap; }
 .active-pill::before { content: ""; display: inline-block; width: 8px; height: 8px; border-radius: 50%; background: var(--coditas-turquoise);
