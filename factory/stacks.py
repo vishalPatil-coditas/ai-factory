@@ -3,7 +3,7 @@
 A profile says how to detect a stack, install its dependencies, run its tests with JUnit XML
 output, which files are tests or runner config (protected), which added lines disable a test,
 and which failures mean "the feature is missing" rather than "the test is broken".
-Commands and report paths come from docs/SATURDAY-BUILD-GUIDE.md section 3.12; profiles other
+Commands and report paths come from docs/BUILD-GUIDE.md section 3.12; profiles other
 than python-pytest and the Node ones are unproven.
 """
 

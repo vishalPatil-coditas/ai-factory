@@ -92,7 +92,6 @@ def test_factory_toml_v2_values():
     s = load_settings(Path(__file__).resolve().parent.parent / "factory.toml")
     assert (s.stack, s.team_name, s.status_interval_s) == ("auto", "ai-factory", 180)
     assert (s.run_budget_s, s.feature_budget_s) == (10800, 2400)
-    assert s.stop_at == "2026-12-12 16:25"  # 5 minutes before the 4:30 stop
     assert s.test_cmd == []
 
 
@@ -139,21 +138,3 @@ def test_unknown_key_in_factory_toml_fails_loudly(tmp_path):
     (tmp_path / "factory.toml").write_text("fix_loop_capp = 3\n")  # typo
     with pytest.raises(ValidationError, match="fix_loop_capp"):
         load_settings(tmp_path / "factory.toml")
-
-
-def test_stop_at_formats():
-    from datetime import datetime
-
-    from factory.config import seconds_until_stop
-
-    assert Settings(stop_at=" 16:25 ").stop_at == "16:25"
-    assert Settings(stop_at="2026-12-12 16:25").stop_at == "2026-12-12 16:25"
-    assert Settings().stop_at == ""
-    for bad in ("4:25pm", "16:60", "24:00", "2026-02-30 10:00", "2026-12-12T16:25"):
-        with pytest.raises(ValueError):
-            Settings(stop_at=bad)
-    now = datetime(2026, 12, 12, 14, 30)
-    assert seconds_until_stop("", now) is None
-    assert seconds_until_stop("16:25", now) == 115 * 60
-    assert seconds_until_stop("2026-12-12 16:25", now) == 115 * 60
-    assert seconds_until_stop("2026-12-12 14:00", now) == -30 * 60

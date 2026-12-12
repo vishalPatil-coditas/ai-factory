@@ -563,7 +563,7 @@ def test_secret_in_green_state_reverted_with_feedback(mini_repo, tmp_path):
 
 def _react_repo(mini_repo: Path) -> None:
     # the Sunset checks apply only to a repo that lists Sunset UI
-    (mini_repo / "package.json").write_text('{"dependencies": {"react": "^19.0.0", "@coditas-ai/sunset-ui": "^1.0.0"}}\n',
+    (mini_repo / "package.json").write_text('{"dependencies": {"react": "^19.0.0", "@acme/sunset-ui": "^1.0.0"}}\n',
                                             encoding="utf-8", newline="\n")
     _git(mini_repo, "add", "-A")
     _git(mini_repo, "commit", "--no-verify", "-m", "react app")
@@ -624,10 +624,12 @@ def test_standards_check_can_be_switched_off(mini_repo, tmp_path):
 
 
 def test_sunset_component_docs_go_to_the_coder_by_plan_words(mini_repo, tmp_path):
-    docs = mini_repo / "node_modules" / "@coditas-ai" / "sunset-ui" / "agents" / "components"
+    docs = mini_repo / "node_modules" / "@acme" / "sunset-ui" / "agents" / "components"
     docs.mkdir(parents=True)
     for name in ("button", "date-picker", "dialog", "card", "stack", "grid", "page", "table", "badge"):
         (docs / f"{name}.md").write_text(f"# {name}\n", encoding="utf-8")
+    # the docs folder is found through the Sunset package the repo lists
+    (mini_repo / "package.json").write_text('{"dependencies": {"@acme/sunset-ui": "^1.0.0"}}\n', encoding="utf-8")
     _git(mini_repo, "add", "-A")  # the run works on a clone, so the installed package must be committed
     _git(mini_repo, "commit", "--no-verify", "-m", "installed sunset")
     plan = dict(PLAN, summary="A page with a Date Picker and a Button in a card inside a dialog, a grid, a table",

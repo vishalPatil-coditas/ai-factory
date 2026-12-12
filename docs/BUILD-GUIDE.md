@@ -15,7 +15,7 @@ Rules of the day (from the organisers' deck): free or open models only at run ti
 | 10:30 to 2:30 | Build window; checkpoints at 11:30, 12:30 and 2:00; working lunch at 1:00 | Adapt, do not rebuild: models into `litellm.yaml` and the model check, standards into `rules/`, the status report to their protocol, a dry run. Have the dry-run results and the control screen ready at each checkpoint. |
 | 2:30 | Problem revealed. Fork the repo, start the factory, hands off | "At reveal" below. |
 | 3:30 | Change request lands mid-run | "At 3:30: the change request" below. |
-| 4:30 | Factories stop, submissions close | The run winds up by itself at 4:25 (`stop_at`); delivery checked right after (step 8 below). |
+| 4:30 | Factories stop, submissions close | Press **Stop** by 4:25 if the run is still going; delivery checked right after (step 8 below). |
 | 4:30 to 5:15 | Judges verify every run, shortlist 5 | Stay by the Mac; open the report and the PR for them. |
 | 5:30 | Finals, 4 minutes per team | The pitch, with the backup recording ready. |
 
@@ -35,7 +35,7 @@ Do these in order. Each has a check.
 5. **Drop the organisers' rules into `rules/`** as markdown (see [rules/README.md](../rules/README.md)). Check: the files are there; they are read at the start of each run into `RULES.md` in the run folder.
 6. **Set `factory.toml`:**
    - `team_name`: the team name for the status report.
-   - `stop_at`: the clock time at which the run winds up, whenever it started. It is already `"2026-12-12 16:25"`, 5 minutes before the 4:30 stop: the run stops starting work, keeps every finished feature and writes the report, branch and PR (about a minute without Merge). A late start or a Resume needs no change. **If you tick Merge when checks pass**, set it to `"2026-12-12 16:10"` first: waiting for their CI can take up to 15 minutes after the wind-up. `run_budget_s` (10800, 3 h) is only the longest any run may take; the earlier of the two wins. A feature also stops at `feature_budget_s` (2400 by default). A run refuses to start when `stop_at` is less than 2 minutes away or past (for practice after the event, set `stop_at = ""`).
+   - `run_budget_s` (10800, 3 h) is the longest any run may take. A feature also stops at `feature_budget_s` (2400 by default). There is no clock-time stop: watch the time and press **Stop** before the deadline; Stop keeps every finished feature and writes the report and branch.
    - `prices_per_mtok` (optional): USD per 1M tokens per alias. Without it the status shows `$0.00` cost, tokens are still counted.
    - `status_export_path`: where the organisers want the status file. Leave it unset until you know (open question 3 in section 7). The status is always written to the run folder and to `latest-status.md` in the runs folder anyway.
    - Leave `push = false` unless the organisers collect code from a git URL (open question 9). Push works only when the repo was given as a URL; with a local path nothing is pushed.
@@ -47,7 +47,7 @@ Do these in order. Each has a check.
 
 ### At reveal
 
-1. Save the problem statement to a file (for example `problem.md`) or keep it ready to paste. Get the repo URL or path and the ref from the organisers. Ask the open questions in `NOTES-for-saturday.md` if they are still open.
+1. Save the problem statement to a file (for example `problem.md`) or keep it ready to paste. Get the repo URL or path and the ref from the organisers. Ask the organisers any open questions.
    - **Fork the repo** on GitHub with the team's account and give the factory **the fork's URL**, never the organisers' repo. The PR, merge and deploy then all happen on the fork.
    - **Turn on Actions in the fork:** a new fork has GitHub Actions off. Open the fork's **Actions** tab and press the button that enables workflows. Without that the repo's CI never runs on our PR (the checks show "none") and Deploy cannot start their workflow.
 2. Start the run: on the **New run** page paste the problem, the repo, the ref; leave Stack on `auto` and Test command empty unless you already know them; leave **Push** unticked unless the organisers collect from a URL (it pushes only if the repo is a URL). With Push on, the factory also opens a pull request with the report as its description and posts its review as a comment. Tick **Merge when checks pass** and **Deploy after merge** only if the organisers said yes (NOTES question 7); unticked, the run stops at the PR. With a local path and a ref, the factory checks out that ref in your repo (detached HEAD) and needs a clean working tree. Press **Start run**. Or from the shell:
@@ -57,7 +57,7 @@ Do these in order. Each has a check.
 5. **Answer the Manager's questions** on the run page. Only `blocking` questions pause the run, for at most `question_timeout_s` (2 minutes); the others use their defaults immediately. A blank or missing answer means the Manager's default assumption is used; the report says which ones were assumed. The run id is shown at the top of the run page (for a screen-started run: start time plus a slug of the problem's first line).
 6. **At 3:30: the change request.** Do not stop the run. Paste the change into the **Change request** box on the run page and press **Send change** (or save it to a file and run `uv run factory change <run id> change.md`). When the feature being built now ends, the Manager plans only the work the change needs and adds it as new features (numbered after the existing ones); they show up in the Features list, are built in the same run and land on the same branch and PR. Its questions are not asked: their default assumptions are used and listed. The report gets a "Change requests" section with the time and the features added. If the run had already finished or was stopped, send the change and press **Resume**: Resume picks it up. Known limit: the factory keeps every earlier test passing, so a change that reverses behaviour a finished feature already tested cannot go green; that feature ends `partial` or `failed` and the report says why.
 7. **Leave a trail.** The factory records commits, `events.jsonl`, `report.md` and `status.md` by itself. You add one line per intervention to a shared file: time, what you did, why. Do not delete run folders.
-8. **By 4:20, before the 4:30 stop:** open the report (**Open report**). Note the final sha and branch `factory/<run id>`. Confirm the code is where the organisers will look: the run copy, the local branch in the repo you gave, and the pushed branch (URL repos only, and only if push was on). A resume now still winds up at `stop_at`. With Push on, also check the PR link and the Delivery lines (build, PR, checks, merge, deploy) at the top of the report and on the run page. If they want something else (a zip), that is a small step to add now.
+8. **By 4:20, before the 4:30 stop:** open the report (**Open report**). Note the final sha and branch `factory/<run id>`. Confirm the code is where the organisers will look: the run copy, the local branch in the repo you gave, and the pushed branch (URL repos only, and only if push was on). With Push on, also check the PR link and the Delivery lines (build, PR, checks, merge, deploy) at the top of the report and on the run page. If they want something else (a zip), that is a small step to add now.
 
 ### When stuck
 
@@ -67,7 +67,7 @@ Do these in order. Each has a check.
 | The run ends `stack_unknown` with questions off (`--no-questions`, or "Skip questions" ticked) | With questions off the factory cannot ask for the test command, so an undetectable stack ends the run. Start a new run with `--stack <profile>` and/or `--test-cmd "<cmd with {junit}>"`. |
 | The screen asks for a test command, or the run ends `stack_unknown` | Give the command that runs the tests and writes a JUnit XML file, with `{junit}` where the report path goes. If the run already ended, start a new run with the override, for example `uv run factory run --problem problem.md --repo <url> --stack node-vitest --test-cmd "npx vitest run --reporter=junit --outputFile={junit}"`. Commands for each runner are in 3.12 (table A). |
 | Wrong stack detected | Start a new run with `--stack <profile>`. Profiles: `python-pytest`, `node-jest`, `node-vitest`, `java-maven`, `java-gradle`, `go`, `dotnet`, `rust-cargo`, `ruby-rspec`. |
-| No new events for 10+ minutes, or `stuck on: rate limited` | Look at the proxy terminal and `curl` the health URL. Fix or restart the proxy. Then **Stop** and **Resume** (or `uv run factory resume <run id>`). Resume goes back to the last green commit, keeps the finished features and keeps the run's overrides (`--push`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`); it reads `factory.toml` again and still winds up at `stop_at`. |
+| No new events for 10+ minutes, or `stuck on: rate limited` | Look at the proxy terminal and `curl` the health URL. Fix or restart the proxy. Then **Stop** and **Resume** (or `uv run factory resume <run id>`). Resume goes back to the last green commit, keeps the finished features and keeps the run's overrides (`--push`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`); it reads `factory.toml` again. |
 | A feature is `failed` | Leave it. The factory goes on with the next feature and retries failed ones once at the end if budget remains. |
 | The run stopped before the Manager finished (Resume refuses) | Start a new run; there is nothing to continue. |
 | Coder keeps failing or timing out | Check the `coder` alias in `litellm.yaml` (model name, quota). As a last resort start a new run with `--coder openhands` or `--coder aider`. |
@@ -155,7 +155,7 @@ uv run factory run --problem evals/requests/11-ts-shipping.md --repo workspace/t
 
 #### Mac check: about 30 minutes of hands-on time, on Friday
 
-Run this on the Saturday Mac. Tick each line, and write the result next to it in `NOTES-for-saturday.md`. Add the waiting time for the two dry runs (10 to 25 minutes each; only one run can be active at a time, so run them one after the other).
+Run this on the Saturday Mac. Tick each line, and write the result next to it in your own notes. Add the waiting time for the two dry runs (10 to 25 minutes each; only one run can be active at a time, so run them one after the other).
 
 1. **Tools (2 min).** `git --version`, `uv --version`, `node -v`, `npm -v`, `litellm --version`, `aider --version`, `gitleaks version`. All print a version.
 2. **Install (3 min).** `uv sync` ends without an error. `uv run python --version` shows 3.12.x.
@@ -169,10 +169,10 @@ Run this on the Saturday Mac. Tick each line, and write the result next to it in
 10. **Ctrl+C (3 min).** Start `uv run factory run ...` in a terminal, press Ctrl+C while the coder runs. It should print `interrupted: continue with factory resume <run id>`. Run `pgrep -fl aider` again. Then `uv run factory resume <run id>` continues.
 11. **Secrets tool (1 min).** In the factory repo: `gitleaks detect --no-git --source . --report-format json --report-path /tmp/gl.json --exit-code 0`. It must finish without an error (these are the flags the factory uses, `factory/secrets.py`). If your gitleaks version rejects `detect`, nothing breaks: the factory falls back to its built-in patterns. Tell the team.
 12. **Only if Java with Gradle is possible:** in any Gradle repo, `ls -l gradlew` shows an `x` in the permissions. The factory runs `./gradlew`; without the execute bit the test run fails with "Permission denied".
-13. **Sunset UI registry token (2 min).** Needed when the problem has a web front end: the factory runs `npm install`, and `@coditas-ai/sunset-ui` comes from the private registry `npm.therixai.com`. Sign in at https://npm.therixai.com with your Coditas account and copy the personal token from its Setup guide. Put it in your **home folder's** npm config, never in a project, `.env`, a chat or a doc: `echo "//npm.therixai.com/:_authToken=<your token>" >> ~/.npmrc`. Check: `npm view @coditas-ai/sunset-ui version --registry https://npm.therixai.com/` prints a version (a 401 means a wrong or expired token). The token lasts 30 days. Our factory repo itself does not install Sunset UI; only the apps it builds do.
+13. **Sunset UI registry token (2 min).** Needed when the problem has a web front end and the repo's Sunset UI package comes from a private npm registry: the factory runs `npm install` in the apps it builds. Copy the personal token from the registry and put it in your **home folder's** npm config, never in a project, `.env`, a chat or a doc: `echo "//<registry host>/:_authToken=<your token>" >> ~/.npmrc`. Check: `npm view <package> version --registry https://<registry host>/` prints a version (a 401 means a wrong or expired token). The factory repo itself installs nothing from that registry; only the apps it builds do.
 14. **GitHub access for the repo URL (3 min).** The factory clones the repo you paste with the Mac's own git (the agents never touch GitHub), and with Push on it runs `git push <url> factory/<run id>` (never `main`). It turns off git's password prompt, so a repo it cannot reach fails at once with a clone error.
     - Sign git in once: `gh auth login` (GitHub.com, HTTPS, log in with a browser), or add an SSH key to GitHub and use the `git@github.com:org/repo.git` form of the URL.
-    - Check read access: `git ls-remote <repo url>` lists branches. Try it on our private repo: `git ls-remote https://github.com/vishalPatil-coditas/ai-factory`.
+    - Check read access: `git ls-remote <repo url>` lists branches. Try it on a private repo you can read.
     - Check write access only on a repo you may push to: `git push <url> HEAD:refs/heads/factory-push-test`, then delete it with `git push <url> --delete factory-push-test`.
     - PR, merge and deploy use the `gh` CLI: `gh auth status` must show the account logged in with the `repo` and `workflow` scopes (`gh auth refresh -s workflow` adds the second).
     - Never paste a URL with a token in it (`https://user:token@github.com/...`): the factory hides it in logs and reports, but it stays in the clone's git config.
@@ -215,7 +215,7 @@ Other differences, all checked by reading:
 
 ---
 
-AIFwd Buildathon, Saturday 12 Dec 2026. Team of 3. (Trial plan: the times in this part are out of date; the organisers' agenda at the top of this guide is the real one.) The factory runs on a teammate's Mac (Aider by default, OpenHands optional) on the event's open models.
+Event day, Saturday 12 Dec 2026. Team of 3. (Trial plan: the times in this part are out of date; the organisers' agenda at the top of this guide is the real one.) The factory runs on a teammate's Mac (Aider by default, OpenHands optional) on the event's open models.
 
 **The trial guide starts here.** Section 5 (Mac checklist) still applies to the machine setup. The OpenHands smoke test there decides whether OpenHands or Aider is the coder; v2 defaults to Aider.
 

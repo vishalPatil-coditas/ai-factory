@@ -913,11 +913,11 @@ def test_check_builds_leaves_the_working_tree_as_it_was(mini_repo):
 
 
 NODE_ASSERT_FAILURE = """<testsuites><testcase name="AC1: npmrc" classname="test" file="/r/client/test/a.test.js">
-<failure type="testCodeFailure" message="npmrc must contain the sunset registry line">
-[Error [ERR_TEST_FAILURE]: npmrc must contain the sunset registry line] {
+<failure type="testCodeFailure" message="npmrc must contain the registry line">
+[Error [ERR_TEST_FAILURE]: npmrc must contain the registry line] {
   code: 'ERR_TEST_FAILURE',
   failureType: 'testCodeFailure',
-  cause: AssertionError [ERR_ASSERTION]: npmrc must contain the sunset registry line
+  cause: AssertionError [ERR_ASSERTION]: npmrc must contain the registry line
       at TestContext.&lt;anonymous&gt; (file:///r/client/test/a.test.js:19:127)
 }
 </failure></testcase>
@@ -935,7 +935,7 @@ def test_node_test_failures_carry_the_thrown_errors_type(tmp_path):
     report = tmp_path / "r.xml"
     report.write_text(NODE_ASSERT_FAILURE, encoding="utf-8")
     _, _, failures = parse_junit_files([report])
-    assert failures["test::AC1: npmrc"] == "AssertionError: npmrc must contain the sunset registry line"
+    assert failures["test::AC1: npmrc"] == "AssertionError: npmrc must contain the registry line"
     assert failures["test::AC2: broken"] == "ReferenceError: require is not defined in ES module scope"
     node = BUILTIN["node-jest"]
     assert failed_for_right_reason(failures["test::AC1: npmrc"], node)

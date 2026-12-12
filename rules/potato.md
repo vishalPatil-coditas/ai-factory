@@ -1,19 +1,19 @@
-# Coditas standard: login with Potato ("Login with Coditas")
+# House standard: login with Potato
 
-Applies when the feature adds or changes sign-in, sign-out, sessions, the current user, or calls to Coditas internal APIs. Every Coditas app signs users in through **Potato**, the central OAuth 2.0 / OpenID Connect identity service (Google Workspace SSO, `@coditas.com` accounts only). Source: https://potato.coditas.org/docs/auth/overview
+Applies when the feature adds or changes sign-in, sign-out, sessions, the current user, or calls to the organisation's internal APIs. Every app signs users in through **Potato**, the organisation's central OAuth 2.0 / OpenID Connect identity service (Google Workspace SSO, company accounts only).
 
 ## Must
 
 - Use Potato's **Authorization Code flow with PKCE**. No other login method.
 - Never write your own username/password login, password storage or hashing, sign-up form, or session/JWT issuing.
 - Never add another identity provider or auth library that signs users in by itself (for example `next-auth`/Auth.js providers other than Potato, Passport strategies such as `passport-local` or `passport-google-oauth`, Firebase Auth, Auth0, Clerk, Cognito, Supabase Auth, `django-allauth`, Flask-Login with local passwords). A generic OAuth/OIDC client pointed at Potato's endpoints is fine.
-- Read `client_id`, `client_secret`, the Potato base URL and the callback URL from **environment variables/config**, never hard-coded. Suggested names: `POTATO_BASE_URL` (default `https://potato.coditas.org`), `POTATO_CLIENT_ID`, `POTATO_CLIENT_SECRET`, `POTATO_REDIRECT_URI`. Reuse the repo's existing names if it already has some.
+- Read `client_id`, `client_secret`, the Potato base URL and the callback URL from **environment variables/config**, never hard-coded. Suggested names: `POTATO_BASE_URL` (no hard-coded default; take the URL from the problem statement or the repo's config), `POTATO_CLIENT_ID`, `POTATO_CLIENT_SECRET`, `POTATO_REDIRECT_URI`. Reuse the repo's existing names if it already has some.
 - `client_secret` and the PKCE `code_verifier` stay on the **server**. The browser only ever sees the redirect URL with the `code_challenge`.
 - Tests must not call the real Potato: mock the HTTP calls (token exchange, userinfo) and use fake tokens.
 
 ## The flow
 
-1. **Start login** (user clicks "Login with Coditas"): generate PKCE values on the server and redirect the browser to `GET {POTATO_BASE_URL}/auth` with query parameters:
+1. **Start login** (user clicks the login button; use the label the problem statement gives): generate PKCE values on the server and redirect the browser to `GET {POTATO_BASE_URL}/auth` with query parameters:
    `response_type=code`, `client_id`, `redirect_uri` (must match a registered callback URL), `scope=openid profile email`, `code_challenge`, `code_challenge_method=S256`, `state` (random, for CSRF).
    ```js
    const codeVerifier = crypto.randomBytes(32).toString('base64url');           // 43-128 chars, keep on server

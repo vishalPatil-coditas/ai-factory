@@ -277,7 +277,7 @@ def merge_blockers(verdict: str, features: list, build: Any, events: list[dict])
     if build is not None and build.status == "failed":
         reasons.append("the build check failed")
     if any(e.get("kind") == "standards_waived" for e in events):
-        reasons.append("a Coditas standards hit was waived and is still in the code")
+        reasons.append("a house standards hit was waived and is still in the code")
     if any(e.get("kind") == "secrets_found" for e in events):
         reasons.append("the secrets scan found something during the run")
     if any(e.get("kind") == "security_waived" for e in events):

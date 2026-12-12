@@ -1,13 +1,13 @@
-<!-- factory: only-if-repo-uses @coditas-ai/sunset-ui -->
-# Coditas standard: web UI with Sunset UI
+<!-- factory: only-if-repo-uses sunset-ui -->
+# House standard: web UI with Sunset UI
 
-Applies when the feature adds or changes a web front end (React pages, components, forms, tables, dialogs, layout). Every Coditas web app builds its UI from **Sunset UI**, the package `@coditas-ai/sunset-ui` (React 19.2+, react-dom, recharts 3.8+ as peer dependencies). Source: https://sunset-ui.therixai.com/docs/getting-started
+Applies when the feature adds or changes a web front end (React pages, components, forms, tables, dialogs, layout). Every web app builds its UI from **Sunset UI**, the package `{{SUNSET_PACKAGE}}` as the repo's `package.json` lists it (React 19.2+, react-dom, recharts 3.8+ as peer dependencies). Always import from exactly that name.
 
-If the repo already contains `node_modules/@coditas-ai/sunset-ui/agents/`, that folder is the full reference for coding agents: `agents/sunset-full.md` (all guides and every component's API with examples) and one file per component in `agents/components/`. Follow it over anything here.
+If the repo already contains `node_modules/{{SUNSET_PACKAGE}}/agents/`, that folder is the full reference for coding agents: `agents/sunset-full.md` (all guides and every component's API with examples) and one file per component in `agents/components/`. Follow it over anything here.
 
 ## Must
 
-- Build UI from Sunset components imported from `@coditas-ai/sunset-ui` (or a per-component entry such as `@coditas-ai/sunset-ui/button`). Do not write your own button, input, dialog, table, menu, toast and so on.
+- Build UI from Sunset components imported from `{{SUNSET_PACKAGE}}` (or a per-component entry such as `{{SUNSET_PACKAGE}}/button`). Do not write your own button, input, dialog, table, menu, toast and so on.
 - Never add or import another component kit or icon set: MUI (`@mui/*`), Ant Design (`antd`), Chakra (`@chakra-ui/*`), Mantine (`@mantine/*`), React Bootstrap, PrimeReact, NextUI/HeroUI, Headless UI, Radix primitives directly, Semantic UI, and never copy component source into `components/ui`.
 - Never restyle a Sunset component: no `className`, `style`, `asChild` or `render` props on it (they are dropped), no `classNames`/`wrapperStyle`, no CSS that targets Sunset's internal classes or `data-slot` attributes, never set `--sunset-*` or `--sn-*` variables.
 - No hard-coded colours (hex, `rgb()`): read Sunset's tokens, for example `var(--sunset-status-success)`, `--sunset-status-warning`, `--sunset-status-info`, `--sunset-destructive` (each with `-foreground`, `-subtle`, `-subtle-foreground`).
@@ -17,17 +17,17 @@ If the repo already contains `node_modules/@coditas-ai/sunset-ui/agents/`, that 
 
 ## Setup (once per app)
 
-1. `.npmrc` in the project (committed): `@coditas-ai:registry=https://npm.therixai.com/`. The auth token lives only in `~/.npmrc`, never in the repo.
-2. `npm install @coditas-ai/sunset-ui recharts`
+1. Keep the repo's own `.npmrc` (it points the package's scope at its registry). The auth token lives only in `~/.npmrc`, never in the repo.
+2. `npm install {{SUNSET_PACKAGE}} recharts`
 3. At the app entry point (Next.js root layout, Vite `main.tsx`), once:
    ```tsx
-   import "@coditas-ai/sunset-ui/styles.css"
-   import "@coditas-ai/sunset-ui/base.css"
+   import "{{SUNSET_PACKAGE}}/styles.css"
+   import "{{SUNSET_PACKAGE}}/base.css"
    ```
    Use the default theme only; do not import the other theme files.
 4. Wrap the app once in `SunsetProvider` (dialogs, menus, selects and toasts need it):
    ```tsx
-   import { SunsetProvider } from "@coditas-ai/sunset-ui"
+   import { SunsetProvider } from "{{SUNSET_PACKAGE}}"
    <SunsetProvider theme="light">{children}</SunsetProvider>
    ```
    Next.js App Router: put it in a `"use client"` `app/providers.tsx` and pass the router: `navigate={(href) => router.push(href)}` (React Router: `navigate={(href) => navigate(href)}`).
@@ -39,14 +39,14 @@ Page structure: `Page`, `PageHeader` (title, description, actions), `Section`, `
 ## Tests
 
 - Sunset renders in jsdom (Vitest or Jest) without a provider; wrap the test in `SunsetProvider` when it opens a dialog, menu or select.
-- Jest needs, in `jest.config`: `transformIgnorePatterns: ["/node_modules/(?!(@coditas-ai/sunset-ui|@shadcn/react)/)"]`. Vitest needs nothing.
+- Jest needs, in `jest.config`: `transformIgnorePatterns: ["/node_modules/(?!({{SUNSET_PACKAGE}}|@shadcn/react)/)"]`. Vitest needs nothing.
 
 ## Lint (the package's own rules)
 
 With ESLint 9 and the typescript-eslint parser:
 ```js
 // eslint.config.mjs
-import sunset from "@coditas-ai/sunset-ui/eslint"
+import sunset from "{{SUNSET_PACKAGE}}/eslint"
 import tseslint from "typescript-eslint"
 export default [
   { files: ["**/*.{jsx,tsx}"], languageOptions: { parser: tseslint.parser }, ...sunset.configs.recommended },

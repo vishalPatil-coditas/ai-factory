@@ -17,3 +17,8 @@ runs/
 
 # agent workflow scratch
 .superpowers/
+
+# private, kept out of the public repo
+NOTES-for-saturday.md
+docs/superpowers/
+docs/V2-STATUS.md

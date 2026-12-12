@@ -1,7 +1,8 @@
-"""Coditas standards scan: Potato for login, Sunset UI for web UI, checked on the added lines of a diff.
+"""House standards scan: Potato for login, Sunset UI for web UI, checked on the added lines of a diff.
 
 Modelled on `factory.secrets`: deterministic regexes, conservative on purpose (a false positive costs
-a fix loop). The rules themselves live in `rules/coditas-potato.md` and `rules/coditas-sunset-ui.md`.
+a fix loop). The rules themselves live in the rules folder. The Sunset UI checks run only for a repo
+whose package.json lists a `sunset-ui` package (any scope); the name found is used for the imports.
 """
 
 import os
@@ -12,8 +13,8 @@ from pathlib import Path, PurePosixPath
 from factory.secrets import _HUNK, _post_image_path
 from factory.workspace import diff_text
 
-POTATO_DOC = "rules/coditas-potato.md"
-SUNSET_DOC = "rules/coditas-sunset-ui.md"
+POTATO_DOC = "the Potato rules in the rules folder"
+SUNSET_DOC = "the Sunset UI rules in the rules folder"
 
 _SKIP_DIRS = frozenset({
     "node_modules", "dist", "build", "out", "coverage", ".next", ".nuxt", ".svelte-kit", ".venv", "venv",
@@ -114,26 +115,31 @@ _TOKEN_OVERRIDE = re.compile(
 _COLOUR = re.compile(r"""(?<![\w&/#])#(?:[0-9a-fA-F]{8}|[0-9a-fA-F]{6}|[0-9a-fA-F]{3})(?![\w-])|\brgba?\(""")
 _STRING = re.compile(r""""(?:[^"\\]|\\.)*"|'(?:[^'\\]|\\.)*'|`(?:[^`\\]|\\.)*`""")
 _LINK_ATTR = re.compile(r"""\b(?:href|to|id|name|htmlFor|for)\s*=\s*["{]*\s*["'`]#|url\(\s*["']?#""")
-_SUNSET_IMPORT = re.compile(
-    r"""import\s+(?:(\w+)\s*,?\s*)?(?:\{([^}]*)\})?\s*from\s*["']@coditas-ai/sunset-ui(?:/[^"']*)?["']"""
-)
 _RESTYLE_ATTR = re.compile(r"(?<![\w-])(?:className|style|classNames|wrapperStyle)\s*=")
 _RESTYLE_MSG = (f"do not restyle a Sunset component (className/style are dropped); wrap it in your own "
                 f"element for spacing and layout (see {SUNSET_DOC})")
-_FOREIGN_MSG = (f"use Sunset UI (@coditas-ai/sunset-ui) components and no other UI kit or icon set "
+_FOREIGN_MSG = (f"use Sunset UI components (the Sunset UI package) and no other UI kit or icon set "
                 f"(see {SUNSET_DOC})")
 _COLOUR_MSG = (f"no hard-coded colours; read a Sunset token such as var(--sunset-status-success) "
                f"(see {SUNSET_DOC})")
 _TOKEN_MSG = f"never set --sunset-* or --sn-* variables; use Sunset's tokens as they are (see {SUNSET_DOC})"
 _COMPONENTS_UI_MSG = (f"do not create your own components/ui; import the component from "
-                      f"@coditas-ai/sunset-ui (see {SUNSET_DOC})")
-# the Sunset checks apply only to a repo that uses Sunset UI (rules/coditas-sunset-ui.md says the same): a plain
-# React repo is not pushed onto a private package registry it cannot install from (run 20261211-222201)
-_WEB_DEPS = re.compile(r'"@coditas-ai/sunset-ui"\s*:')
+                      f"the Sunset UI package (see {SUNSET_DOC})")
+# the Sunset checks apply only to a repo that uses Sunset UI (the Sunset UI rules say the same): a plain
+# React repo is not pushed onto a private package registry it cannot install from (run 20261211-222201).
+# The npm package name (scoped or not) is read from the repo's own package.json.
+_SUNSET_DEP = re.compile(r'"((?:@[\w.-]+/)?sunset-ui)"\s*:')
 
 
-def is_web_ui_repo(repo: Path) -> bool:
-    """True when a package.json (outside node_modules and build output) lists Sunset UI."""
+def _sunset_import(package: str) -> re.Pattern[str]:
+    return re.compile(
+        rf"""import\s+(?:(\w+)\s*,?\s*)?(?:\{{([^}}]*)\}})?\s*from\s*["']{re.escape(package)}(?:/[^"']*)?["']"""
+    )
+
+
+def find_sunset_package(repo: Path) -> str | None:
+    """The Sunset UI package name (`sunset-ui` or `@scope/sunset-ui`) a package.json of the repo (outside
+    node_modules and build output) lists as a dependency; None when there is none."""
     for folder, dirs, files in os.walk(repo):
         dirs[:] = [d for d in dirs if d not in _SKIP_DIRS]
         if "package.json" not in files:
@@ -142,15 +148,21 @@ def is_web_ui_repo(repo: Path) -> bool:
             text = (Path(folder) / "package.json").read_text(encoding="utf-8", errors="replace")
         except OSError:
             continue
-        if _WEB_DEPS.search(text):
-            return True
-    return False
+        found = _SUNSET_DEP.search(text)
+        if found:
+            return found.group(1)
+    return None
 
 
-def _sunset_tags(text: str) -> set[str]:
-    """Local names of components imported from `@coditas-ai/sunset-ui` (named, aliased or default)."""
+def is_web_ui_repo(repo: Path) -> bool:
+    """True when a package.json (outside node_modules and build output) lists Sunset UI."""
+    return find_sunset_package(repo) is not None
+
+
+def _sunset_tags(text: str, package: str) -> set[str]:
+    """Local names of components imported from the Sunset UI `package` (named, aliased or default)."""
     tags: set[str] = set()
-    for default, names in _SUNSET_IMPORT.findall(text):
+    for default, names in _sunset_import(package).findall(text):
         if default:
             tags.add(default)
         for part in (names or "").split(","):
@@ -259,7 +271,8 @@ def scan(repo: Path, base_sha: str) -> list[StandardsHit]:
     """Standards violations on the lines added between base_sha and the working tree."""
     added, new_files = _parse_added(diff_text(repo, base_sha))
     added = {p: lines for p, lines in added.items() if _is_source(p) or p in new_files}
-    web_ui = is_web_ui_repo(repo)
+    sunset_package = find_sunset_package(repo)
+    web_ui = sunset_package is not None
     # Flask-Login is only a problem next to local password checks added in the same change.
     flask_login_ok = not any(_LOCAL_PASSWORD_CHECK.search(t) for lines in added.values() for _, t in lines)
     hits: dict[tuple[str, int, str], StandardsHit] = {}
@@ -291,7 +304,7 @@ def scan(repo: Path, base_sha: str) -> list[StandardsHit]:
             except OSError:
                 continue
             added_lines = {n for n, _ in added[path]}
-            for line_no in _restyled_lines(content, _sunset_tags(content)):
+            for line_no in _restyled_lines(content, _sunset_tags(content, sunset_package or "")):
                 if line_no in added_lines:
                     add(path, line_no, "sunset-restyle", _RESTYLE_MSG)
     return sorted(hits.values(), key=lambda h: (h.path, h.line, h.rule))

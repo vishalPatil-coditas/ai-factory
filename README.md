@@ -1,8 +1,8 @@
 # ai-factory
 
-A software factory for the AIFwd Buildathon (Saturday 12 Dec 2026). You give it a **problem statement** and a **repo**. It splits the problem into features, builds each one with its own tests, and leaves the result as commits. After you press Start nobody edits the code. It runs on free models only, through one LiteLLM proxy.
+A software factory built for a one-day software-factory event. You give it a **problem statement** and a **repo**. It splits the problem into features, builds each one with its own tests, and leaves the result as commits. After you press Start nobody edits the code. It runs on free models only, through one LiteLLM proxy.
 
-Operating it on Saturday: read [docs/SATURDAY-BUILD-GUIDE.md](docs/SATURDAY-BUILD-GUIDE.md), section "Saturday with v2". The design is in [docs/superpowers/specs/2026-12-10-buildathon-factory-v2-design.md](docs/superpowers/specs/2026-12-10-buildathon-factory-v2-design.md).
+Operating it on the day: read [docs/BUILD-GUIDE.md](docs/BUILD-GUIDE.md), section "Saturday with v2". How it is built: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## What a run does
 
@@ -66,7 +66,7 @@ uv run factory run --problem problem.md --repo ../some-local-repo --ref main --n
 uv run factory resume <run id>
 ```
 
-`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. For a run started on the screen it is the start time plus a slug of the problem's first line, and it is shown at the top of the run page. `resume` continues a stopped run from its last green commit. It keeps that run's overrides (`--push`, `--merge`, `--deploy`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, and the matching fields on the New run page), which are saved in `state.json` and re-applied. It gets a fresh `run_budget_s`, cut to the time left before `stop_at`, so a resume near the end still winds up on time. A run that stopped before the Manager produced its features cannot be resumed; start a new run.
+`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. For a run started on the screen it is the start time plus a slug of the problem's first line, and it is shown at the top of the run page. `resume` continues a stopped run from its last green commit. It keeps that run's overrides (`--push`, `--merge`, `--deploy`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, and the matching fields on the New run page), which are saved in `state.json` and re-applied. It gets a fresh `run_budget_s`. A run that stopped before the Manager produced its features cannot be resumed; start a new run.
 
 ## Commands
 
@@ -149,7 +149,6 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 |---|---|---|
 | `team_name` | `ai-factory` | Name in the status report |
 | `run_budget_s` | 10800 | Longest a run or a resume may work, wall clock (3 h) |
-| `stop_at` | `2026-12-12 16:25` | Local clock time at which a run winds up (report, branch, PR), whenever it started: `HH:MM` (today) or `YYYY-MM-DD HH:MM`; `""` = off. The earlier of this and `run_budget_s` wins. A run refuses to start when it is less than 2 minutes away or past. |
 | `feature_budget_s` | 2400 | One feature |
 | `status_interval_s` | 180 | How often `status.md` is rewritten |
 | `status_export_path` | unset | Also copy the status here |
@@ -193,4 +192,8 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 
 ## Trial result (before v2)
 
-On TinyDB the trial factory passed 29/29 hidden tests on 4 requests. Lessons are in the Saturday guide; the raw log is in [NOTES-for-saturday.md](NOTES-for-saturday.md).
+On TinyDB the trial factory passed 29/29 hidden tests on 4 requests. Lessons are in [docs/BUILD-GUIDE.md](docs/BUILD-GUIDE.md).
+
+## Licence
+
+MIT, see [LICENSE](LICENSE).

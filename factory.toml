@@ -15,13 +15,12 @@ provider_wait_s = 60         # a Coder call stopped on a rate limit or too-large
 provider_error_cap = 3       # that many in a row end the feature's loop (the retry pass gets another go)
 test_timeout_s = 600         # one test run (baseline, verify, scoring)
 run_budget_s = 10800         # longest a run (or a resume) may work: 3 h
-stop_at = "2026-12-12 16:25" # wind up at this local time whenever the run started (factories stop at 4:30); "" = off
 feature_budget_s = 2400      # per-feature wall-clock budget (40 min)
 stack = "auto"               # or a profile name: python-pytest, node-jest, node-vitest, java-maven, ...
 team_name = "ai-factory"
 lint_cmd = []
 checklist = "checklists/standards.md"
-standards_check = true       # Coditas standards scan (Potato login, Sunset UI) before each commit; false switches it off
+standards_check = true       # house standards scan (Potato login, Sunset UI) before each commit; false switches it off
 security_check = true        # semgrep + pip-audit / npm audit on what each loop adds (skipped when the tools are missing)
 # Status POST to the organisers ("" = off). Map their format with status_fields; tokens come from the environment:
 # status_url = "https://example.org/api/status"

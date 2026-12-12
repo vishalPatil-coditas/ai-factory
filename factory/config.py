@@ -35,9 +35,6 @@ class Settings(BaseModel):
     test_timeout_s: int = 600  # one test run (baseline, verify, scoring)
     install_timeout_s: int = 900  # one dependency install command
     run_budget_s: int = 10800  # wall-clock budget for a whole run
-    # clock time at which a run winds up (report, branch, PR), whenever it started: "HH:MM" (today) or
-    # "YYYY-MM-DD HH:MM", local time; "" = off. The earlier of this and run_budget_s wins.
-    stop_at: str = ""
     feature_budget_s: int = 2400  # wall-clock budget for one feature; checked between coder tasks and loops
     stack: str = "auto"  # a profile name from factory.stacks, or "auto" to detect
     test_cmd: list[str] = []  # empty = use the stack profile's command
@@ -68,7 +65,7 @@ class Settings(BaseModel):
     pr_base: str = ""  # base branch of the pull request; empty = the run's --ref branch, else the default branch
     workspace_root: Path = Path("workspace")
     rules_dir: Path = Path("rules")
-    standards_check: bool = True  # scan each green candidate for Coditas standards (Potato login, Sunset UI)
+    standards_check: bool = True  # scan each green candidate for the house standards (Potato login, Sunset UI)
     prices_per_mtok: dict[str, float] = {}  # model alias -> USD per 1M tokens
     # change requests that modify tested behaviour (factory/supersede.py)
     supersede_tests: bool = True  # classify each change request; retire the tests of behaviour it replaces
@@ -98,11 +95,6 @@ class Settings(BaseModel):
     # pull request description (factory/ledger.py)
     pr_summary: bool = True  # one `cheap` call for a "What changed and why" paragraph; false = the fixed text
 
-    @field_validator("stop_at")
-    @classmethod
-    def _stop_at_format(cls, value: str) -> str:
-        return _check_stop_at(value)
-
     @field_validator("status_headers")
     @classmethod
     def _no_literal_secrets(cls, headers: dict[str, str]) -> dict[str, str]:
@@ -115,35 +107,6 @@ class Settings(BaseModel):
 
 _PATH_FIELDS = ("runs_root", "target_repo", "checklist", "workspace_root", "rules_dir", "status_export_path")
 _DRIVE_LETTER = re.compile(r"^[A-Za-z]:[\\/]")
-
-
-_STOP_AT = re.compile(r"^(\d{4}-\d{2}-\d{2} )?([01]\d|2[0-3]):[0-5]\d$")
-
-
-def _check_stop_at(value: str) -> str:
-    value = value.strip()
-    if value and not _STOP_AT.match(value):
-        raise ValueError('stop_at must be "HH:MM" or "YYYY-MM-DD HH:MM" (24-hour, local time), or ""')
-    if value and len(value) > 5:
-        from datetime import datetime
-        datetime.strptime(value, "%Y-%m-%d %H:%M")  # a real date
-    return value
-
-
-def seconds_until_stop(stop_at: str, now=None) -> float | None:
-    """Seconds from `now` (local) to `stop_at`; None when it is unset. Negative once the time has passed."""
-    from datetime import datetime
-
-    if not stop_at:
-        return None
-    now = now or datetime.now()
-    if len(stop_at) == 5:
-        hour, minute = map(int, stop_at.split(":"))
-        target = now.replace(hour=hour, minute=minute, second=0, microsecond=0)
-    else:
-        target = datetime.strptime(stop_at, "%Y-%m-%d %H:%M")
-    return (target - now).total_seconds()
-
 
 
 def _on_windows() -> bool:

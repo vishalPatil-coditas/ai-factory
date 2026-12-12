@@ -7,7 +7,7 @@ import pytest
 from factory.standards import StandardsHit, format_hits, scan
 from tests.conftest import _git
 
-REACT_PKG = json.dumps({"dependencies": {"react": "^19.0.0", "@coditas-ai/sunset-ui": "^1.0.0"}})
+REACT_PKG = json.dumps({"dependencies": {"react": "^19.0.0", "@acme/sunset-ui": "^1.0.0"}})
 
 
 def _repo(tmp_path: Path, files: dict[str, str] | None = None) -> tuple[Path, str]:
@@ -63,7 +63,7 @@ def test_foreign_auth_sdk_flagged(tmp_path, path, line):
     hits = _scan(repo, base, {path: line + "\n"})
     assert [h.rule for h in hits] == ["potato-auth-sdk"]
     assert hits[0].path == path and hits[0].line == 1
-    assert "rules/coditas-potato.md" in hits[0].message
+    assert "Potato rules in the rules folder" in hits[0].message
 
 
 @pytest.mark.parametrize(
@@ -218,7 +218,7 @@ def test_foreign_ui_kit_flagged_in_react_repo(tmp_path, line):
         files = {"src/App.tsx": line + "\n"}
     hits = _scan(repo, base, files)
     assert [h.rule for h in hits] == ["sunset-foreign-ui"]
-    assert "rules/coditas-sunset-ui.md" in hits[0].message
+    assert "Sunset UI rules in the rules folder" in hits[0].message
 
 
 def test_sunset_rules_off_outside_web_ui_repo(tmp_path):
@@ -232,7 +232,7 @@ def test_sunset_rules_off_outside_web_ui_repo(tmp_path):
 
 @pytest.mark.parametrize(
     "package",
-    [{"dependencies": {"@coditas-ai/sunset-ui": "1"}}, {"devDependencies": {"@coditas-ai/sunset-ui": "1"}}],
+    [{"dependencies": {"@acme/sunset-ui": "1"}}, {"devDependencies": {"@acme/sunset-ui": "1"}}],
 )
 def test_sunset_rules_on_when_sunset_listed_or_dev_dependency(tmp_path, package):
     repo, base = _repo(tmp_path, {"package.json": json.dumps(package)})
@@ -251,8 +251,8 @@ def test_sunset_rules_off_for_a_react_repo_without_sunset(tmp_path):
 def test_sunset_imports_are_fine(tmp_path):
     repo, base = _repo(tmp_path, {"package.json": REACT_PKG})
     text = (
-        'import "@coditas-ai/sunset-ui/styles.css"\n'
-        'import { Button, Page } from "@coditas-ai/sunset-ui"\n'
+        'import "@acme/sunset-ui/styles.css"\n'
+        'import { Button, Page } from "@acme/sunset-ui"\n'
         'import { useState } from "react"\n'
         "export const A = () => <Page><Button>Save</Button></Page>\n"
     )
@@ -262,7 +262,7 @@ def test_sunset_imports_are_fine(tmp_path):
 def test_restyling_a_sunset_component_flagged(tmp_path):
     repo, base = _repo(tmp_path, {"package.json": REACT_PKG})
     text = (
-        'import { Button, Card as Panel, Stack } from "@coditas-ai/sunset-ui"\n'
+        'import { Button, Card as Panel, Stack } from "@acme/sunset-ui"\n'
         "export const A = () => (\n"
         "  <Stack>\n"
         '    <Button className="mt-4">Save</Button>\n'
@@ -283,7 +283,7 @@ def test_restyling_a_sunset_component_flagged(tmp_path):
 def test_class_name_on_own_element_or_nested_is_fine(tmp_path):
     repo, base = _repo(tmp_path, {"package.json": REACT_PKG})
     text = (
-        'import { Button } from "@coditas-ai/sunset-ui"\n'
+        'import { Button } from "@acme/sunset-ui"\n'
         'export const A = () => <div className="mt-4"><Button onClick={() => f({ className: "x" })}>'
         '<span className="i" /></Button></div>\n'
     )
@@ -364,7 +364,7 @@ def test_new_file_under_components_ui_flagged(tmp_path):
 
 def test_clean_react_change_has_no_hits(tmp_path):
     repo, base = _repo(tmp_path, {"package.json": REACT_PKG})
-    text = 'import { Page } from "@coditas-ai/sunset-ui"\nexport const A = () => <Page>hi</Page>\n'
+    text = 'import { Page } from "@acme/sunset-ui"\nexport const A = () => <Page>hi</Page>\n'
     assert _scan(repo, base, {"src/A.tsx": text}) == []
 
 
@@ -375,3 +375,52 @@ def test_format_hits_lists_location_rule_and_message():
     hits = [StandardsHit("src/a.ts", 3, "potato-auth-sdk", "use Potato"), StandardsHit("b.py", 1, "x", "y")]
     assert format_hits(hits) == "src/a.ts:3 [potato-auth-sdk] use Potato\nb.py:1 [x] y"
     assert format_hits([]) == ""
+
+
+# --- detecting the Sunset UI package ---------------------------------------------------------
+
+
+def test_sunset_checks_off_without_the_package_in_package_json(tmp_path):
+    repo, base = _repo(tmp_path, {"package.json": json.dumps({"dependencies": {"react": "19"}})})
+    _put(repo, "src/A.tsx", 'import { Plus } from "lucide-react"\nconst c = { color: "#ff0000" }\n')
+    _put(repo, "src/components/ui/button.tsx", "export const Button = () => null\n")
+    assert scan(repo, base) == []
+
+
+def test_potato_checks_run_without_the_sunset_package(tmp_path):
+    repo, base = _repo(tmp_path)
+    _put(repo, "src/a.ts", 'import { getAuth } from "firebase/auth"\n')
+    assert [h.rule for h in scan(repo, base)] == ["potato-auth-sdk"]
+
+
+@pytest.mark.parametrize(("deps", "found"), [
+    ({"@acme/sunset-ui": "1"}, "@acme/sunset-ui"),
+    ({"sunset-ui": "1"}, "sunset-ui"),  # no scope
+    ({"@other-org/sunset-ui": "1"}, "@other-org/sunset-ui"),
+    ({"sunset-uikit": "1"}, None),  # a different package
+    ({"my-sunset-ui": "1"}, None),
+    ({"@acme/sunset-ui-icons": "1"}, None),
+])
+def test_find_sunset_package_reads_the_name_from_package_json(tmp_path, deps, found):
+    from factory.standards import find_sunset_package, is_web_ui_repo
+
+    repo, _ = _repo(tmp_path, {"package.json": json.dumps({"dependencies": deps})})
+    assert find_sunset_package(repo) == found
+    assert is_web_ui_repo(repo) == (found is not None)
+
+
+def test_find_sunset_package_looks_in_nested_package_json_but_not_node_modules(tmp_path):
+    from factory.standards import find_sunset_package
+
+    repo, _ = _repo(tmp_path, {"client/package.json": '{"dependencies": {"@acme/sunset-ui": "1"}}',
+                               "node_modules/x/package.json": '{"dependencies": {"sunset-ui": "1"}}'})
+    assert find_sunset_package(repo) == "@acme/sunset-ui"
+
+
+def test_sunset_imports_use_the_detected_name(tmp_path):
+    repo, base = _repo(tmp_path, {"package.json": json.dumps({"dependencies": {"sunset-ui": "1"}})})
+    text = (
+        'import { Button } from "sunset-ui"\n'
+        'export const A = () => <Button className="x">Save</Button>\n'
+    )
+    assert [h.rule for h in _scan(repo, base, {"src/A.tsx": text})] == ["sunset-restyle"]
