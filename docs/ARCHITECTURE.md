@@ -198,13 +198,14 @@ A **run verdict** is `full_green` (all features done), `partial` (at least one d
 
 A profile (`StackProfile` in `factory/stacks.py`) holds everything that is language specific: marker files, install commands, the test command with a JUnit output flag, which files are tests, which are protected, the skip pattern, the right-reason and compile-error regexes, a test-declaration regex, and a symbol regex for the Analyst.
 
-There are 9 built-in profiles:
+There are 10 built-in profiles:
 
 | Profile | Detected by | Test command (short) | Status |
 |---|---|---|---|
 | `python-pytest` | `pyproject.toml`, `setup.py`, `pytest.ini`, `requirements*.txt` | `python -m pytest --junitxml` | Trial factory passed 29/29 hidden tests on TinyDB; v2 live runs: see the NOTES file |
 | `node-jest` | `package.json` naming jest | `npx jest` with `jest-junit` | Practice repo `evals/repos/ts-shop` and hidden tests exist; v2 live runs: see the NOTES file |
 | `node-vitest` | `package.json` naming vitest | `npx vitest run --reporter=junit` | Unit-tested only |
+| `node-test` | a `package.json` test script calling `node --test`, at the root or in a first-level folder | `python -m factory.node_test`: each test file with Node's junit reporter, ids named after the file | Unit-tested; baseline of run 20261212-130908's repo checked by hand (150 tests) |
 | `java-maven` | `pom.xml` | `mvn -q test` | No |
 | `java-gradle` | `build.gradle*`, `settings.gradle*` | `./gradlew cleanTest test` | No |
 | `go` | `go.mod` | `gotestsum --junitfile` | No |

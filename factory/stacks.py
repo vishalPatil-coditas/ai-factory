@@ -15,6 +15,7 @@ from pathlib import Path, PurePosixPath
 
 from pydantic import BaseModel
 
+from factory import node_test
 from factory.errors import FactoryError
 
 
@@ -169,6 +170,42 @@ BUILTIN: dict[str, StackProfile] = {
         symbol_patterns=_NODE_SYMBOLS,
         excludes=_NODE_EXCLUDES,
         test_writer_hints=_NODE_HINTS,
+    ),
+    # Node's built-in runner (`node --test`), in the root and/or first-level folders: factory/node_test.py runs each
+    # test file with Node's own JUnit reporter and names every test after its file. Install commands are set at
+    # detection (node_test_install), one per project folder.
+    "node-test": StackProfile(
+        name="node-test",
+        detect=["package.json", "*/package.json"],
+        install_cmds=[["npm", "ci"]],
+        test_cmd=["{python}", "-m", "factory.node_test", "{junit}"],
+        test_globs=_NODE_TEST_GLOBS,
+        test_dirs=_NODE_TEST_DIRS,
+        protected_files=_NODE_PROTECTED,
+        skip_pattern=_NODE_SKIP + r"|\b(?:skip|todo|only)\s*:\s*(?:true|['\"])",
+        right_reason=[
+            *_NODE_RIGHT_REASON,
+            r"ERR_ASSERTION",
+            r"ERR_MODULE_NOT_FOUND",
+            r"does not provide an export named",
+        ],
+        # a test file that cannot load whatever the code does (the same list as a guessed setup's, stack_setup.py)
+        wrong_reason=[
+            r"require is not defined",
+            r"Cannot use import statement outside a module",
+            r"is not defined in ES module scope",
+            r"SyntaxError(?!.*does not provide an export named)",
+        ],
+        compile_error=[],  # plain JavaScript: a missing export fails at run time
+        test_decl=_NODE_TEST_DECL,
+        source_exts=[".js", ".jsx", ".ts", ".tsx", ".mjs", ".cjs"],
+        symbol_patterns=_NODE_SYMBOLS,
+        excludes=_NODE_EXCLUDES,
+        test_writer_hints=_NODE_HINTS + (
+            " The tests use Node's built-in runner: `import { test, describe } from 'node:test'` and "
+            "`import assert from 'node:assert/strict'` (or require them, if the existing tests do), with no other "
+            "test library. Put a new test file where that folder's test script finds it, next to the existing tests."
+        ),
     ),
     # a pnpm workspace (an API app and a web app) tested with Vitest: factory/vitest_workspace.py runs each package and
     # merges the reports. Type check, build and lint come from the root scripts (pnpm_scripts), set at detection.
@@ -340,7 +377,7 @@ BUILTIN: dict[str, StackProfile] = {
 }
 
 DETECT_ORDER: list[str] = [
-    "pnpm-vitest", "node-vitest", "node-jest", "java-maven", "java-gradle", "go", "dotnet", "rust-cargo", "ruby-rspec",
+    "pnpm-vitest", "node-vitest", "node-jest", "node-test", "java-maven", "java-gradle", "go", "dotnet", "rust-cargo", "ruby-rspec",
     "python-pytest",
 ]
 
@@ -401,7 +438,8 @@ def nested_node_profile(repo: Path) -> StackProfile | None:
 
 
 def detect_profiles(repo: Path) -> list[StackProfile]:
-    """All profiles whose marker files sit at the repo root, in DETECT_ORDER order."""
+    """All profiles whose marker files sit at the repo root (node-test: also a first-level folder), in DETECT_ORDER
+    order."""
     repo = Path(repo)
     node = None
     found: list[StackProfile] = []
@@ -409,8 +447,12 @@ def detect_profiles(repo: Path) -> list[StackProfile]:
         profile = BUILTIN[name]
         if not any(any(repo.glob(pattern)) for pattern in profile.detect):
             continue
-        if name.startswith("node-"):
-            node = _node_runners(repo) if node is None else node
+        if name == "node-test":
+            if not node_test.projects(repo):
+                continue
+            profile = node_test_install(profile, repo)
+        elif name.startswith("node-"):
+            node =_node_runners(repo) if node is None else node
             if name not in node:
                 continue
         if name == "pnpm-vitest":
@@ -418,6 +460,21 @@ def detect_profiles(repo: Path) -> list[StackProfile]:
             return [profile]  # a pnpm repo is never installed with npm: no other Node profile is tried
         found.append(profile)
     return found
+
+
+def node_test_install(profile: StackProfile, repo: Path) -> StackProfile:
+    """One install per project folder: the root's (which also installs npm workspaces), then each first-level
+    folder's with `--prefix`. `npm ci` where there is a lockfile, else `npm install`."""
+    repo = Path(repo)
+    root = repo / "package.json"
+    cmds: list[list[str]] = [["npm", "ci"]] if root.is_file() else []  # install_commands drops ci without a lock
+    workspaces = set(node_test._workspace_folders(repo))
+    for folder in node_test.project_folders(repo):
+        if folder == "." or folder in workspaces:
+            continue
+        locked = (repo / folder / "package-lock.json").is_file()
+        cmds.append(["npm", "ci" if locked else "install", "--prefix", folder])
+    return profile.model_copy(update={"install_cmds": cmds})
 
 
 TYPECHECK_SCRIPTS = ("typecheck", "type-check", "check-types", "tsc")

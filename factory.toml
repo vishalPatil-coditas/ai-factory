@@ -16,7 +16,7 @@ provider_error_cap = 3       # that many in a row end the feature's loop (the re
 test_timeout_s = 600         # one test run (baseline, verify, scoring)
 run_budget_s = 10800         # longest a run (or a resume) may work: 3 h
 feature_budget_s = 2400      # per-feature wall-clock budget (40 min)
-stack = "auto"               # or a profile name: pnpm-vitest, python-pytest, node-jest, node-vitest, java-maven, ...
+stack = "auto"               # or a profile name: pnpm-vitest, python-pytest, node-jest, node-vitest, node-test, java-maven, ...
 # Delivery: "branch" pushes factory/<run id> and opens a PR; "main" also fast-forwards main (or pr_base) to the last
 # green commit, no PR and no squash merge, so every commit on main is authored by git_name below. Needs push.
 push_target = "branch"
