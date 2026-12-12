@@ -7,6 +7,8 @@ The protocol (organisers' reporting guide): `pipeline` with the stage names at t
 The URL and token come from `FACTORY_FLOOR_URL` and `FACTORY_FLOOR_TOKEN`, in the environment or in the project's
 `.env` (the environment wins); no URL means no reporting. Both are read once when the run starts, before the run
 scrubs its environment, so a run the control screen starts (with a filtered environment) still finds them in `.env`.
+Every message also carries `team`: `FACTORY_FLOOR_TEAM` from the same places, else `team_name` from factory.toml,
+always in lower case (`promptstorm`).
 
 Reporting runs on a daemon thread in the run process, outside the agent loop, so it keeps going while an agent works.
 It never raises into the run: every send has a 5 s timeout and its errors are logged as `floor_push` events (host and
@@ -37,6 +39,7 @@ PROJECT_ROOT = Path(__file__).resolve().parent.parent
 ENV_FILE = PROJECT_ROOT / ".env"  # patched in tests
 URL_VAR, TOKEN_VAR = "FACTORY_FLOOR_URL", "FACTORY_FLOOR_TOKEN"
 REPO_VAR, DEPLOY_VAR = "FACTORY_FLOOR_REPO_URL", "FACTORY_FLOOR_DEPLOY_URL"  # optional link overrides
+TEAM_VAR = "FACTORY_FLOOR_TEAM"  # the team id sent in every message; lower case
 
 TIMEOUT_S = 5.0
 DEBOUNCE_S = 5.0  # an immediate (stage change) message waits this long so a burst of events becomes one message
@@ -61,11 +64,14 @@ class FloorConfig:
     interval_s: float = 60.0
     repo_url: str = ""
     deploy_url: str = ""
+    team: str = ""  # lower case; added to every message when set
 
 
 def load_floor_config(interval_s: float = 60.0, env_file: Path | None = None,
-                      environ: dict[str, str] | None = None) -> FloorConfig | None:
-    """The Factory Floor settings from the environment, then `.env`; None when no URL is set (reporting off)."""
+                      environ: dict[str, str] | None = None, team: str = "") -> FloorConfig | None:
+    """The Factory Floor settings from the environment, then `.env`; None when no URL is set (reporting off).
+
+    `team` is the fallback team id when `FACTORY_FLOOR_TEAM` is not set; either way it is sent in lower case."""
     environ = os.environ if environ is None else environ
     path = ENV_FILE if env_file is None else Path(env_file)
     try:
@@ -80,7 +86,8 @@ def load_floor_config(interval_s: float = 60.0, env_file: Path | None = None,
     if not url:
         return None
     return FloorConfig(url=url, token=value(TOKEN_VAR), interval_s=max(1.0, float(interval_s)),
-                       repo_url=value(REPO_VAR), deploy_url=value(DEPLOY_VAR))
+                       repo_url=value(REPO_VAR), deploy_url=value(DEPLOY_VAR),
+                       team=(value(TEAM_VAR) or team or "").strip().lower())
 
 
 # ---- payloads (pure functions of the events and the status) ----
@@ -253,6 +260,8 @@ def post(cfg: FloorConfig, payload: dict, opener: Opener | None = None,
     """(HTTP status or None, error text). Never raises."""
     opener = opener or urllib.request.urlopen
     try:
+        if cfg.team:
+            payload = {**payload, "team": cfg.team}
         body = json.dumps(payload, default=str).encode("utf-8")
         headers = {"Content-Type": "application/json", "User-Agent": "ai-factory-floor"}
         if cfg.token:
@@ -422,7 +431,7 @@ class FloorReporter:
 
 def start_floor(settings, log: RunLog, opener: Opener | None = None) -> FloorReporter | None:
     """Start reporting when FACTORY_FLOOR_URL is set; None otherwise."""
-    cfg = load_floor_config(getattr(settings, "floor_interval_s", 60.0))
+    cfg = load_floor_config(getattr(settings, "floor_interval_s", 60.0), team=getattr(settings, "team_name", ""))
     if cfg is None:
         return None
     return FloorReporter(cfg, log, getattr(settings, "prices_per_mtok", None), opener).start()

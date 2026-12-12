@@ -118,9 +118,10 @@ The status is one of the guide's four: `waiting_on_human` while the run waits fo
 ```
 FACTORY_FLOOR_URL=https://factory-floor.therixai.com/v1/events
 FACTORY_FLOOR_TOKEN=<your factory floor token>
+FACTORY_FLOOR_TEAM=promptstorm
 ```
 
-That is the competition endpoint; every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>`. The token is the team's secret: keep it in `.env` only, never in a commit.
+That is the competition endpoint; every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>` and carries `"team": "promptstorm"` in its body. The team id is always sent in lower case; without `FACTORY_FLOOR_TEAM` it is `team_name` from `factory.toml`, lowered. The token is the team's secret: keep it in `.env` only, never in a commit.
 
 An empty URL turns reporting off. The environment wins over `.env`. Reporting runs on a background thread in the run process, so it keeps going while an agent works. It never stops a run: each send times out after 5 s, it stays under 20 messages a minute (the server allows 30), and every attempt is a `floor_push` event in `events.jsonl` with the HTTP status. The token is never logged.
 
