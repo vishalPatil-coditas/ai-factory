@@ -8,6 +8,7 @@ fix_loop_cap = 5
 test_writer_repairs = 2
 test_revision_after_loops = 2
 json_retries = 3
+max_features = 3             # Manager plans at most this many (default 8): hackathon problems are small, the model ~10 tok/s
 status_interval_s = 180
 coder_timeout_s = 300
 coder_map_tokens = 512       # Aider's repo map (default 1024): smaller Coder requests fit a free tier's per-minute cap

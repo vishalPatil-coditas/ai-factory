@@ -1,6 +1,7 @@
 """Manager agent: problem statement -> ordered features plus clarifying questions."""
 
 import json
+import re
 
 from pydantic import model_validator
 
@@ -11,6 +12,39 @@ from factory.schemas import Feature, ManagerPlan
 MAX_PROBLEM_CHARS = 30_000
 _TRUNCATED = "\n[... problem truncated ...]"
 CONTRACT_HEADING = "## Fixed contract (use these names exactly)"
+
+
+RULE_KEEP_CHARS = 1_500  # a rules file with no "Applies when" line is kept up to this length
+RULES_NOTE = ("Summaries: the full rules go to the planner, test writer, coder and reviewer. Plan work for a rule "
+              "only when the problem statement asks for what the rule applies to.")
+_APPLIES = re.compile(r"^\s*Applies (?:when|to)\b", re.I)
+
+
+def manager_rules(rules: str) -> str:
+    """RULES.md cut down for the Manager: each house standard's title and its "Applies when" paragraph.
+
+    Given a whole standard (the Potato login rule talks about users, sessions and the current user), a Manager
+    planned a user-record column for a change to a front-end default (run 20261212-125359). The Manager only needs to
+    know when a rule applies; the agents that write and check the code still get the full text."""
+    if not rules.strip():
+        return rules
+    blocks = re.split(r"(?m)^(?=### )", rules)
+    out = []
+    for block in blocks:
+        if not block.strip():
+            continue
+        lines = block.strip().splitlines()
+        header, body = (lines[0], lines[1:]) if lines[0].startswith("### ") else ("", lines)
+        paragraphs = [p.strip() for p in "\n".join(body).split("\n\n") if p.strip()]
+        applies = next((p for p in paragraphs if _APPLIES.match(p)), None)
+        if applies is None:
+            text = "\n".join(body).strip()
+            kept = text[:RULE_KEEP_CHARS] + ("\n[... cut for the manager ...]" if len(text) > RULE_KEEP_CHARS else "")
+            out.append("\n".join(x for x in (header, kept) if x))
+            continue
+        title = next((line for line in body if line.startswith("# ")), "")
+        out.append("\n".join(x for x in (header, title, applies) if x))
+    return RULES_NOTE + "\n\n" + "\n\n".join(out)
 
 
 def _limited_plan(max_features: int) -> type[ManagerPlan]:

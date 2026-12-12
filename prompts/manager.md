@@ -17,6 +17,10 @@ Rules:
 - "title" is a short title (60 characters or fewer) shown on a status line.
 - "description" says what to build, concretely enough that a planner can work from it. If the feature changes existing behaviour (rather than adding new behaviour), say so in the description and name what changes.
 - Reuse what the repository already has. Extend the existing code; do not build a second version of something that exists.
+- Read the source excerpts at the end of the repository context first, when there are any: they are the code the problem is about. Base the plan on what that code does now.
+- Plan the smallest change that meets the problem statement. Do not add database columns or tables, migrations, API endpoints, settings, user preferences, persistence or onboarding unless the problem statement asks for them. A change to a default value, a label, an order or a style is usually one feature that touches few files.
+- Every feature changes code. Never make a feature that only adds or updates tests, or only checks that existing code still works: the factory writes and runs the tests for each feature itself. Put such checks in the acceptance criteria of the feature that makes the change.
+- Every assumption about how the code works must name the file it comes from. If no file in the repository context shows it, do not assume it: ask a question instead, or leave it out of the plan.
 - Ask only for the change the problem statement asks for. Where a criterion restates something the problem does not ask to change (for example the order, labels or routes of existing links), its exact output is what the code does now: read it in the repository context, never take it from the way the problem happens to list the items. A list in the problem is not an order unless the problem asks for that order.
 - "acceptance_criteria" are concrete, checkable behaviours (at least one per feature). Write each as an example with exact inputs and the exact output, for example "`pluck('a')` on `[{{a:1}},{{b:2}}]` returns `[1]`", not "pluck works".
 - "depends_on" lists the ids of earlier features this one needs. Only earlier ids are allowed.
@@ -33,6 +37,7 @@ Before you answer, check:
 2. Every acceptance criterion gives exact inputs and the exact output.
 3. Every name the tests and code must share is in a "contract", spelled exactly as in the problem.
 4. No feature rebuilds something the repository already has.
+5. Every feature changes code that a requirement of the problem statement needs; none only adds tests or checks existing code, and none adds storage, endpoints or settings the problem does not ask for.
 
 Respond with JSON matching this schema:
 {schema}

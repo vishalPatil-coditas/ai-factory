@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import Any, Literal, get_args
 
 from factory import trail
-from factory.agents.manager import feature_request
+from factory.agents.manager import feature_request, manager_rules
 from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber
+from factory.code_sources import source_excerpts
 from factory.coders import get_coder
 from factory.coders.base import CoderAdapter
 from factory.config import Settings
@@ -336,7 +337,8 @@ def _prepare(s: _Session) -> bool:
     s.rules = hooks.collect_rules(paths.repo, rules_dir)
     write_atomic(paths.rules, s.rules)
 
-    plan = hooks.make_features(s.problem, s.context, s.rules, s.llm, settings.json_retries, settings.max_features)
+    plan = hooks.make_features(s.problem, *_manager_inputs(s, s.problem), s.llm, settings.json_retries,
+                               settings.max_features)
     if settings.supersede_initial and baseline.passed:  # does the problem change what the repo's own tests check?
         plan = _assess_impact(s, INITIAL, s.problem, plan, paths.run_dir / "impact.json", test_ids=baseline.ids)
         correction = _premise_check(s)
@@ -598,8 +600,9 @@ def _take_changes(s: _Session) -> int:
         s.log.log(AGENT, "change_request", name=name, chars=len(text), first_line=first_line)
         known = [(f.id, f.title, f.status) for f in s.state.features]
         try:
-            plan = s.hooks.make_features(change_problem(s.problem, text, known), s.context, s.rules, s.llm,
-                                         s.settings.json_retries, s.settings.max_features)
+            problem = change_problem(s.problem, text, known)
+            plan = s.hooks.make_features(problem, *_manager_inputs(s, problem), s.llm, s.settings.json_retries,
+                                         s.settings.max_features)
             plan = renumber(plan, next_number([f.id for f in s.state.features]), [f.id for f in s.state.features])
         except Exception as exc:
             error = redact_url(f"{type(exc).__name__}: {exc}")[:500]
@@ -764,6 +767,18 @@ def _build_failed(events: list[dict]) -> bool:
     """True when this run's last end-of-run build check failed."""
     last = next((e for e in reversed(events) if e.get("kind") == "build_check"), None)
     return last is not None and last.get("status") == "failed"
+
+
+def _manager_inputs(s: _Session, problem: str) -> tuple[str, str]:
+    """(context, rules) for the Manager: CONTEXT.md plus excerpts of the source the problem names, and the rules
+    cut to each standard's title and "Applies when" line. The other agents keep the full CONTEXT.md and RULES.md."""
+    context = s.context
+    excerpts = source_excerpts(s.paths.repo, problem, s.state.profile)
+    if excerpts:
+        context = f"{context.rstrip()}\n\n{excerpts}"
+    files = [line[4:] for line in excerpts.splitlines() if line.startswith("--- ")]
+    s.log.log(AGENT, "manager_inputs", source_files=files, source_chars=len(excerpts))
+    return context, manager_rules(s.rules)
 
 
 def _find_builds(s: _Session) -> None:

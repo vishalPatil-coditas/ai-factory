@@ -195,3 +195,57 @@ def test_manager_prompt_asks_for_examples_coverage_and_names():
     assert "pick one name yourself" in prompt
     assert "changes existing behaviour" in prompt
     assert "Before you answer, check:" in prompt
+
+
+RULES = """### rules/potato.md
+# House standard: login with Potato
+
+Applies when the feature adds or changes sign-in, sign-out, sessions or the current user.
+
+## Must
+
+- Use Potato's Authorization Code flow with PKCE.
+- Never write your own password login.
+
+### rules/sunset-ui.md
+<!-- factory: only-if-repo-uses sunset-ui -->
+# House standard: web UI with Sunset UI
+
+Applies when the feature adds or changes a web front end.
+
+Import components from the package.
+
+### AGENTS.md
+Use pnpm. Run the tests with pnpm test.
+"""
+
+
+def test_manager_rules_keeps_each_title_and_applies_line_only():
+    from factory.agents.manager import RULES_NOTE, manager_rules
+
+    text = manager_rules(RULES)
+    assert text.startswith(RULES_NOTE)
+    assert "### rules/potato.md\n# House standard: login with Potato\nApplies when the feature adds" in text
+    assert "### rules/sunset-ui.md\n# House standard: web UI with Sunset UI\nApplies when" in text
+    assert "PKCE" not in text and "Import components" not in text
+    assert "### AGENTS.md\nUse pnpm. Run the tests with pnpm test." in text  # no Applies line: kept
+
+
+def test_manager_rules_cuts_a_long_file_without_applies_line_and_keeps_empty_rules():
+    from factory.agents.manager import RULE_KEEP_CHARS, manager_rules
+
+    text = manager_rules("### AGENTS.md\n" + "x" * (RULE_KEEP_CHARS + 50))
+    assert "x" * RULE_KEEP_CHARS in text and "x" * (RULE_KEEP_CHARS + 1) not in text
+    assert "[... cut for the manager ...]" in text
+    assert manager_rules("") == ""
+
+
+def test_manager_prompt_asks_for_the_smallest_grounded_plan():
+    from factory import prompts
+
+    text = prompts.load("manager", problem="p", context="c", rules="r", max_features=3, schema="{}")
+    assert "Plan the smallest change" in text
+    assert "Do not add database columns" in text
+    assert "must name the file it comes from" in text
+    assert "source excerpts" in text
+    assert "Never make a feature that only adds or updates tests" in text
