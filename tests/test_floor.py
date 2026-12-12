@@ -69,6 +69,15 @@ def test_config_reads_dotenv_and_the_environment_wins(tmp_path):
     assert cfg.token == "from-env" and cfg.interval_s == 30
 
 
+def test_the_team_id_is_lower_case_and_the_env_wins_over_team_name(tmp_path):
+    env = tmp_path / ".env"
+    env.write_text("FACTORY_FLOOR_URL=http://x/v1/events\n")
+    assert load_floor_config(env_file=env, environ={}, team="PromptStorm").team == "promptstorm"
+    env.write_text("FACTORY_FLOOR_URL=http://x/v1/events\nFACTORY_FLOOR_TEAM=PromptStorm\n")
+    assert load_floor_config(env_file=env, environ={}, team="Other").team == "promptstorm"
+    assert load_floor_config(env_file=env, environ={}).team == "promptstorm"
+
+
 def test_no_url_means_no_reporting(tmp_path):
     assert load_floor_config(env_file=tmp_path / "missing.env", environ={}) is None
     (tmp_path / ".env").write_text("FACTORY_FLOOR_URL=\n")
@@ -177,6 +186,30 @@ def test_a_wrong_token_is_logged_and_never_raises(tmp_path, mock):
     rep.finish("full_green")
     codes = {e.get("http_status") for e in log.read() if e["kind"] == "floor_push"}
     assert codes == {401}
+
+
+def test_every_message_carries_the_team_id(tmp_path):
+    sent = []
+
+    class Response:
+        status = 202
+
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *a):
+            return False
+
+    def opener(request, timeout):
+        sent.append(json.loads(request.data))
+        return Response()
+
+    log = RunLog(tmp_path / "e.jsonl")
+    rep = FloorReporter(FloorConfig("http://x/v1/events", TOKEN, team="promptstorm"), log, opener=opener).start()
+    assert wait_for(lambda: len(sent) >= 2)
+    rep.finish("full_green")
+    assert {m["type"] for m in sent} >= {"pipeline", "heartbeat", "done"}
+    assert all(m["team"] == "promptstorm" for m in sent)
 
 
 def test_the_rate_guard_keeps_under_the_server_limit(tmp_path):

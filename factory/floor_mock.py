@@ -226,7 +226,7 @@ def make_server(host: str, port: int, tokens: dict[str, str],
     return server
 
 
-def parse_tokens(values: list[str] | None, default_team: str = "PromptStorm") -> dict[str, str]:
+def parse_tokens(values: list[str] | None, default_team: str = "promptstorm") -> dict[str, str]:
     """`["team=token", "token"]` -> {token: team}; a bare token belongs to `default_team`."""
     out: dict[str, str] = {}
     for value in values or ["dev-token"]:

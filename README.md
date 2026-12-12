@@ -118,15 +118,16 @@ The status is one of the guide's four: `waiting_on_human` while the run waits fo
 ```
 FACTORY_FLOOR_URL=https://factory-floor.therixai.com/v1/events
 FACTORY_FLOOR_TOKEN=<your factory floor token>
+FACTORY_FLOOR_TEAM=promptstorm
 ```
 
-That is the competition endpoint; every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>`. The token is the team's secret: keep it in `.env` only, never in a commit.
+That is the competition endpoint; every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>` and carries `"team": "promptstorm"` in its body. The team id is always sent in lower case; without `FACTORY_FLOOR_TEAM` it is `team_name` from `factory.toml`, lowered. The token is the team's secret: keep it in `.env` only, never in a commit.
 
 An empty URL turns reporting off. The environment wins over `.env`. Reporting runs on a background thread in the run process, so it keeps going while an agent works. It never stops a run: each send times out after 5 s, it stays under 20 messages a minute (the server allows 30), and every attempt is a `floor_push` event in `events.jsonl` with the HTTP status. The token is never logged.
 
 **Try it locally:**
 
-1. `uv run factory floor-mock` (accepts the token `dev-token` for team `PromptStorm`; add `--token alpha=t1 --token beta=t2` for more teams).
+1. `uv run factory floor-mock` (accepts the token `dev-token` for team `promptstorm`; add `--token alpha=t1 --token beta=t2` for more teams).
 2. Open `http://127.0.0.1:8787/`.
 3. Put the two lines it prints into `.env` (in place of the competition values) and start a run.
 
@@ -179,7 +180,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `team_name` | `PromptStorm` | Name in the status report and on the Factory Floor mock |
+| `team_name` | `promptstorm` | Name in the status report and on the Factory Floor mock |
 | `run_budget_s` | 10800 | Longest a run or a resume may work, wall clock (3 h) |
 | `stop_at` | `2026-12-12 16:25` | Local clock time at which a run winds up (report, branch, PR), whenever it started: `HH:MM` (today) or `YYYY-MM-DD HH:MM`; `""` = off. The earlier of this and `run_budget_s` wins. A run refuses to start when it is less than 2 minutes away or past. |
 | `feature_budget_s` | 2400 | One feature |

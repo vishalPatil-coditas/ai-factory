@@ -843,7 +843,7 @@ def test_overrides_are_saved_and_reapplied_on_resume(mini_repo, settings, proble
     assert saved == {k: v for k, v in overrides.items() if k != "run_budget_s"}
 
     fresh = settings.model_copy()  # what `factory resume r1` loads: none of the flags
-    assert fresh.push is False and fresh.team_name == "PromptStorm" and fresh.coder == "openhands"
+    assert fresh.push is False and fresh.team_name == "promptstorm" and fresh.coder == "openhands"
     second = ScriptedFeatures({"f2": [done()]})
     runner.resume_run("r1", fresh, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
                       hooks=make_hooks(second))
