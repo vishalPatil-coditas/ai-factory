@@ -130,7 +130,7 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     env_file = ROOT / ".env"
     if not env_file.exists():
         print(
-            f"{env_file} not found. Copy .env.example to .env and set AIFWD_API_KEY and OPENROUTER_API_KEY.",
+            f"{env_file} not found. Copy .env.example to .env and set AIFWD_API_BASE, AIFWD_API_KEY and OPENROUTER_API_KEY.",
             file=sys.stderr,
         )
         return 1
@@ -139,8 +139,12 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     if not aifwd_key:
         print("AIFWD_API_KEY is missing or empty in .env", file=sys.stderr)
         return 1
+    aifwd_base = values.get("AIFWD_API_BASE")  # the model endpoint's URL; .env.example has the value
+    if not aifwd_base:
+        print("AIFWD_API_BASE is missing or empty in .env (copy it from .env.example)", file=sys.stderr)
+        return 1
     # UTF-8 mode: the litellm startup banner has non-cp1252 characters (crashes on Windows when output is redirected).
-    env = {**os.environ, "AIFWD_API_KEY": aifwd_key, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "AIFWD_API_KEY": aifwd_key, "AIFWD_API_BASE": aifwd_base, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     openrouter_key = values.get("OPENROUTER_API_KEY")
     if openrouter_key:
         env["OPENROUTER_API_KEY"] = openrouter_key
