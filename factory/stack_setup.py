@@ -26,6 +26,7 @@ from factory.guards import refusal
 from factory.llm import LLMClient
 from factory.proc import run_with_timeout
 from factory.schemas import Question
+from factory.services import prepare as prepare_services
 from factory.stacks import (
     StackProfile,
     count_test_decls,
@@ -245,10 +246,13 @@ class _Attempt:
     install_output: str
 
 
-def _attempt(repo: Path, profile: StackProfile, run_dir: Path, settings: Settings) -> _Attempt:
+def _attempt(repo: Path, profile: StackProfile, run_dir: Path, settings: Settings,
+             before_tests: Callable[[], None] | None = None) -> _Attempt:
     ok, install_output = install(repo, profile, settings.install_timeout_s)
     if not ok:
         return _Attempt(None, f"install failed: {install_output[-500:]}", profile, install_output)
+    if before_tests is not None:  # the database and other services the tests need (factory/services.py)
+        before_tests()
     junit = Path(run_dir) / "baseline-junit" / "junit.xml"
     result = run_tests(repo, profile, junit, settings.test_timeout_s)
     pinned = profile
@@ -448,9 +452,16 @@ def resolve_stack(
     ask: Callable[[Question], str | None],
 ) -> StackResolution:
     repo, run_dir = Path(repo), Path(run_dir)
+    services_done = False
+
+    def services() -> None:
+        nonlocal services_done
+        if not services_done:
+            services_done = True
+            prepare_services(repo, settings, log)
 
     def attempt(profile: StackProfile, source: Source) -> StackResolution | str:
-        outcome = _attempt(repo, profile, run_dir, settings)
+        outcome = _attempt(repo, profile, run_dir, settings, services)
         if outcome.result is not None and source in _GUESSED:
             outcome.reason = _nothing_passes(repo, outcome.profile, outcome.result)
             if outcome.reason:

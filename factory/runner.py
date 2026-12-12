@@ -25,7 +25,7 @@ from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.guards import scrub_process_env
 from factory.fsutil import write_atomic
-from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
+from factory.intake import deliver_branch, delivery_branch, push_branch, push_target, redact_url, resolve_repo
 from factory.ledger import ledger_sections, pr_body
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.orchestrator import UNTESTED, FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
@@ -37,14 +37,15 @@ from factory.ship import ShipInput, github_repo
 from factory.state import FeatureState, RunState, load_state, save_state
 from factory.status_push import push_status
 from factory.supersede import INITIAL, ImpactInput
-from factory.verifier import BuildResult
+from factory.services import prepare as prepare_services
+from factory.verifier import BuildResult, run_lint
 from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
 
 AGENT = "orchestrator"
 _now = time.monotonic  # patched in tests
 
 Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error", "already_satisfied", "needs_input"]
-OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "team_name")  # settable per run from the CLI
+OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "team_name", "push_target")  # settable per run from the CLI
 ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
 
 
@@ -183,7 +184,7 @@ def run_problem(
 
     pristine = resolve_repo(repo_source, settings.workspace_root, ref)
     pristine_before = snapshot(pristine.path)
-    paths = create_run(pristine.path, settings.runs_root, run_id)
+    paths = create_run(pristine.path, settings.runs_root, run_id, settings.git_name, settings.git_email)
     write_atomic(paths.problem, problem)
     log = RunLog(paths.events)
     start_sha = head(paths.repo)
@@ -245,6 +246,8 @@ def resume_run(
         raise FactoryError(f"cannot resume {run_id}: {exc}") from exc
     if state.profile is None:
         raise FactoryError(f"cannot resume {run_id}: its state has no stack profile")
+    # a restart may have stopped the database container: bring the services back before any test runs
+    _best_effort(log, "services", prepare_services, paths.repo, settings, log)
     return _drive(s, start_reporter, resumed=True)
 
 
@@ -308,6 +311,7 @@ def _prepare(s: _Session) -> bool:
             known_failing=sorted(baseline.failed)[:50])
     if settings.build_check:
         _find_builds(s)
+    _check_lint(s)
 
     cache_dir = settings.runs_root / ".context-cache"
     s.context = hooks.build_context(paths.repo, s.llm, cache_dir, resolution.profile)
@@ -723,6 +727,24 @@ def _find_builds(s: _Session) -> None:
     s.log.log(AGENT, "build_found", cmds=cmds, note=s.state.build_note)
 
 
+def _check_lint(s: _Session) -> None:
+    """A lint that already fails on the original code would fail every loop: it is dropped, and the run says so."""
+    lint = s.settings.lint_cmd or s.state.profile.lint_cmd
+    if not lint:
+        return
+    try:
+        ok, output = run_lint(s.paths.repo, lint)
+    except Exception as exc:
+        ok, output = False, f"{type(exc).__name__}: {exc}"
+    if ok:
+        return
+    s.state.profile = s.state.profile.model_copy(update={"lint_cmd": []})
+    if s.settings.lint_cmd:
+        s.settings = s.settings.model_copy(update={"lint_cmd": []})
+    s.log.log(AGENT, "lint_dropped", cmd=lint, reason="the lint already fails on the original code",
+              tail=output[-500:])
+
+
 def _build_check(s: _Session) -> BuildResult:
     if s.state.build_note and not s.state.profile.build_cmds:  # the start found no build that works
         build = BuildResult("not_checked", [], s.state.build_note)
@@ -748,6 +770,29 @@ def _ship_skip_reason(s: _Session) -> str | None:
     return None
 
 
+def _push_main(s: _Session, verdict: str, build: BuildResult | None) -> None:
+    """Fast-forward the target branch (pr_base, else the run's --ref, else main) to the run's last green commit.
+    Only a run whose delivered suite is green (full_green or partial: a partial feature drops its failing tests) and
+    whose build did not fail; never forced. Logged as `push_main`."""
+    target = s.settings.pr_base or s.state.ref or "main"
+    sha = _final_sha(s)
+    blocked = []
+    if verdict not in ("full_green", "partial"):
+        blocked.append(f"the verdict is {verdict}")
+    if build is not None and build.status == "failed":
+        blocked.append("the build fails")
+    if not s.state.url:
+        blocked.append("no repo URL (a local repo is never pushed)")
+    if blocked:
+        s.log.log(AGENT, "push_main", ok=False, target=target, sha=sha, reason="; ".join(blocked))
+        return
+    try:
+        ok, reason, before = push_target(s.paths.repo, s.state.url, target)
+    except Exception as exc:  # never fatal: the delivery branch is already pushed
+        ok, reason, before = False, redact_url(f"{type(exc).__name__}: {exc}")[:500], ""
+    s.log.log(AGENT, "push_main", ok=ok, target=target, sha=sha, before=before, reason=reason)
+
+
 def _delivery_end(s: _Session, verdict: str) -> None:
     """After the pristine check, before `run_end`: build the code, then PR / review / checks / merge / deploy.
     Never changes the verdict; the steps contain their own failures."""
@@ -756,6 +801,9 @@ def _delivery_end(s: _Session, verdict: str) -> None:
         return
     build = _build_check(s) if settings.build_check and state.profile is not None else None
     if not settings.push:
+        return
+    if settings.push_target == "main":  # no PR and no squash merge: the factory's own commits go on the branch
+        _push_main(s, verdict, build)
         return
     reason = _ship_skip_reason(s)
     if reason:

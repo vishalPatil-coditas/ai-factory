@@ -57,15 +57,16 @@ def _git(cwd: Path, *args: str, env: dict[str, str] | None = None) -> str:
     return result.stdout
 
 
-def create_run(src_repo: Path, runs_root: Path, run_id: str) -> RunPaths:
+def create_run(src_repo: Path, runs_root: Path, run_id: str, git_name: str = "factory",
+               git_email: str = "factory@localhost") -> RunPaths:
     run_dir = runs_root / run_id
     run_dir.mkdir(parents=True, exist_ok=True)
     repo = run_dir / "repo"
     _git(run_dir, "clone", "-c", "core.autocrlf=false", str(src_repo), str(repo))
     _git(repo, "remote", "remove", "origin")
     _git(repo, "config", "core.autocrlf", "false")
-    _git(repo, "config", "user.name", "factory")
-    _git(repo, "config", "user.email", "factory@localhost")
+    _git(repo, "config", "user.name", git_name)  # every commit of the run is the factory's own
+    _git(repo, "config", "user.email", git_email)
     # Build artifacts must never be committed or shown in diffs, even without a .gitignore.
     exclude = repo / ".git" / "info" / "exclude"
     exclude.parent.mkdir(parents=True, exist_ok=True)

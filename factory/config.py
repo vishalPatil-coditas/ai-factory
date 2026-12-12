@@ -60,6 +60,15 @@ class Settings(BaseModel):
     build_timeout_s: int = 600
     build_in_loop: bool = True  # also build every green loop of a feature; a failing build is reverted with its output
     pr: bool = True  # with push: open (or update) a pull request for the delivery branch
+    # "branch": push factory/<run id> (and the PR flow above). "main": also fast-forward the target branch (pr_base,
+    # else main) to the run's last green commit, no PR and no squash merge, so every commit on it is the factory's
+    push_target: Literal["branch", "main"] = "branch"
+    git_name: str = "factory"  # author and committer of every commit the factory makes
+    git_email: str = "factory@localhost"
+    # services the tests need, started before the baseline (factory/services.py)
+    services: bool = True  # docker compose up -d --wait and the database scripts
+    services_timeout_s: int = 600
+    db_setup_cmds: list[list[str]] = []  # empty = the repo's db:reset / db:setup, else db:migrate + db:seed
     pr_review: bool = True  # post the factory's review as a comment on the pull request
     merge: bool = False  # squash-merge the pull request when every gate and the repo's checks pass (needs push)
     deploy: bool = False  # run the repo's deploy workflow after the merge (needs merge)
