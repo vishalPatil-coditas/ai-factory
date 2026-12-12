@@ -45,13 +45,22 @@ MAX_TEST_CODE_CHARS = 3_000  # one old test's declaration shown to the in-loop c
 MAX_FAILURE_CHARS = 800  # its failure message
 
 
+class RepoEvidence(BaseModel):
+    path: str = ""  # a source file of the repository, relative to its root
+    snippet: str = ""  # text copied from that file
+
+
 class ChangeImpact(BaseModel):
-    kind: Literal["additive", "modifies"]
+    kind: Literal["additive", "modifies", "already_satisfied", "stale_premise"]
     reason: str = ""
     superseded_criteria: list[str] = []
     superseded_tests: list[str] = []
     replacement_feature: str = ""
     evidence: str = ""  # the sentence of the change that replaces old behaviour, copied word for word
+    # already_satisfied / stale_premise (the initial problem only): the problem's words about the code as it is now,
+    # and the source text that shows what the code really does (runs 20261212-005002, -021214, -095008)
+    problem_quote: str = ""
+    repo_evidence: list[RepoEvidence] = []
 
 
 @dataclass
@@ -87,6 +96,7 @@ class ImpactOutcome:
     sha: str = ""  # the retirement commit, "" when nothing was retired
     retired: list[str] = field(default_factory=list)
     feature: str = ""  # the feature that builds the new behaviour
+    impact: ChangeImpact | None = None  # the (verified) classification, None when none was made
 
 
 # ---- the classification ----
@@ -119,8 +129,78 @@ def quoted_in(evidence: str, text: str) -> bool:
             and all(p in norm_text for p in parts))
 
 
+PREMISE_KINDS = ("already_satisfied", "stale_premise")
+MAX_SOURCE_FILES = 4
+MAX_SOURCE_CHARS = 8_000
+MIN_STEM_CHARS = 5  # shorter file stems ("index", "App") match too many words of a problem
+
+
+def relevant_sources(repo: Path, text: str, profile: StackProfile) -> list[str]:
+    """Tracked source files the text names: by path, or by a file stem that is a word of the text ("the left
+    sidebar" names `Sidebar.jsx`). Test files are left out; at most MAX_SOURCE_FILES."""
+    exts = tuple(profile.source_exts) or (".js", ".jsx", ".ts", ".tsx")
+    files = [p for p in _git(repo, "ls-files", "-z").split("\0")
+             if p.endswith(exts) and not is_test_path(profile, p) and not any(p.startswith(x) for x in profile.excludes)]
+    low = text.lower()
+    seq = re.findall(r"[a-z][a-z0-9]+", low)
+    words = set(seq) | {a + b for a, b in zip(seq, seq[1:])}  # "focus timer" also names FocusTimer.jsx
+    named = [p for p in files if p.lower() in low]
+    stems = [p for p in files if p not in named and len(PurePosixPath(p).stem) >= MIN_STEM_CHARS
+             and PurePosixPath(p).stem.lower() in words]
+    return [*named, *sorted(stems, key=len)][:MAX_SOURCE_FILES]
+
+
+def render_sources(repo: Path, paths: list[str]) -> str:
+    out, left = [], MAX_SOURCE_CHARS
+    for rel in paths:
+        if left <= 0:
+            break
+        try:
+            body = (repo / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        body = body[:left]
+        left -= len(body)
+        out.append(f"--- {rel}\n{body}")
+    return "\n\n".join(out)
+
+
+def evidence_found(repo: Path, evidence: list[RepoEvidence]) -> bool:
+    """True when at least one snippet appears (whitespace and case ignored) in the tracked file it names."""
+    tracked = set(_git(repo, "ls-files", "-z").split("\0"))
+    for e in evidence:
+        rel = e.path.strip()
+        rel = rel[2:] if rel.startswith("./") else rel
+        if not rel or rel not in tracked or len(_norm(e.snippet)) < MIN_EVIDENCE_CHARS:
+            continue
+        try:
+            body = (repo / rel).read_text(encoding="utf-8", errors="replace")
+        except OSError:
+            continue
+        if _norm(e.snippet) in _norm(body):
+            return True
+    return False
+
+
+def check_premise(impact: ChangeImpact, text: str, repo: Path, initial: bool) -> tuple[ChangeImpact, str]:
+    """An `already_satisfied` / `stale_premise` answer stands only with proof: source text found in the file it
+    names, and for `stale_premise` also the problem's own words. Anything else is a guess: the change is additive."""
+    if impact.kind not in PREMISE_KINDS:
+        return impact, ""
+    why = ""
+    if not initial:
+        why = "only the problem statement is checked against the code"
+    elif not evidence_found(repo, impact.repo_evidence):
+        why = "no quoted source text was found in the file it names"
+    elif impact.kind == "stale_premise" and not quoted_in(impact.problem_quote, text):
+        why = "the quote was not found in the problem"
+    if not why:
+        return impact, ""
+    return ChangeImpact(kind="additive", reason=f"downgraded from {impact.kind}, {why}: {impact.reason}"), why
+
+
 def classify(change: str, planned: list[Feature], earlier: list[tuple[str, str, list[str]]],
-             tests_by_group: dict[str, list[str]], llm, retries: int) -> ChangeImpact:
+             tests_by_group: dict[str, list[str]], llm, retries: int, sources: str = "") -> ChangeImpact:
     if len(change) > MAX_CHANGE_CHARS:
         change = change[:MAX_CHANGE_CHARS] + "\n[... truncated ...]"
     planned_text = "\n".join(f"- {f.id}: {f.title}: {' '.join(f.description.split())[:300]}" for f in planned)
@@ -132,7 +212,7 @@ def classify(change: str, planned: list[Feature], earlier: list[tuple[str, str, 
         more = f"\n- ... {len(ids) - len(take)} more not shown" if len(take) < len(ids) else ""
         groups.append(f"{group}:\n{_lines(take)}{more}")
     prompt = prompts.load("change_impact", change=change.strip(), planned=planned_text or "(none)", criteria=criteria,
-                          tests="\n".join(groups) or "(none)", schema=json.dumps(ChangeImpact.model_json_schema()))
+                          tests="\n".join(groups) or "(none)", sources=sources.strip() or "(none)", schema=json.dumps(ChangeImpact.model_json_schema()))
     return llm.complete_json("planner", [{"role": "user", "content": prompt}], ChangeImpact, agent=AGENT,
                              retries=retries)
 
@@ -458,9 +538,9 @@ def assess(inp: ImpactInput) -> ImpactOutcome:
         saved = json.loads(inp.marker.read_text(encoding="utf-8"))
         impact = ChangeImpact.model_validate(saved["impact"])
         if impact.kind != "modifies":
-            return ImpactOutcome(inp.plan)
+            return ImpactOutcome(inp.plan, impact=impact)
         plan, target = augment(inp.plan, impact, saved.get("retired") or [])
-        return ImpactOutcome(plan, saved.get("sha", ""), saved.get("retired") or [], target)
+        return ImpactOutcome(plan, saved.get("sha", ""), saved.get("retired") or [], target, impact)
 
     known = current_test_ids(inp)
     if not known:
@@ -468,8 +548,11 @@ def assess(inp: ImpactInput) -> ImpactOutcome:
         write_atomic(inp.marker, json.dumps({"impact": ChangeImpact(kind="additive").model_dump()}, indent=2))
         return ImpactOutcome(inp.plan)
     files = tracked_test_files(inp.repo, inp.profile)
+    named_text = inp.text + "\n" + "\n".join(f"{f.title} {f.description}" for f in inp.plan.features)
+    sources = render_sources(inp.repo, relevant_sources(inp.repo, named_text, inp.profile)) if inp.name == INITIAL else ""
     impact = classify(inp.text, inp.plan.features, inp.earlier, group_ids(known, inp.files_by_feature, files),
-                      inp.llm, settings.json_retries)
+                      inp.llm, settings.json_retries, sources)
+    impact, premise_downgrade = check_premise(impact, inp.text, inp.repo, inp.name == INITIAL)
     downgraded = ""
     if impact.kind == "modifies" and not quoted_in(impact.evidence, inp.text):
         # a "modifies" must point at the words that replace old behaviour; without them it is a guess that would
@@ -481,11 +564,15 @@ def assess(inp: ImpactInput) -> ImpactOutcome:
     ignored = [i for i in named if i not in known]
     log.log(AGENT, "change_impact", name=inp.name, impact=impact.kind, reason=impact.reason[:300],
             superseded_criteria=impact.superseded_criteria[:20], superseded_tests=valid[:50], ignored=ignored[:50],
-            replacement_feature=impact.replacement_feature, **({"downgraded_evidence": downgraded} if downgraded else {}))
+            replacement_feature=impact.replacement_feature, **({"downgraded_evidence": downgraded} if downgraded else {}),
+            **({"premise_downgraded": premise_downgrade} if premise_downgrade else {}),
+            **({"problem_quote": impact.problem_quote[:300],
+                "repo_evidence": [e.model_dump() for e in impact.repo_evidence[:3]]}
+               if impact.kind in PREMISE_KINDS else {}))
     record: dict[str, Any] = {"impact": impact.model_dump(), "retired": [], "sha": ""}
     if impact.kind != "modifies":
         write_atomic(inp.marker, json.dumps(record, indent=2))
-        return ImpactOutcome(inp.plan)
+        return ImpactOutcome(inp.plan, impact=impact)
 
     # the original problem retires the repository's own tests, written by its maintainers: a tighter cap
     cap = max(0, settings.supersede_initial_max_tests if inp.name == INITIAL else settings.supersede_max_tests)
@@ -517,7 +604,7 @@ def assess(inp: ImpactInput) -> ImpactOutcome:
     plan, target = augment(inp.plan, impact, retirement.retired)
     record.update(retired=retirement.retired, sha=sha, feature=target)
     write_atomic(inp.marker, json.dumps(record, indent=2))
-    return ImpactOutcome(plan, sha, retirement.retired, target)
+    return ImpactOutcome(plan, sha, retirement.retired, target, impact)
 
 
 # ---- in the fix loop: old tests that only the change breaks ----

@@ -79,7 +79,7 @@ def test_make_feature_context_builds_a_real_feature_context(tmp_path):
     hooks = runner._default_hooks()
     fields = dict(settings=Settings(), llm=FakeLLM({}), coder=FakeCoder([]), repo=tmp_path, run_dir=tmp_path,
                   log=RunLog(tmp_path / "e.jsonl"), profile=BUILTIN["python-pytest"], context="c", rules="r",
-                  checklist="- ok")
+                  checklist="- ok", satisfied_claim="")
     fc = hooks.make_feature_context(**fields)
     assert isinstance(fc, FeatureContext) and fc.profile.name == "python-pytest" and fc.checklist == "- ok"
     assert set(fields) == set(FeatureContext.__dataclass_fields__)  # the runner passes every field, no more

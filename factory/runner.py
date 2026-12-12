@@ -14,8 +14,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
+from factory import trail
 from factory.agents.manager import feature_request
 from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber
 from factory.coders import get_coder
@@ -26,10 +27,10 @@ from factory.events import RunLog
 from factory.floor import start_floor
 from factory.guards import scrub_process_env
 from factory.fsutil import write_atomic
-from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
+from factory.intake import deliver_branch, delivery_branch, push_branch, push_target, redact_url, resolve_repo
 from factory.ledger import ledger_sections, pr_body
 from factory.llm import LLMClient, ProxyLLM, preflight
-from factory.orchestrator import FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
+from factory.orchestrator import UNTESTED, FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
 from factory.reporter import (
     _duration, _test_quality_lines, build_status, delivery_info, delivery_lines, human_input_line, write_status,
 )
@@ -38,14 +39,21 @@ from factory.ship import ShipInput, github_repo
 from factory.state import FeatureState, RunState, load_state, save_state
 from factory.status_push import push_status
 from factory.supersede import INITIAL, ImpactInput
-from factory.verifier import BuildResult
+from factory.browser import check_app
+from factory.issues import poll as poll_issues
+from factory.services import ensure as ensure_services
+from factory.verifier import BuildResult, run_lint
 from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
 
 AGENT = "orchestrator"
 _now = time.monotonic  # patched in tests
+_sleep = time.sleep  # patched in tests
+ISSUE_POLL_S = 60  # while waiting for new GitHub issues after the last feature
+PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
-Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error"]
-OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "team_name")  # settable per run from the CLI
+Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error", "already_satisfied", "needs_input"]
+VERDICTS = get_args(Verdict)
+OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "team_name", "push_target")  # settable per run from the CLI
 ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
 
 
@@ -151,6 +159,8 @@ class _Session:
     delivered_sha: str = ""
     pushed_sha: str = ""
     resumed_with_feedback: set[str] = field(default_factory=set)
+    stop_verdict: str = ""  # set when setup ends the run on purpose (a problem that does not match the code)
+    issues_since: float = 0.0  # GitHub issues opened from this time on are new (the run's first start)
     # feature id -> (feature, the plan it came from, the answers for that plan); change requests add to it
     feature_plans: dict[str, tuple[Feature, ManagerPlan, dict[str, str]]] = field(default_factory=dict)
 
@@ -183,7 +193,7 @@ def run_problem(
 
     pristine = resolve_repo(repo_source, settings.workspace_root, ref)
     pristine_before = snapshot(pristine.path)
-    paths = create_run(pristine.path, settings.runs_root, run_id)
+    paths = create_run(pristine.path, settings.runs_root, run_id, settings.git_name, settings.git_email)
     write_atomic(paths.problem, problem)
     log = RunLog(paths.events)
     start_sha = head(paths.repo)
@@ -245,6 +255,10 @@ def resume_run(
         raise FactoryError(f"cannot resume {run_id}: {exc}") from exc
     if state.profile is None:
         raise FactoryError(f"cannot resume {run_id}: its state has no stack profile")
+    # a restart may have stopped the database container: bring the services back before any test runs
+    if _best_effort(log, "services", ensure_services, paths.repo, settings, log, _make_ask(s)) is False:
+        raise FactoryError(f"cannot resume {run_id}: the database or services the tests need did not start "
+                           "(see the `services` event); fix them and resume again")
     return _drive(s, start_reporter, resumed=True)
 
 
@@ -282,7 +296,7 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
                 _run_features(s)
                 verdict = _verdict(s.state.features)
             else:
-                verdict = "stack_unknown"
+                verdict = s.stop_verdict or "stack_unknown"
         except BaseException as exc:  # incl. KeyboardInterrupt: record it, then let it propagate unchanged
             floor_error = exc
             _fail(s, exc)
@@ -309,6 +323,7 @@ def _prepare(s: _Session) -> bool:
         resolution = hooks.resolve_stack(paths.repo, settings, s.llm, log, paths.run_dir, _make_ask(s))
     except hooks.stack_unknown_error as exc:
         log.log(AGENT, "stack_unknown", error=str(exc)[:500])
+        s.stop_verdict = getattr(exc, "verdict", "") if getattr(exc, "verdict", "") in VERDICTS else ""
         return False
     state.profile = resolution.profile
     baseline = resolution.baseline
@@ -317,6 +332,7 @@ def _prepare(s: _Session) -> bool:
             known_failing=sorted(baseline.failed)[:50])
     if settings.build_check:
         _find_builds(s)
+    _check_lint(s)
 
     cache_dir = settings.runs_root / ".context-cache"
     s.context = hooks.build_context(paths.repo, s.llm, cache_dir, resolution.profile)
@@ -329,6 +345,11 @@ def _prepare(s: _Session) -> bool:
     plan = hooks.make_features(s.problem, s.context, s.rules, s.llm, settings.json_retries, settings.max_features)
     if settings.supersede_initial and baseline.passed:  # does the problem change what the repo's own tests check?
         plan = _assess_impact(s, INITIAL, s.problem, plan, paths.run_dir / "impact.json", test_ids=baseline.ids)
+        correction = _premise_check(s)
+        if correction is None:
+            return False
+        if correction:  # every feature request lists the plan's assumptions
+            plan = plan.model_copy(update={"assumptions": [*plan.assumptions, correction]})
     s.plan = plan
     write_atomic(paths.features, plan.model_dump_json(indent=2))
     log.log(AGENT, "manager", features=[{"id": f.id, "title": f.title} for f in plan.features],
@@ -338,6 +359,43 @@ def _prepare(s: _Session) -> bool:
     state.features = [FeatureState(id=f.id, title=f.title) for f in plan.features]
     save_state(paths.run_dir, state)
     return True
+
+
+def _read_impact(paths: RunPaths) -> dict:
+    try:
+        return dict(json.loads((paths.run_dir / "impact.json").read_text(encoding="utf-8"))["impact"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _evidence_text(impact: dict) -> str:
+    return "; ".join(f"{e.get('path')}: {' '.join(str(e.get('snippet', '')).split())[:200]}"
+                     for e in (impact.get("repo_evidence") or [])[:3])
+
+
+def _premise_check(s: _Session) -> str | None:
+    """The problem says how the code works now and the code disagrees (runs 20261212-005002 and -021214 built from a
+    stale description for 80 and 127 minutes): ask once, else stop the run as `needs_input` before anything is built.
+    Returns "" when the problem matches the code, the correction to plan with when answered, None to stop."""
+    impact = _read_impact(s.paths)
+    if impact.get("kind") != "stale_premise":
+        return ""
+    quote, evidence = str(impact.get("problem_quote", "")), _evidence_text(impact)
+    s.log.log(AGENT, "premise_mismatch", quote=quote[:300], evidence=evidence[:600],
+              reason=str(impact.get("reason", ""))[:300])
+    question = Question(
+        id="premise", default_assumption="",
+        question=(f"The problem says: \"{quote}\", but the code shows: {evidence}. "
+                  "How should the run go on? (For example: build towards the end state the problem asks for, "
+                  "starting from the code as it is.)"))
+    answer = _make_ask(s)(question)
+    if not answer:
+        s.stop_verdict = "needs_input"
+        s.log.log(AGENT, "premise_stop", reason="the problem does not match the code and no answer came")
+        return None
+    s.log.log(AGENT, "premise_answered", answer=answer[:300])
+    return f"The problem's description of the current code is out of date ({quote}); the code shows: {evidence}. " \
+           f"Answer: {answer}"
 
 
 def _make_ask(s: _Session) -> Callable[[Question], str | None]:
@@ -398,9 +456,13 @@ def _read_answers_used(paths: RunPaths) -> tuple[dict[str, str], list[str]]:
 def _run_features(s: _Session) -> None:
     settings, log, state, plan = s.settings, s.log, s.state, s.plan
     assert plan is not None and state.profile is not None
+    impact = _read_impact(s.paths)  # read from the file so a resumed run keeps it
+    claim = (f"{impact.get('reason', '')} Evidence: {_evidence_text(impact)}".strip()
+             if impact.get("kind") == "already_satisfied" else "")
     fc = s.hooks.make_feature_context(
         settings=settings, llm=s.llm, coder=s.coder, repo=s.paths.repo, run_dir=s.paths.run_dir, log=log,
         profile=state.profile, context=s.context, rules=s.rules, checklist=settings.checklist.read_text(encoding="utf-8"),
+        satisfied_claim=claim,
     )
     if s.rules.strip():
         s.coder.read_files = [s.paths.rules]  # Aider passes these as --read
@@ -411,6 +473,7 @@ def _run_features(s: _Session) -> None:
     def attempt(index: int, fs: FeatureState, retry_feedback: str | None) -> None:
         feature, from_plan, answers = s.feature_plans[fs.id]
         request = feature_request(feature, from_plan, answers)
+        _best_effort(log, "request", _save_request, s.paths.run_dir, fs.id, request)
         total = len(state.features)
         log.log(AGENT, "feature_start", index=index, total=total, id=fs.id, title=fs.title)
         before = fs.status
@@ -461,8 +524,11 @@ def _run_features(s: _Session) -> None:
     tried: set[str] = set()
     while True:
         _take_changes(s)
-        todo = [(i, f) for i, f in enumerate(state.features, 1) if f.status != "done" and f.id not in tried]
+        todo = [(i, f) for i, f in enumerate(state.features, 1)
+                if f.status not in ("done", "satisfied") and f.id not in tried]
         if not todo:
+            if _wait_for_issues(s):
+                continue
             break
         index, fs = todo[0]
         tried.add(fs.id)
@@ -477,6 +543,8 @@ def _run_features(s: _Session) -> None:
         for index, fs in enumerate(state.features, 1):
             if fs.status not in ("failed", "partial") or fs.id in s.resumed_with_feedback:
                 continue
+            if fs.summary.startswith(UNTESTED):  # the Test Writer already failed on it: a retry repeats that
+                continue
             if out_of_budget(f"retry of {fs.id}"):
                 break
             attempt(index, fs, fs.summary or None)
@@ -486,9 +554,45 @@ def _run_features(s: _Session) -> None:
     _retry_push(s)
 
 
+def _issues_since(s: _Session) -> float:
+    """New issues are those opened at or after the run's first start (a resume keeps that time)."""
+    if not s.issues_since:
+        start = next((e for e in s.log.read() if e.get("kind") == "run_start"), None)
+        s.issues_since = float(start["ts"]) if start else time.time()
+    return s.issues_since
+
+
+def _wait_for_issues(s: _Session) -> bool:
+    """After the last feature, with `issues_watch_s`: deliver what is built (push to main), then look for new GitHub
+    issues every minute until one arrives (True: plan it) or the wait or the run's budget ends (False)."""
+    settings = s.settings
+    if not (settings.issues and settings.issues_watch_s > 0 and s.state.url):
+        return False
+    if settings.push and settings.push_target == "main":  # the freeze may come while waiting: main has the work
+        _best_effort(s.log, "delivery_end", _delivery_end, s, _verdict(s.state.features))
+    until = min(_now() + settings.issues_watch_s, s.deadline)
+    s.log.log(AGENT, "issues_wait", seconds=round(until - _now()))
+    while _now() < until:
+        _sleep(min(ISSUE_POLL_S, max(0.0, until - _now())))
+        if poll_issues(s.paths.run_dir, s.state.url, _issues_since(s), settings, s.log) or pending_changes(
+                s.paths.run_dir):
+            return True
+    s.log.log(AGENT, "issues_wait_end", reason="no new issue arrived")
+    return False
+
+
+def _save_request(run_dir: Path, feature_id: str, request: str) -> None:
+    """The feature request (the prompt the feature's agents work from), for the trail in factory-logs/."""
+    folder = run_dir / "requests"
+    folder.mkdir(parents=True, exist_ok=True)
+    write_atomic(folder / f"{feature_id}.md", request)
+
+
 def _take_changes(s: _Session) -> int:
-    """Plan every change request queued since the last look; their features are appended to the run. Returns how many
-    features were added. A Manager failure marks that request failed and the run goes on."""
+    """Plan every change request queued since the last look (new GitHub issues first become requests); their features
+    are appended to the run. Returns how many features were added. A Manager failure marks that request failed and
+    the run goes on."""
+    poll_issues(s.paths.run_dir, s.state.url, _issues_since(s), s.settings, s.log)
     added = 0
     for path in pending_changes(s.paths.run_dir):
         name = path.stem
@@ -617,8 +721,11 @@ def _retry_push(s: _Session) -> None:
 def _verdict(features: list[FeatureState]) -> Verdict:
     """From the features' statuses only: a zero-test (`empty`) result is all-green but never a success, and neither is
     a feature that ended `done` with no new test (every test set was rejected: nothing checks it)."""
-    if features and all(f.status == "done" for f in features):
-        return "full_green" if all(f.new_total > 0 for f in features) else "partial"
+    if features and all(f.status == "satisfied" for f in features):
+        return "already_satisfied"  # the code already does it: nothing was changed, nothing is delivered
+    built = [f for f in features if f.status != "satisfied"]
+    if built and all(f.status == "done" for f in built):
+        return "full_green" if all(f.new_total > 0 for f in built) else "partial"
     if any(f.status in ("done", "partial") for f in features):
         return "partial"
     return "no_progress"
@@ -680,6 +787,24 @@ def _find_builds(s: _Session) -> None:
     s.log.log(AGENT, "build_found", cmds=cmds, note=s.state.build_note)
 
 
+def _check_lint(s: _Session) -> None:
+    """A lint that already fails on the original code would fail every loop: it is dropped, and the run says so."""
+    lint = s.settings.lint_cmd or s.state.profile.lint_cmd
+    if not lint:
+        return
+    try:
+        ok, output = run_lint(s.paths.repo, lint)
+    except Exception as exc:
+        ok, output = False, f"{type(exc).__name__}: {exc}"
+    if ok:
+        return
+    s.state.profile = s.state.profile.model_copy(update={"lint_cmd": []})
+    if s.settings.lint_cmd:
+        s.settings = s.settings.model_copy(update={"lint_cmd": []})
+    s.log.log(AGENT, "lint_dropped", cmd=lint, reason="the lint already fails on the original code",
+              tail=output[-500:])
+
+
 def _build_check(s: _Session) -> BuildResult:
     if s.state.build_note and not s.state.profile.build_cmds:  # the start found no build that works
         build = BuildResult("not_checked", [], s.state.build_note)
@@ -705,6 +830,29 @@ def _ship_skip_reason(s: _Session) -> str | None:
     return None
 
 
+def _push_main(s: _Session, verdict: str, build: BuildResult | None) -> None:
+    """Fast-forward the target branch (pr_base, else the run's --ref, else main) to the run's last green commit.
+    Only a run whose delivered suite is green (full_green or partial: a partial feature drops its failing tests) and
+    whose build did not fail; never forced. Logged as `push_main`."""
+    target = s.settings.pr_base or s.state.ref or "main"
+    sha = _final_sha(s)
+    blocked = []
+    if verdict not in ("full_green", "partial"):
+        blocked.append(f"the verdict is {verdict}")
+    if build is not None and build.status == "failed":
+        blocked.append("the build fails")
+    if not s.state.url:
+        blocked.append("no repo URL (a local repo is never pushed)")
+    if blocked:
+        s.log.log(AGENT, "push_main", ok=False, target=target, sha=sha, reason="; ".join(blocked))
+        return
+    try:
+        ok, reason, before = push_target(s.paths.repo, s.state.url, target)
+    except Exception as exc:  # never fatal: the delivery branch is already pushed
+        ok, reason, before = False, redact_url(f"{type(exc).__name__}: {exc}")[:500], ""
+    s.log.log(AGENT, "push_main", ok=ok, target=target, sha=sha, before=before, reason=reason)
+
+
 def _delivery_end(s: _Session, verdict: str) -> None:
     """After the pristine check, before `run_end`: build the code, then PR / review / checks / merge / deploy.
     Never changes the verdict; the steps contain their own failures."""
@@ -712,7 +860,13 @@ def _delivery_end(s: _Session, verdict: str) -> None:
     if not any(f.status in ("done", "partial") for f in state.features):
         return
     build = _build_check(s) if settings.build_check and state.profile is not None else None
+    browser = _best_effort(s.log, "browser_check", check_app, s.paths.repo, s.paths.run_dir, settings, s.log)
+    if settings.trail:
+        _write_trail(s, verdict, browser)
     if not settings.push:
+        return
+    if settings.push_target == "main":  # no PR and no squash merge: the factory's own commits go on the branch
+        _push_main(s, verdict, build)
         return
     reason = _ship_skip_reason(s)
     if reason:
@@ -735,6 +889,23 @@ def _delivery_end(s: _Session, verdict: str) -> None:
     if result is not None and getattr(result, "pr_number", None):
         state.pr_number, state.pr_url = result.pr_number, result.pr_url
         save_state(s.paths.run_dir, state)
+
+
+def _write_trail(s: _Session, verdict: str, browser: dict | None) -> None:
+    """Commit factory-logs/, FACTORY.md and the README section on top of the delivered work, then deliver again."""
+    shots = [Path(p) for p in (browser or {}).get("screenshots") or []]
+    try:
+        sha = trail.write_trail(s.paths.repo, s.paths.run_dir, s.state, s.log.read(), verdict, s.problem,
+                                PROMPTS_DIR, shots)
+    except Exception as exc:  # the trail never costs the delivery
+        s.log.log(AGENT, "trail", ok=False, error=redact_url(f"{type(exc).__name__}: {exc}")[:500])
+        _best_effort(s.log, "trail_reset", reset_hard, s.paths.repo, s.state.last_green_sha or s.state.start_sha)
+        return
+    s.log.log(AGENT, "trail", ok=True, sha=sha or "", changed=sha is not None)
+    if sha:
+        s.state.last_green_sha = sha
+        save_state(s.paths.run_dir, s.state)
+        _deliver(s)
 
 
 def _fail(s: _Session, exc: BaseException) -> None:

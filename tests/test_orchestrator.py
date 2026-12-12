@@ -164,7 +164,8 @@ def test_protected_violation_reverted(mini_repo, tmp_path):
 
 def test_failed_feature_resets_to_start(mini_repo, tmp_path):
     coder = FakeCoder([noop] * 5)
-    out, fc = run(mini_repo, tmp_path, make_llm([]), coder)
+    out, fc = run(mini_repo, tmp_path, make_llm([]), coder,
+                  settings=settings_for(mini_repo, tmp_path, stuck_after=0))
     assert out.status == "failed"
     assert out.loops == 5
     assert (out.new_passed, out.new_total) == (0, 1)
@@ -800,13 +801,52 @@ def test_no_valid_tests_is_logged(mini_repo, tmp_path):
                   FakeCoder([add_mul]))
     assert "no_valid_tests" in kinds(fc)
     assert out.new_total == 0
-    assert out.status == "done"  # "no valid tests" is recorded explicitly; the old suite is green
+    # the code is kept and delivered, but nothing checks it: never `done` (run 20261211-231516)
+    assert out.status == "partial" and out.summary.startswith("untested:")
 
 
 def test_new_tests_already_pass_warns(mini_repo, tmp_path):
     passing = "def test_trivial():\n    assert True\n"
     out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(passing)), FakeCoder([noop]))
     assert "new_tests_already_pass" in kinds(fc)
+    assert "satisfied_check" not in kinds(fc)  # without a claim from change impact the Coder still runs
+
+
+ADD_TEST = "from calc import add\n\n\ndef test_add_again():\n    assert add(2, 3) == 5\n"
+ADD_HOLDOUT = "def test_add_zero_again():\n    from calc import add\n    assert add(0, 4) == 4\n"
+
+
+def test_a_satisfied_claim_and_passing_tests_end_the_feature_without_the_coder(mini_repo, tmp_path):
+    """Runs 20261212-021214 / -095008: the code already did it; the Coder spent 28 and 5 minutes finding that out."""
+    coder = FakeCoder([add_mul])
+    fc = make_fc(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(ADD_TEST, holdout=ADD_HOLDOUT)), coder)
+    fc.satisfied_claim = "calc.add already adds"
+    start = head(fc.repo)
+    out = feature(fc)
+    assert out.status == "satisfied" and "calc.add already adds" in out.summary
+    assert coder.feedbacks == [] and "coder" not in kinds(fc) and "already_satisfied" in kinds(fc)
+    assert head(fc.repo) == start and git_out(fc.repo, "status", "--porcelain") == ""
+    assert (out.new_total, out.holdout_passed, out.holdout_total) == (1, 1, 1)
+
+
+def test_a_satisfied_claim_with_a_red_holdout_goes_on_to_the_coder(mini_repo, tmp_path):
+    red = "def test_mul_hidden():\n    from calc import mul\n    assert mul(2, 2) == 4\n"
+    fc = make_fc(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(ADD_TEST, holdout=red)),
+                 FakeCoder([add_mul]))
+    fc.satisfied_claim = "calc.add already adds"
+    out = feature(fc)
+    assert out.status == "done"
+    assert [e["green"] for e in events(fc) if e["kind"] == "satisfied_check"] == [False]
+    assert "coder" in kinds(fc)
+
+
+def test_the_same_failure_three_times_stops_the_feature(mini_repo, tmp_path):
+    """Run 20261212-005002: five loops repeated the same failures."""
+    out, fc = run(mini_repo, tmp_path, make_llm([]), FakeCoder([noop] * 5))
+    assert out.status == "failed" and out.loops == 3
+    assert out.summary.startswith("stuck: the same failure ended 3 loops")
+    assert [e["loop"] for e in events(fc) if e["kind"] == "stuck"] == [4]
+    assert sum(1 for e in events(fc) if e["kind"] == "coder") == 3
 
 
 BROKEN_SETUP_TEST = "import calc\n\n\ndef test_mul():\n    factor = int('x')\n    assert calc.mul(2, factor) == 6\n"
@@ -910,7 +950,8 @@ def test_revision_happens_once_and_respects_protection(mini_repo, tmp_path):
     bad = revision_reply(("tests/test_factory_mul.py", MUL_TEST), ("tests/test_calc.py", "def test_add():\n    pass\n"))
     protected_before = (mini_repo / "tests" / "test_calc.py").read_bytes()
     llm = make_llm([], writer=writer_reply(WRONG_EXPECTATION) + [bad, bad, bad])
-    out, fc = run(mini_repo, tmp_path, llm, FakeCoder([add_mul] + [noop] * 4))
+    out, fc = run(mini_repo, tmp_path, llm, FakeCoder([add_mul] + [noop] * 4),
+                  settings=settings_for(mini_repo, tmp_path, stuck_after=0))
     assert out.loops == 5
     assert out.status == "partial"
     assert kinds(fc).count("tests_revision_rejected") == 1
@@ -1252,7 +1293,8 @@ def test_holdout_green_then_committed(mini_repo, tmp_path):
 
 def test_holdout_red_at_cap_not_committed(mini_repo, tmp_path):
     coder = FakeCoder([abs_mul] * 5)
-    out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(MUL_TEST, holdout=HOLDOUT)), coder)
+    out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(MUL_TEST, holdout=HOLDOUT)), coder,
+                  settings=settings_for(mini_repo, tmp_path, stuck_after=0))
     assert out.status == "partial"
     assert out.loops == 5
     assert (out.holdout_passed, out.holdout_total) == (0, 1)
@@ -1382,7 +1424,8 @@ def test_holdout_byproducts_never_stay_in_repo(mini_repo, tmp_path):
         return run_edit
 
     coder = FakeCoder([look_then(abs_mul)] * 5)
-    out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(MUL_TEST, holdout=HOLDOUT_TRACING)), coder)
+    out, fc = run(mini_repo, tmp_path, make_llm([], writer=writer_reply(MUL_TEST, holdout=HOLDOUT_TRACING)), coder,
+                  settings=settings_for(mini_repo, tmp_path, stuck_after=0))
     assert out.status == "partial"
     assert seen == [[]] * 5  # no hold-out file, trace file or cached bytecode while the Coder runs
     assert not (fc.repo / TRACE).exists()
@@ -1720,6 +1763,7 @@ def test_a_green_loop_whose_build_fails_is_reverted_with_the_build_output(mini_r
     assert out.status == "done" and out.loops == 2
     reverts = [e for e in events(fc) if e["kind"] == "revert"]
     assert [e["reason"] for e in reverts] == ["build"]
+    assert "excerpt" in reverts[0]  # the error the Coder saw is in the log (run 20261212-001927 kept only a trace)
     assert "## Build: the build fails" in (coder.feedbacks[1] or "")
     assert "BROKEN" not in (fc.repo / "calc.py").read_text(encoding="utf-8")
 

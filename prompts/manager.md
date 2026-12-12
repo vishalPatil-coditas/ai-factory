@@ -22,6 +22,7 @@ Rules:
 - "depends_on" lists the ids of earlier features this one needs. Only earlier ids are allowed.
 - Feature ids are "f1", "f2", ... in order. Question ids are "q1", "q2", ... in order.
 - Fixed contract: copy every name, function or class signature, route, file path and data format that the problem statement gives into the "contract" list of the feature that needs it, character for character. Never rename, translate or "improve" them. The planner and the test writer must use them verbatim.
+- Never put a test file in a "contract" or say in a feature which test files to change: the factory writes its own tests in new files.
 - If the problem does not name a function, route or field that a feature needs, pick one name yourself and put it in that feature's "contract", so the tests and the code use the same name.
 - Ask at most 5 questions, and only when the answer would change what gets built. Each question has a "default_assumption" that is used when nobody answers. Set "blocking" to true only when building with the default would probably be wasted work.
 - Record other reasonable choices you make in "assumptions".

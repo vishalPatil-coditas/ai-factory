@@ -24,6 +24,27 @@ _CITED = re.compile(
 )
 
 
+_QUOTED = re.compile(r'"[^"]*"|“[^”]*”')
+_FILE = re.compile(r"[\w@./-]+\.(?:tsx?|jsx?|mjs|cjs|mts|cts|py|java|kt|go|rs|cs|rb)\b")
+_TEST_FILE = re.compile(r"(?:^|/)(?:factory_|test_)[^/]*$|\.(?:test|spec)\.\w+$|_test\.\w+$|Tests?\.\w+$"
+                        r"|(?:^|/)(?:tests?|__tests__)/")
+_SECURITY = re.compile(r"^[\s\-*>`'\"]*(?:[(\[]\s*b\s*[)\]]|b\s*[).:]|security\b)", re.IGNORECASE)
+
+
+def about_test_files_only(change: str) -> bool:
+    """A change that only asks to move, merge, rename or remove test files (run 20261212-114318: the Reviewer
+    rejected twice because the tests were in the factory's own files, not the repo's Header.test.tsx). The factory
+    owns its test files, so such a change is never a reason to reject; a security point is still kept."""
+    if _SECURITY.match(change):
+        return False
+    files = _FILE.findall(_QUOTED.sub("", change))  # a quoted criterion may name source files: not the request
+    return bool(files) and all(_TEST_FILE.search(f) for f in files)
+
+
+def is_test_file(path: str) -> bool:
+    return bool(_TEST_FILE.search(path.strip()))
+
+
 def cites_a_reason(change: str) -> bool:
     """True when a required change starts with an allowed reason: (a), (b), (c) or its words."""
     return bool(_CITED.match(change))
@@ -37,8 +58,8 @@ def cited_only(result: ReviewResult) -> tuple[ReviewResult, list[str]]:
     """
     if result.approved:
         return result, []
-    kept = [c for c in result.required_changes if cites_a_reason(c)]
-    dropped = [c for c in result.required_changes if not cites_a_reason(c)]
+    kept = [c for c in result.required_changes if cites_a_reason(c) and not about_test_files_only(c)]
+    dropped = [c for c in result.required_changes if c not in kept]
     return ReviewResult(approved=not kept, required_changes=kept), dropped
 
 
@@ -66,7 +87,7 @@ def review(diff: str, checklist: str, plan: Plan, llm: LLMClient, retries: int, 
         checklist=checklist,
         summary=plan.summary,
         criteria=prompts.bullets(plan.acceptance_criteria),
-        contract=prompts.bullets(plan.contract),
+        contract=prompts.bullets([c for c in plan.contract if not is_test_file(c)]),
         tests=tests.strip() or "(not reported)",
         diff=diff,
         schema=json.dumps(ReviewResult.model_json_schema()),

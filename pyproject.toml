@@ -9,6 +9,7 @@ dependencies = [
     "openai>=1.50",
     "openhands-sdk==1.67.0",
     "openhands-tools==1.67.0",
+    "playwright>=1.48",
 ]
 
 [project.scripts]

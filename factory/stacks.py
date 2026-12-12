@@ -170,6 +170,30 @@ BUILTIN: dict[str, StackProfile] = {
         excludes=_NODE_EXCLUDES,
         test_writer_hints=_NODE_HINTS,
     ),
+    # a pnpm workspace (an API app and a web app) tested with Vitest: factory/vitest_workspace.py runs each package and
+    # merges the reports. Type check, build and lint come from the root scripts (pnpm_scripts), set at detection.
+    "pnpm-vitest": StackProfile(
+        name="pnpm-vitest",
+        detect=["pnpm-workspace.yaml", "pnpm-lock.yaml"],
+        install_cmds=[["pnpm", "install", "--frozen-lockfile"]],
+        test_cmd=["{python}", "-m", "factory.vitest_workspace", "{junit}"],
+        test_globs=_NODE_TEST_GLOBS,
+        test_dirs=_NODE_TEST_DIRS,
+        protected_files=[*_NODE_PROTECTED, "pnpm-workspace.yaml"],
+        skip_pattern=_NODE_SKIP,
+        right_reason=_NODE_RIGHT_REASON,
+        compile_error=[],  # Vitest strips types: a missing export fails at run time
+        test_decl=_NODE_TEST_DECL,
+        source_exts=[".ts", ".tsx", ".js", ".jsx", ".mjs", ".cjs"],
+        symbol_patterns=_NODE_SYMBOLS,
+        excludes=[*_NODE_EXCLUDES, ".turbo/", "playwright-report/", "test-results/"],
+        test_writer_hints=_NODE_HINTS + (
+            " The repo is a pnpm workspace tested with Vitest and Testing Library: put a test in the package whose "
+            "code it checks, next to that package's existing tests. API tests run against the real PostgreSQL "
+            "database the factory starts (Docker Compose); use the repo's own test helpers for it and never mock "
+            "the database where the existing API tests do not."
+        ),
+    ),
     "java-maven": StackProfile(
         name="java-maven",
         detect=["pom.xml"],
@@ -316,7 +340,7 @@ BUILTIN: dict[str, StackProfile] = {
 }
 
 DETECT_ORDER: list[str] = [
-    "node-vitest", "node-jest", "java-maven", "java-gradle", "go", "dotnet", "rust-cargo", "ruby-rspec",
+    "pnpm-vitest", "node-vitest", "node-jest", "java-maven", "java-gradle", "go", "dotnet", "rust-cargo", "ruby-rspec",
     "python-pytest",
 ]
 
@@ -389,8 +413,33 @@ def detect_profiles(repo: Path) -> list[StackProfile]:
             node = _node_runners(repo) if node is None else node
             if name not in node:
                 continue
+        if name == "pnpm-vitest":
+            profile = with_pnpm_scripts(profile, repo)
+            return [profile]  # a pnpm repo is never installed with npm: no other Node profile is tried
         found.append(profile)
     return found
+
+
+TYPECHECK_SCRIPTS = ("typecheck", "type-check", "check-types", "tsc")
+
+
+def pnpm_scripts(repo: Path) -> dict[str, str]:
+    try:
+        data = json.loads((Path(repo) / "package.json").read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    scripts = data.get("scripts") if isinstance(data, dict) else None
+    return {k: v for k, v in scripts.items() if isinstance(v, str) and v.strip()} if isinstance(scripts, dict) else {}
+
+
+def with_pnpm_scripts(profile: StackProfile, repo: Path) -> StackProfile:
+    """Type check then build (as the repo's CI does) and lint, from the root package.json scripts that exist."""
+    scripts = pnpm_scripts(repo)
+    builds = [["pnpm", "run", name] for name in TYPECHECK_SCRIPTS if name in scripts][:1]
+    if "build" in scripts:
+        builds.append(["pnpm", "run", "build"])
+    return profile.model_copy(update={"build_cmds": builds,
+                                      "lint_cmd": ["pnpm", "run", "lint"] if "lint" in scripts else []})
 
 
 def _platform_cmd(tokens: list[str]) -> list[str]:
@@ -407,6 +456,8 @@ def install_commands(profile: StackProfile, repo: Path) -> list[list[str]]:
     for cmd in profile.install_cmds:
         if cmd == ["npm", "ci"] and not lockfile:
             cmd = ["npm", "install"]
+        if cmd[:2] == ["pnpm", "install"] and not (Path(repo) / "pnpm-lock.yaml").exists():
+            cmd = ["pnpm", "install"]
         commands.append(_platform_cmd(cmd))
     return commands
 
