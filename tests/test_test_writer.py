@@ -360,6 +360,18 @@ def test_plan_sources_shows_existing_source_files_only(mini_repo: Path):
     assert out == f"File: calc.py\n```\n{calc}\n```"  # once, without the test file or the missing file
 
 
+def test_plan_sources_also_shows_the_files_the_contract_names(mini_repo: Path, tmp_path: Path):
+    from factory.agents.test_writer import plan_sources
+    (mini_repo / "view.py").write_text("VIEW = 1\n", encoding="utf-8")
+    (tmp_path / "outside.py").write_text("SECRET = 1\n", encoding="utf-8")
+    plan = _plan_for("calc.py").model_copy(update={"contract": [
+        "view.py", "calc.py", "Card", "tests/test_calc.py", "../outside.py", str(tmp_path / "outside.py")]})
+    out = plan_sources(mini_repo, plan, PY)
+    assert out.index("File: calc.py") < out.index("File: view.py\n```\nVIEW = 1\n")  # task files first, once each
+    assert out.count("File: calc.py") == 1
+    assert "SECRET" not in out and "test_calc" not in out  # nothing outside the repo, no test files
+
+
 def test_plan_sources_cuts_long_files_and_caps_the_total(mini_repo: Path, monkeypatch):
     from factory.agents import test_writer
     monkeypatch.setattr(test_writer, "MAX_SOURCE_CHARS", 10)
