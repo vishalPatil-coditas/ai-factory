@@ -17,7 +17,28 @@ test_timeout_s = 600         # one test run (baseline, verify, scoring)
 run_budget_s = 10800         # longest a run (or a resume) may work: 3 h
 stop_at = "2026-12-12 16:25" # wind up at this local time whenever the run started (factories stop at 4:30); "" = off
 feature_budget_s = 2400      # per-feature wall-clock budget (40 min)
-stack = "auto"               # or a profile name: python-pytest, node-jest, node-vitest, java-maven, ...
+stack = "auto"               # or a profile name: pnpm-vitest, python-pytest, node-jest, node-vitest, java-maven, ...
+# Delivery: "branch" pushes factory/<run id> and opens a PR; "main" also fast-forwards main (or pr_base) to the last
+# green commit, no PR and no squash merge, so every commit on main is authored by git_name below. Needs push.
+push_target = "branch"
+git_name = "factory"
+git_email = "factory@localhost"
+# Services the tests need, before the baseline: .env from .env.example, docker compose up -d --wait, then the
+# repo's db:reset / db:setup (else db:migrate + db:seed). db_setup_cmds overrides those scripts.
+services = true
+db_setup_cmds = []
+# A database step that fails asks on the run page: answer `retry` or `continue`; no answer stops the run (needs_input).
+# The finished app in a real browser at the end of a run (screenshots go into factory-logs/); reports, never blocks.
+# Needs once: uv run playwright install chromium
+browser_check = true
+app_start_cmd = []                   # [] = the repo's dev script, else each workspace package's dev, else start
+app_url = "http://localhost:5173"
+# The run's trail committed into the repo: factory-logs/<run id>/, FACTORY.md, a README section
+trail = true
+# New GitHub issues (opened after the run started) become change requests; issues_watch_s keeps the run waiting for
+# more after the last feature (main is pushed first when push_target = "main")
+issues = true
+issues_watch_s = 0
 team_name = "PromptStorm"
 lint_cmd = []
 checklist = "checklists/standards.md"

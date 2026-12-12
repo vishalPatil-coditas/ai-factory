@@ -98,7 +98,8 @@ def test_run_command_prints_verdict_and_exit_codes(monkeypatch, tmp_path, capsys
         return _outcome(tmp_path, seen["verdict"])
 
     monkeypatch.setattr(cli, "run_problem", fake_run_problem)
-    for verdict, code in [("full_green", 0), ("partial", 0), ("no_progress", 2), ("error", 1), ("stack_unknown", 1)]:
+    for verdict, code in [("full_green", 0), ("partial", 0), ("no_progress", 2), ("error", 1), ("stack_unknown", 1),
+                          ("already_satisfied", 0), ("needs_input", 1)]:
         seen["verdict"] = verdict
         assert cli.main(["run", "--problem", "req.md", "--coder", "aider"]) == code
         out = capsys.readouterr().out

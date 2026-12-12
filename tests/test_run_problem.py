@@ -50,6 +50,7 @@ class FeatureContext:
     context: str
     rules: str
     checklist: str
+    satisfied_claim: str = ""
 
 
 @dataclass
@@ -166,7 +167,8 @@ def settings(tmp_path) -> Settings:
     checklist = tmp_path / "standards.md"
     checklist.write_text("- be good\n", encoding="utf-8")
     return Settings(runs_root=tmp_path / "runs", workspace_root=tmp_path / "ws", checklist=checklist,
-                    rules_dir=tmp_path / "no-rules", question_timeout_s=0, run_budget_s=1000)
+                    rules_dir=tmp_path / "no-rules", question_timeout_s=0, run_budget_s=1000,
+                    trail=False)  # the trail's own commit is tested in test_hackathon_day.py
 
 
 @pytest.fixture
@@ -252,6 +254,7 @@ def test_second_feature_fails_first_kept_partial(mini_repo, settings, problem):
     assert [f.status for f in out.features] == ["done", "failed"]
     assert out.features[1].summary == "boom again" and out.features[1].attempts == 2
     assert out.final_sha == out.features[0].end_sha  # f1 kept
+    assert (out.paths.run_dir / "requests" / "f1.md").is_file()  # the prompt, for the trail
     assert git(mini_repo, "rev-parse", "factory/r1") == out.features[0].end_sha
 
 
@@ -1298,3 +1301,42 @@ def test_a_passed_build_keeps_full_green(mini_repo, settings, problem):
     build = Spy(BuildResult("passed", ["npm", "run", "build"], "ok"))
     out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), build_check=build), n=1)
     assert out.verdict == "full_green" and events_of(out, "verdict_downgraded") == []
+
+
+# ---- features the code already satisfies; features nothing tests ----
+
+def satisfied():
+    def behave(fc, request, feedback):
+        sha = head(fc.repo)
+        return _outcome(feature_of(request), "satisfied", sha, sha, new=(2, 2), summary="already satisfied: x")
+    return behave
+
+
+def untested():
+    def behave(fc, request, feedback):
+        start = head(fc.repo)
+        (fc.repo / "u.txt").write_text("u\n", encoding="utf-8", newline="\n")
+        end = commit_all(fc.repo, "factory: f1 untested")
+        return _outcome(feature_of(request), "partial", start, end, new=(0, 0),
+                        summary="untested: no valid new test checks it")
+    return behave
+
+
+def test_every_feature_satisfied_is_already_satisfied_and_delivers_nothing(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [satisfied()], "f2": [satisfied()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert out.verdict == "already_satisfied"
+    assert [c["id"] for c in feats.calls] == ["f1", "f2"]  # neither is retried
+    assert not out.delivery_branch
+
+
+def test_a_satisfied_feature_beside_a_done_one_is_still_full_green(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [satisfied()], "f2": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert out.verdict == "full_green" and len(feats.calls) == 2
+
+
+def test_an_untested_feature_is_partial_and_never_retried(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [untested()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    assert out.verdict == "partial" and len(feats.calls) == 1

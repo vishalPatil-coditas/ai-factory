@@ -146,8 +146,8 @@ def human_input_line(info: dict) -> str:
     return f"Human input: {text}"
 
 
-_DELIVERY_KINDS = ("build_check", "pr", "pr_review", "pr_checks", "merge", "deploy")
-_DELIVERY_KEYS = ("build", "pr", "pr_review", "checks", "merge", "deploy")
+_DELIVERY_KINDS = ("build_check", "pr", "pr_review", "pr_checks", "merge", "deploy", "push_main")
+_DELIVERY_KEYS = ("build", "pr", "pr_review", "checks", "merge", "deploy", "push_main")
 _META_FIELDS = ("ts", "agent", "kind", "feature")
 
 
@@ -267,6 +267,11 @@ def delivery_lines(info: dict) -> list[str]:
         lines.append(f"Deploy: success {deploy.get('url') or ''}".rstrip())
     else:
         lines.append(f"Deploy: failed: {_reasons(deploy)}")
+    main = info.get("push_main")
+    if main:  # push_target = "main": the PR lines above are "none" / "off"
+        target = main.get("target") or "main"
+        lines.append(f"Main: pushed {str(main.get('sha') or '')[:7]} to {target}" if main.get("ok")
+                     else f"Main: not pushed to {target}: {_reasons(main)}")
     return lines
 
 

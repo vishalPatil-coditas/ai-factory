@@ -20,6 +20,7 @@ Diff:
 
 Rules:
 - The tests prove the behaviour. Do not re-check behaviour that the tests cover and do not guess at bugs.
+- The factory writes its own tests in new files (their names contain "factory"). Never reject over which test files were added or changed, or where the tests live, even when a criterion or the contract names a test file.
 - Judge only what is in the diff. Do not ask for unrelated refactors, renames, extra tests, extra comments or a different design.
 - Reject ONLY for one of these reasons:
   (a) the diff breaks a checklist item or a repository rule. Quote the item or rule.

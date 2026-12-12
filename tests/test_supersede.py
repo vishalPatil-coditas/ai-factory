@@ -378,3 +378,110 @@ def test_the_in_loop_check_sees_a_node_tests_code_and_the_run_requests(tmp_path)
     (run_dir / "problem.md").write_text("Swap the links.", encoding="utf-8")
     (run_dir / "changes" / "cr-001.md").write_text("Also rename Tasks.", encoding="utf-8")
     assert request_texts(run_dir) == "Swap the links.\n\nAlso rename Tasks."
+
+
+# ---- the problem checked against the code: already_satisfied / stale_premise ----
+
+SUM_LINE = "def add(a, b): return a + b"
+
+
+def premise_json(kind, snippet=SUM_LINE, path="calc.py", quote="calc.py subtracts its arguments") -> str:
+    return json.dumps({"kind": kind, "reason": "the code already adds", "superseded_criteria": [],
+                       "superseded_tests": [], "replacement_feature": "", "evidence": "",
+                       "problem_quote": quote, "repo_evidence": [{"path": path, "snippet": snippet}]})
+
+
+def stale_problem(problem):
+    problem.write_text("calc.py subtracts its arguments. Make add in calc.py add them.\n", encoding="utf-8")
+    return problem
+
+
+def test_a_stale_premise_with_ask_questions_off_stops_before_any_feature(mini_repo, settings, problem):
+    """Run 20261212-005002: the problem described an order the code no longer had; 80 minutes went into it."""
+    settings.ask_questions = False
+    feats = ScriptedFeatures({"f1": [done()]})
+    out, llm = run(stale_problem(problem), mini_repo, settings, feats,
+                   {"manager": [manager_json(1)], "change_impact": [premise_json("stale_premise")]}, initial=True)
+    assert out.verdict == "needs_input"
+    assert feats.calls == []
+    assert "--- calc.py\n" + SUM_LINE in dict(llm.prompts)["change_impact"]  # the model saw the named source
+    assert events_of(out, "premise_mismatch")[0]["quote"] == "calc.py subtracts its arguments"
+    assert events_of(out, "premise_stop")
+
+
+def test_an_answered_stale_premise_goes_on_with_the_correction_in_every_request(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()]})
+
+    def wait(run_dir, questions, timeout_s, log):
+        from factory.questions import AnswerSet
+        return AnswerSet({"premise": "build from the code as it is"}, ["premise"], [])
+
+    settings.supersede_initial = True
+    llm = FakeLLM({"manager": [manager_json(1)], "change_impact": [premise_json("stale_premise")]})
+    out = runner.run_problem(stale_problem(problem), str(mini_repo), settings, llm=llm, coder=FakeCoder([]),
+                             run_id="r1", start_reporter=False,
+                             hooks=make_hooks(feats, wait=wait, post=lambda *a, **k: None,
+                                              assess_change=supersede.assess))
+    assert out.verdict == "full_green"
+    assert "Answer: build from the code as it is" in feats.calls[0]["request"]
+    assert "calc.py: " + SUM_LINE in feats.calls[0]["request"]
+
+
+def test_a_premise_answer_without_real_source_text_is_downgraded_to_additive(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()]})
+    out, _ = run(stale_problem(problem), mini_repo, settings, feats,
+                 {"manager": [manager_json(1)],
+                  "change_impact": [premise_json("stale_premise", snippet="def add(a, b): return a - b")]},
+                 initial=True)
+    assert out.verdict == "full_green" and len(feats.calls) == 1
+    event = events_of(out, "change_impact")[0]
+    assert event["impact"] == "additive" and "no quoted source text" in event["premise_downgraded"]
+
+
+def test_a_stale_premise_whose_quote_is_not_in_the_problem_is_downgraded(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()]})
+    out, _ = run(stale_problem(problem), mini_repo, settings, feats,
+                 {"manager": [manager_json(1)], "change_impact": [premise_json("stale_premise", quote="it divides")]},
+                 initial=True)
+    assert out.verdict == "full_green"
+    assert "quote was not found" in events_of(out, "change_impact")[0]["premise_downgraded"]
+
+
+def test_evidence_must_name_a_tracked_file_inside_the_repo(mini_repo):
+    ev = supersede.RepoEvidence
+    assert supersede.evidence_found(mini_repo, [ev(path="./calc.py", snippet="def  add(a, b):\n return a + b")])
+    assert not supersede.evidence_found(mini_repo, [ev(path="../calc.py", snippet=SUM_LINE)])
+    assert not supersede.evidence_found(mini_repo, [ev(path=str(mini_repo / "calc.py"), snippet=SUM_LINE)])
+    assert not supersede.evidence_found(mini_repo, [ev(path="calc.py", snippet="return")])  # too short
+    assert not supersede.evidence_found(mini_repo, [ev(path="missing.py", snippet=SUM_LINE)])
+
+
+def test_already_satisfied_reaches_the_features_as_a_claim(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [done()]})
+    problem.write_text("Make add in calc.py add its arguments.\n", encoding="utf-8")
+    out, _ = run(problem, mini_repo, settings, feats,
+                 {"manager": [manager_json(1)], "change_impact": [premise_json("already_satisfied", quote="")]},
+                 initial=True)
+    assert out.verdict == "full_green"
+    assert "the code already adds" in feats.contexts[0].satisfied_claim and SUM_LINE in feats.contexts[0].satisfied_claim
+
+
+def test_a_change_request_never_gets_a_premise_answer(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [writes_discount_tests()], "f2": [done()]})
+    out, _ = run(problem, mini_repo, settings, feats, {
+        "manager": [manager_json(1), change_json()], "change_impact": [premise_json("already_satisfied")]})
+    event = events_of(out, "change_impact")[0]
+    assert event["impact"] == "additive" and "only the problem statement" in event["premise_downgraded"]
+
+
+def test_relevant_sources_finds_react_components_named_in_plain_words(tmp_path):
+    repo = tmp_path / "web"
+    for rel in ("client/src/components/Layout/Sidebar.jsx", "client/src/components/FocusTimer.jsx",
+                "client/src/App.jsx", "client/src/pages/Dashboard.jsx", "client/test/sidebar.test.js"):
+        (repo / rel).parent.mkdir(parents=True, exist_ok=True)
+        (repo / rel).write_text("export default 1;\n", encoding="utf-8")
+    git(repo.parent, "init", "-q", str(repo))
+    git(repo, "add", "-A")
+    found = supersede.relevant_sources(repo, "Swap the links in the left sidebar; keep the Focus Timer third.",
+                                       BUILTIN["node-vitest"])
+    assert found == ["client/src/components/FocusTimer.jsx", "client/src/components/Layout/Sidebar.jsx"]

@@ -64,6 +64,18 @@ def _validating_models(repo: Path, profile: StackProfile) -> type[TestFiles]:
         holdout_files: list[_HoldoutFile] = []
 
         @model_validator(mode="after")
+        def _holdout_by_name(self) -> "_Files":
+            """A file named "holdout" is a hold-out file wherever the model put it (run 20261212-114318 listed it
+            with the visible files, so the Coder saw it and it was committed as an ordinary test)."""
+            misplaced = [f for f in self.files if HOLDOUT_MARKER in PurePosixPath(f.path).name.lower()]
+            if misplaced:
+                self.files = [f for f in self.files if f not in misplaced]
+                self.holdout_files = [*self.holdout_files, *misplaced]
+                if not self.files:
+                    raise ValueError('every file in "files" is a hold-out file; "files" needs a visible test file')
+            return self
+
+        @model_validator(mode="after")
         def _unique(self) -> "_Files":
             paths = [f.path.lower() for f in [*self.files, *self.holdout_files]]
             if len(paths) != len(set(paths)):

@@ -23,6 +23,7 @@ class Settings(BaseModel):
     proxy_key: str = "sk-factory-local"
     coder: Literal["openhands", "aider"] = "openhands"
     fix_loop_cap: int = 5
+    stuck_after: int = 3  # end a feature when the same failure has ended this many loops (0: never)
     test_writer_repairs: int = 2
     test_revision_after_loops: int = 2
     json_retries: int = 3
@@ -59,6 +60,27 @@ class Settings(BaseModel):
     build_timeout_s: int = 600
     build_in_loop: bool = True  # also build every green loop of a feature; a failing build is reverted with its output
     pr: bool = True  # with push: open (or update) a pull request for the delivery branch
+    # "branch": push factory/<run id> (and the PR flow above). "main": also fast-forward the target branch (pr_base,
+    # else main) to the run's last green commit, no PR and no squash merge, so every commit on it is the factory's
+    push_target: Literal["branch", "main"] = "branch"
+    git_name: str = "factory"  # author and committer of every commit the factory makes
+    git_email: str = "factory@localhost"
+    # services the tests need, started before the baseline (factory/services.py)
+    services: bool = True  # docker compose up -d --wait and the database scripts
+    services_timeout_s: int = 600
+    db_setup_cmds: list[list[str]] = []  # empty = the repo's db:reset / db:setup, else db:migrate + db:seed
+    # the finished app in a real browser, at the end of a run (factory/browser.py); reports, never blocks
+    browser_check: bool = True
+    app_start_cmd: list[str] = []  # empty = the repo's dev script, else each workspace package's dev, else start
+    app_url: str = "http://localhost:5173"  # the page to open once the app is up (Vite's default port)
+    app_start_timeout_s: int = 120
+    browser_timeout_s: int = 300
+    browser_max_pages: int = 5  # the home page plus the app's own links, clicked one by one
+    # the run's trail committed into the repo: factory-logs/<run id>/, FACTORY.md, README section (factory/trail.py)
+    trail: bool = True
+    # new GitHub issues of the repo become change requests (factory/issues.py)
+    issues: bool = True
+    issues_watch_s: int = 0  # after the last feature, keep looking for new issues this long (0: do not wait)
     pr_review: bool = True  # post the factory's review as a comment on the pull request
     merge: bool = False  # squash-merge the pull request when every gate and the repo's checks pass (needs push)
     deploy: bool = False  # run the repo's deploy workflow after the merge (needs merge)
