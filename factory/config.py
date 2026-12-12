@@ -83,6 +83,9 @@ class Settings(BaseModel):
     status_timeout_s: float = 5.0
     status_retries: int = 2
     status_queue_max: int = 500  # unsent payloads kept in status-outbox.jsonl
+    # Factory Floor live screen (factory/floor.py): URL and token come from FACTORY_FLOOR_URL / FACTORY_FLOOR_TOKEN
+    # in the environment or .env; this is only how often a heartbeat goes out
+    floor_interval_s: float = 60
     # security gate before each green commit (factory/security.py)
     security_check: bool = True
     security_semgrep: bool = True

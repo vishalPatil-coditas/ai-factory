@@ -273,7 +273,7 @@ def delivery_lines(info: dict) -> list[str]:
 def build_status(events: list[dict], now: datetime, commits: int | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     prices = prices_per_mtok or {}
-    events = [e for e in events if e.get("kind") != "status_push"]  # the export's own log lines are not progress
+    events = [e for e in events if e.get("kind") not in ("status_push", "floor_push")]  # exports are not progress
     llm_calls = [e for e in events if e.get("kind") == "llm_call"]
     tokens = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) for e in llm_calls)
     cost = sum(((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)) * prices.get(e.get("alias"), 0.0)
