@@ -37,7 +37,7 @@ _KIND_STATION = {
     "baseline": "verify", "verify": "verify", "holdout_check": "verify", "checkpoint": "verify", "revert": "verify",
     "review": "review", "review_capped": "review", "review_uncited_dropped": "review",
     "destructive_blocked": "verify",
-    "tests_written": "test", "tests_wrong_reason": "test", "tests_revised": "test",
+    "tests_written": "test", "tests_wrong_reason": "test", "tests_type_errors": "test", "tests_revised": "test",
 }
 _TEST_RUN_KINDS = ("baseline", "verify", "holdout_check")
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
@@ -423,6 +423,9 @@ def _test_quality_lines(events: list[dict]) -> list[str]:
         if e.get("kind") == "tests_wrong_reason":
             for test_id, detail in (e.get("tests") or {}).items():
                 lines.append(f"- Test Writer attempt {e.get('attempt')}: {test_id}: {detail} (wrong reason, rewritten)")
+        if e.get("kind") == "tests_type_errors":
+            for error in e.get("errors") or []:
+                lines.append(f"- Test Writer attempt {e.get('attempt')}: {error} (type check, rewritten)")
     revised = next((e for e in events if e.get("kind") == "tests_revised"), None)
     rejected = next((e for e in events if e.get("kind") == "tests_revision_rejected"), None)
     if revised:

@@ -986,3 +986,38 @@ def test_a_failed_build_keeps_its_error_line_before_a_long_stack_trace():
     assert "    at async" not in shown and len(shown) <= BUILD_TAIL_CHARS
     short = "src/App.jsx: Unexpected token (3:4)\nerror during build"
     assert _build_failure_text(short) == short
+
+
+# ---- new_test_type_errors (type-check the new test files as soon as they are written) ----
+
+def test_typecheck_commands_keeps_only_the_type_check_commands(tmp_path):
+    profile = BUILTIN["pnpm-vitest"].model_copy(update={"build_cmds": [
+        ["pnpm", "run", "typecheck"], ["pnpm", "run", "build"], ["node_modules/.bin/tsc", "--noEmit"]]})
+    assert verifier.typecheck_commands(profile, tmp_path) == [["pnpm", "run", "typecheck"],
+                                                             ["node_modules/.bin/tsc", "--noEmit"]]
+
+
+def test_new_test_type_errors_reports_the_new_files_setup_errors(tmp_path, monkeypatch):
+    _git_init(tmp_path)
+    out = ("web:typecheck: src/factory_x_holdout.test.ts(1,4): error TS2591: Cannot find name 'node:fs'.\n"
+           "web:typecheck: src/factory_x.test.ts(2,1): error TS2305: Module '\"./x\"' has no exported member 'y'.\n")
+    seen = _fake_run(monkeypatch, ProcessOutcome(2, out, False))
+    profile = BUILTIN["pnpm-vitest"].model_copy(update={"build_cmds": [["pnpm", "run", "typecheck"]]})
+    found = verifier.new_test_type_errors(tmp_path, profile, ["web/src/factory_x_holdout.test.ts",
+                                                           "web/src/factory_x.test.ts"], 42)
+    assert found == ["src/factory_x_holdout.test.ts(1,4): error TS2591: Cannot find name 'node:fs'."]
+    assert seen["timeout"] == 42 and seen["cwd"] == tmp_path
+
+
+def test_new_test_type_errors_never_blocks(tmp_path, monkeypatch):
+    profile = BUILTIN["pnpm-vitest"].model_copy(update={"build_cmds": [["pnpm", "run", "typecheck"]]})
+    _fake_run(monkeypatch, ProcessOutcome(None, "x.test.ts(1,1): error TS2591: Cannot find name 'node:fs'.", True))
+    assert verifier.new_test_type_errors(tmp_path, profile, ["x.test.ts"], 5) == []  # timed out
+    _fake_run(monkeypatch, error=OSError("no pnpm"))
+    assert verifier.new_test_type_errors(tmp_path, profile, ["x.test.ts"], 5) == []
+    no_typecheck = profile.model_copy(update={"build_cmds": [["pnpm", "run", "build"]]})
+    assert verifier.new_test_type_errors(tmp_path, no_typecheck, ["x.test.ts"], 5) == []
+
+
+def _git_init(path: Path) -> None:
+    subprocess.run(["git", "init", "-q", str(path)], check=True)

@@ -12,7 +12,7 @@ Repository and organiser rules:
 Rules:
 - Split the work into small tasks (at most 6). Each task touches 1-2 source files only.
 - If the feature request has a "Fixed contract", use those names, signatures, routes and file paths verbatim in the task descriptions. Never rename them.
-- "acceptance_criteria": copy every acceptance criterion of the feature request. You may add criteria, but never drop or weaken one.
+- "acceptance_criteria": copy every acceptance criterion of the feature request. You may add criteria, but never drop or weaken one. The one exception: a criterion that only limits which files, packages or layers the change may touch (for example "no files under packages/backend/ change") is not a behaviour: move it to "summary" or a task description instead, and never add one.
 - Use only file paths that exist in the repository context. A new file goes in the same folder as the related existing files.
 - Never list test files in any task's "files"; tests are written separately.
 - All file paths are relative to the repo root, use forward slashes, and never contain ".." or drive letters.

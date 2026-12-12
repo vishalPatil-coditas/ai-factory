@@ -6,6 +6,7 @@ import sys
 from collections.abc import Callable
 from pathlib import Path
 
+from factory import orchestrator
 from factory.config import Settings
 from factory.events import RunLog
 from factory.orchestrator import FeatureContext, FeatureOutcome, run_feature
@@ -893,6 +894,40 @@ def test_wrong_reason_on_every_attempt_means_no_valid_tests(mini_repo, tmp_path)
     assert kinds(fc).count("tests_wrong_reason") == 3
     assert "no_valid_tests" in kinds(fc)
     assert out.new_total == 0
+
+
+def test_test_type_errors_send_the_tests_back_before_they_run(mini_repo, tmp_path, monkeypatch):
+    error = "tests/test_factory_mul.py(1,1): error TS2591: Cannot find name 'node:fs'."
+    calls: list[list[str]] = []
+
+    def fake_typecheck(repo, profile, files, timeout_s):
+        calls.append(files)
+        return [error] if len(calls) == 1 else []
+
+    monkeypatch.setattr(orchestrator, "new_test_type_errors", fake_typecheck)
+    llm = make_llm([APPROVED], writer=writer_reply(MUL_TEST) * 2)
+    seen: list[str] = []
+    real = llm.complete
+
+    def spy(alias, messages, agent):
+        seen.append(messages[0]["content"])
+        return real(alias, messages, agent)
+
+    llm.complete = spy
+    out, fc = run(mini_repo, tmp_path, llm, FakeCoder([add_mul]))
+    assert out.status == "done"
+    typed = [e for e in events(fc) if e["kind"] == "tests_type_errors"]
+    assert [(e["attempt"], e["errors"]) for e in typed] == [(1, [error])]
+    assert [e["attempt"] for e in events(fc) if e["kind"] == "tests_written"] == [2]  # attempt 1 never ran
+    assert any("node:fs" in p and "type check" in p for p in seen)  # attempt 2 hears why
+    assert "tests/test_factory_mul.py" in calls[0]
+
+
+def test_test_typecheck_can_be_turned_off(mini_repo, tmp_path, monkeypatch):
+    monkeypatch.setattr(orchestrator, "new_test_type_errors", lambda *a: ["x(1,1): error TS2591: nope"])
+    out, fc = run(mini_repo, tmp_path, make_llm([APPROVED], writer=writer_reply(MUL_TEST)), FakeCoder([add_mul]),
+                  settings=settings_for(mini_repo, tmp_path).model_copy(update={"test_typecheck": False}))
+    assert out.status == "done" and "tests_type_errors" not in kinds(fc)
 
 
 # --- mid-run test revision ---------------------------------------------------------------
