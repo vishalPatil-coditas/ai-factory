@@ -130,7 +130,7 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     env_file = ROOT / ".env"
     if not env_file.exists():
         print(
-            f"{env_file} not found. Copy .env.example to .env and set AIFWD_API_KEY.",
+            f"{env_file} not found. Copy .env.example to .env and set AIFWD_API_KEY and OPENROUTER_API_KEY.",
             file=sys.stderr,
         )
         return 1
@@ -141,6 +141,14 @@ def cmd_proxy(args: argparse.Namespace) -> int:
         return 1
     # UTF-8 mode: the litellm startup banner has non-cp1252 characters (crashes on Windows when output is redirected).
     env = {**os.environ, "AIFWD_API_KEY": aifwd_key, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    openrouter_key = values.get("OPENROUTER_API_KEY")
+    if openrouter_key:
+        env["OPENROUTER_API_KEY"] = openrouter_key
+    else:
+        print(
+            "warning: OPENROUTER_API_KEY is missing or empty in .env; the OpenRouter Muse fallback will fail",
+            file=sys.stderr,
+        )
     try:
         return subprocess.run(
             [litellm, "--config", str(ROOT / "litellm.yaml"), "--host", "127.0.0.1", "--port", str(port)],

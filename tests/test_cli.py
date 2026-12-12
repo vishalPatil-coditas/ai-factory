@@ -48,10 +48,11 @@ def _proxy_setup(monkeypatch, tmp_path, env_text):
     return captured
 
 
-def test_cmd_proxy_passes_aifwd_key(monkeypatch, tmp_path):
-    captured = _proxy_setup(monkeypatch, tmp_path, "AIFWD_API_KEY=tok_one\n")
+def test_cmd_proxy_passes_both_keys(monkeypatch, tmp_path):
+    captured = _proxy_setup(monkeypatch, tmp_path, "AIFWD_API_KEY=tok_one\nOPENROUTER_API_KEY=sk-or-two\n")
     assert cli.main(["proxy"]) == 0
     assert captured["env"]["AIFWD_API_KEY"] == "tok_one"
+    assert captured["env"]["OPENROUTER_API_KEY"] == "sk-or-two"
     assert captured["cmd"][0] == "litellm"
 
 
@@ -69,6 +70,15 @@ def test_cmd_proxy_missing_aifwd_key(monkeypatch, tmp_path, capsys):
     err = capsys.readouterr().err
     assert "AIFWD_API_KEY" in err and "tok_two" not in err
     assert "cmd" not in captured
+
+
+def test_cmd_proxy_missing_openrouter_key_warns(monkeypatch, tmp_path, capsys):
+    captured = _proxy_setup(monkeypatch, tmp_path, "AIFWD_API_KEY=tok_one\n")
+    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
+    assert cli.main(["proxy"]) == 0
+    err = capsys.readouterr().err
+    assert "OPENROUTER_API_KEY" in err and "tok_one" not in err
+    assert "OPENROUTER_API_KEY" not in captured["env"]
 
 
 def _outcome(tmp_path, verdict, branch="factory/r1"):

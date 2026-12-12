@@ -2,7 +2,7 @@ model_list:
   # Routing is per agent: each agent asks for one alias (planner = Manager, Planner, Test Writer, stack setup,
   # change impact; reviewer = Reviewer; cheap = Analyst, PR summary; coder = Aider).
   # Buildathon day (12 Dec): every alias uses the organisers' (Team AIFWD) model, qwen3-coder-next, through their
-  # OpenAI-compatible endpoint. The key is AIFWD_API_KEY in .env. No fallbacks: every route uses only this endpoint.
+  # OpenAI-compatible endpoint. The key is AIFWD_API_KEY in .env.
   - model_name: planner
     litellm_params:
       model: openai/qwen3-coder-next
@@ -23,6 +23,13 @@ model_list:
       model: openai/qwen3-coder-next
       api_base: https://tokens.therixai.com/v1
       api_key: os.environ/AIFWD_API_KEY
+  # Fallback alias (used only through router_settings.fallbacks below): OpenRouter's free Muse Ember 1.1, a different
+  # provider, for when the AIFWD endpoint fails or rate-limits. Key: OPENROUTER_API_KEY in .env.
+  # Free endpoints log inputs: never run a proprietary repository through them.
+  - model_name: openrouter-fallback
+    litellm_params:
+      model: openrouter/meta/muse-ember-1.1:free
+      api_key: os.environ/OPENROUTER_API_KEY
 
 litellm_settings:
   num_retries: 5
@@ -32,8 +39,15 @@ router_settings:
   # The Coder fails fast on what waiting does not fix: one retry on a rate limit, none on a request that is too
   # large or a timeout. The factory stops Aider at the error and waits provider_wait_s itself. Planner, reviewer and
   # cheap keep num_retries: their requests are small.
+  # openrouter-fallback does not retry a rate limit: it is most often the shared OpenRouter free quota.
   model_group_retry_policy:
     coder: {RateLimitErrorRetries: 1, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
+    openrouter-fallback: {RateLimitErrorRetries: 0, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
+  fallbacks:
+    - coder: ["openrouter-fallback"]
+    - planner: ["openrouter-fallback"]
+    - reviewer: ["openrouter-fallback"]
+    - cheap: ["openrouter-fallback"]
 
 general_settings:
   master_key: sk-factory-local
