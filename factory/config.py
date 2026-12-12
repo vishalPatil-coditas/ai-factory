@@ -23,6 +23,7 @@ class Settings(BaseModel):
     proxy_key: str = "sk-factory-local"
     coder: Literal["openhands", "aider"] = "openhands"
     fix_loop_cap: int = 5
+    stuck_after: int = 3  # end a feature when the same failure has ended this many loops (0: never)
     test_writer_repairs: int = 2
     test_revision_after_loops: int = 2
     json_retries: int = 3

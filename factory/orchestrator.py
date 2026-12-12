@@ -89,7 +89,8 @@ _sleep = time.sleep  # patched in tests
 PROJECT_ROOT = Path(__file__).resolve().parent.parent
 
 Verdict = Literal["full_green", "partial", "baseline_red", "no_progress", "error"]
-FeatureStatus = Literal["done", "partial", "failed"]
+FeatureStatus = Literal["done", "partial", "failed", "satisfied"]
+UNTESTED = "untested:"  # summary prefix of a feature delivered with no valid new test (run 20261211-231516)
 SUMMARY_MAX_CHARS = 300
 FEEDBACK_INSTALL_CHARS = 3000
 LOG_TAIL_LOGGED = 2000  # of the Coder's output, in the loop's `coder` event
@@ -135,6 +136,9 @@ class FeatureContext:
     context: str
     rules: str
     checklist: str  # checklists/standards.md text
+    # change impact found the code already does what the problem asks: tests that pass before any change and a green
+    # hold-out end the feature without the Coder (runs 20261212-021214 and -095008)
+    satisfied_claim: str = ""
 
 
 @dataclass
@@ -623,6 +627,24 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             log("no_holdout")
         if new_ids and r_vis is not None and new_ids <= r_vis.passed:
             log("new_tests_already_pass", warning=True, count=new_total)
+            if fc.satisfied_claim:
+                _copy_tree_files(stash, repo, holdout)
+                hr = tests("satisfied")
+                h_ids = hr.ids - r_vis.ids
+                green = (not hr.crashed and new_ids <= hr.passed and h_ids <= hr.passed
+                         and (bool(h_ids) or not holdout) and hr.green_except(known_failing))
+                log("satisfied_check", green=green, holdout_passed=len(h_ids & hr.passed), holdout_total=len(h_ids),
+                    failed=sorted(hr.failed - known_failing)[:20])
+                if green:
+                    reset_hard(repo, start_sha)  # the tests prove nothing new: the branch stays as it was
+                    shutil.rmtree(stash, ignore_errors=True)
+                    new_total, checkpoint_new = len(new_ids), len(new_ids)
+                    holdout_total = holdout_passed = len(h_ids)
+                    log("already_satisfied", claim=fc.satisfied_claim[:500], new_tests=new_total)
+                    return outcome("satisfied", "already satisfied: the code does this before any change; "
+                                                + fc.satisfied_claim)
+                _remove(repo, holdout)
+                _remove_holdout_byproducts(repo, holdout)
 
         def new_passed(result: TestResult) -> int:
             return len(new_ids & result.passed)
@@ -781,6 +803,14 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
             provider_error = ""
             if findings_fresh:
                 repeat, findings_fresh = repeats.note(findings, loop - 1), False
+                seen = repeats.count + len(repeats.earlier)
+                gates = {f.gate for f in findings}
+                if (settings.stuck_after and seen >= settings.stuck_after
+                        and not gates & {"review", "earlier_attempt"}):
+                    # the same failure ended this many loops: another Coder call repeats it (run 20261212-005002)
+                    end_reason, loops = "stuck", loop - 1  # this loop never called the Coder
+                    log("stuck", loop=loop, gates=sorted(gates), times=seen, earlier=repeats.earlier)
+                    break
             coder_feedback = "\n\n".join(part for part in (render(findings, repeat, repeats.earlier), revert_note)
                                          if part) or None
             if coder_feedback:
@@ -910,7 +940,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                         rule="the code must build; if it imports a package, add that package to the dependency file",
                         evidence=error_excerpt(built.tail, FEEDBACK_BUILD_CHARS)), *still_failing], True
                     log("revert", loop=loop, reason="build", cmd=built.cmd, tail=built.tail[-500:],
-                        to_sha=checkpoint_sha)
+                        excerpt=error_excerpt(built.tail, FEEDBACK_BUILD_CHARS), to_sha=checkpoint_sha)
                     continue
             if _changed(repo, checkpoint_sha, profile):
                 hits = scan(repo, checkpoint_sha)
@@ -1010,8 +1040,9 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 log("holdout_committed", files=holdout)
             checkpoint_sha = commit_all(repo, f"factory: {tag} done: {title}")
             note = f"; unresolved review points: {'; '.join(unresolved)}" if unresolved else ""
-            if new_total == 0:
-                note += "; no new test checks it (every test set was rejected)"
+            if new_total == 0:  # nothing checks it: delivered, but never reported as done (run 20261211-231516)
+                return outcome("partial", f"{UNTESTED} no valid new test checks it (every test set was rejected); "
+                                          f"built in {loops} loop(s){note}")
             return outcome("done", f"done after {loops} loop(s){note}")
         if holdout:
             log("holdout_not_committed", reason=end_reason, files=holdout)
@@ -1021,6 +1052,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         else:
             last = "; ".join(f"{f.gate}: {f.summary}" + (f" ({f.where[0]})" if f.where else "") for f in findings)
             summary = last or ("feature budget or deadline reached" if end_reason == "budget" else "no progress")
+            if end_reason == "stuck":
+                summary = f"stuck: the same failure ended {repeats.count + len(repeats.earlier)} loops; {summary}"
         if checkpoint_moved:
             if not drop_unfinished_tests():
                 restore(start_sha, "partial_drop_failed")

@@ -28,7 +28,7 @@ from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, redact_url, resolve_repo
 from factory.ledger import ledger_sections, pr_body
 from factory.llm import LLMClient, ProxyLLM, preflight
-from factory.orchestrator import FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
+from factory.orchestrator import UNTESTED, FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
 from factory.reporter import (
     _duration, _test_quality_lines, build_status, delivery_info, delivery_lines, human_input_line, write_status,
 )
@@ -43,7 +43,7 @@ from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard
 AGENT = "orchestrator"
 _now = time.monotonic  # patched in tests
 
-Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error"]
+Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error", "already_satisfied", "needs_input"]
 OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "team_name")  # settable per run from the CLI
 ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
 
@@ -150,6 +150,7 @@ class _Session:
     delivered_sha: str = ""
     pushed_sha: str = ""
     resumed_with_feedback: set[str] = field(default_factory=set)
+    stop_verdict: str = ""  # set when setup ends the run on purpose (a problem that does not match the code)
     # feature id -> (feature, the plan it came from, the answers for that plan); change requests add to it
     feature_plans: dict[str, tuple[Feature, ManagerPlan, dict[str, str]]] = field(default_factory=dict)
 
@@ -277,7 +278,7 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
                 _run_features(s)
                 verdict = _verdict(s.state.features)
             else:
-                verdict = "stack_unknown"
+                verdict = s.stop_verdict or "stack_unknown"
         except BaseException as exc:  # incl. KeyboardInterrupt: record it, then let it propagate unchanged
             _fail(s, exc)
             raise
@@ -319,6 +320,11 @@ def _prepare(s: _Session) -> bool:
     plan = hooks.make_features(s.problem, s.context, s.rules, s.llm, settings.json_retries, settings.max_features)
     if settings.supersede_initial and baseline.passed:  # does the problem change what the repo's own tests check?
         plan = _assess_impact(s, INITIAL, s.problem, plan, paths.run_dir / "impact.json", test_ids=baseline.ids)
+        correction = _premise_check(s)
+        if correction is None:
+            return False
+        if correction:  # every feature request lists the plan's assumptions
+            plan = plan.model_copy(update={"assumptions": [*plan.assumptions, correction]})
     s.plan = plan
     write_atomic(paths.features, plan.model_dump_json(indent=2))
     log.log(AGENT, "manager", features=[{"id": f.id, "title": f.title} for f in plan.features],
@@ -328,6 +334,43 @@ def _prepare(s: _Session) -> bool:
     state.features = [FeatureState(id=f.id, title=f.title) for f in plan.features]
     save_state(paths.run_dir, state)
     return True
+
+
+def _read_impact(paths: RunPaths) -> dict:
+    try:
+        return dict(json.loads((paths.run_dir / "impact.json").read_text(encoding="utf-8"))["impact"])
+    except (OSError, ValueError, KeyError, TypeError):
+        return {}
+
+
+def _evidence_text(impact: dict) -> str:
+    return "; ".join(f"{e.get('path')}: {' '.join(str(e.get('snippet', '')).split())[:200]}"
+                     for e in (impact.get("repo_evidence") or [])[:3])
+
+
+def _premise_check(s: _Session) -> str | None:
+    """The problem says how the code works now and the code disagrees (runs 20261212-005002 and -021214 built from a
+    stale description for 80 and 127 minutes): ask once, else stop the run as `needs_input` before anything is built.
+    Returns "" when the problem matches the code, the correction to plan with when answered, None to stop."""
+    impact = _read_impact(s.paths)
+    if impact.get("kind") != "stale_premise":
+        return ""
+    quote, evidence = str(impact.get("problem_quote", "")), _evidence_text(impact)
+    s.log.log(AGENT, "premise_mismatch", quote=quote[:300], evidence=evidence[:600],
+              reason=str(impact.get("reason", ""))[:300])
+    question = Question(
+        id="premise", default_assumption="",
+        question=(f"The problem says: \"{quote}\", but the code shows: {evidence}. "
+                  "How should the run go on? (For example: build towards the end state the problem asks for, "
+                  "starting from the code as it is.)"))
+    answer = _make_ask(s)(question)
+    if not answer:
+        s.stop_verdict = "needs_input"
+        s.log.log(AGENT, "premise_stop", reason="the problem does not match the code and no answer came")
+        return None
+    s.log.log(AGENT, "premise_answered", answer=answer[:300])
+    return f"The problem's description of the current code is out of date ({quote}); the code shows: {evidence}. " \
+           f"Answer: {answer}"
 
 
 def _make_ask(s: _Session) -> Callable[[Question], str | None]:
@@ -388,9 +431,13 @@ def _read_answers_used(paths: RunPaths) -> tuple[dict[str, str], list[str]]:
 def _run_features(s: _Session) -> None:
     settings, log, state, plan = s.settings, s.log, s.state, s.plan
     assert plan is not None and state.profile is not None
+    impact = _read_impact(s.paths)  # read from the file so a resumed run keeps it
+    claim = (f"{impact.get('reason', '')} Evidence: {_evidence_text(impact)}".strip()
+             if impact.get("kind") == "already_satisfied" else "")
     fc = s.hooks.make_feature_context(
         settings=settings, llm=s.llm, coder=s.coder, repo=s.paths.repo, run_dir=s.paths.run_dir, log=log,
         profile=state.profile, context=s.context, rules=s.rules, checklist=settings.checklist.read_text(encoding="utf-8"),
+        satisfied_claim=claim,
     )
     if s.rules.strip():
         s.coder.read_files = [s.paths.rules]  # Aider passes these as --read
@@ -451,7 +498,8 @@ def _run_features(s: _Session) -> None:
     tried: set[str] = set()
     while True:
         _take_changes(s)
-        todo = [(i, f) for i, f in enumerate(state.features, 1) if f.status != "done" and f.id not in tried]
+        todo = [(i, f) for i, f in enumerate(state.features, 1)
+                if f.status not in ("done", "satisfied") and f.id not in tried]
         if not todo:
             break
         index, fs = todo[0]
@@ -466,6 +514,8 @@ def _run_features(s: _Session) -> None:
     if settings.retry_failed_features:
         for index, fs in enumerate(state.features, 1):
             if fs.status not in ("failed", "partial") or fs.id in s.resumed_with_feedback:
+                continue
+            if fs.summary.startswith(UNTESTED):  # the Test Writer already failed on it: a retry repeats that
                 continue
             if out_of_budget(f"retry of {fs.id}"):
                 break
@@ -607,8 +657,11 @@ def _retry_push(s: _Session) -> None:
 def _verdict(features: list[FeatureState]) -> Verdict:
     """From the features' statuses only: a zero-test (`empty`) result is all-green but never a success, and neither is
     a feature that ended `done` with no new test (every test set was rejected: nothing checks it)."""
-    if features and all(f.status == "done" for f in features):
-        return "full_green" if all(f.new_total > 0 for f in features) else "partial"
+    if features and all(f.status == "satisfied" for f in features):
+        return "already_satisfied"  # the code already does it: nothing was changed, nothing is delivered
+    built = [f for f in features if f.status != "satisfied"]
+    if built and all(f.status == "done" for f in built):
+        return "full_green" if all(f.new_total > 0 for f in built) else "partial"
     if any(f.status in ("done", "partial") for f in features):
         return "partial"
     return "no_progress"

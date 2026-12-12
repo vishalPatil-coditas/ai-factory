@@ -196,6 +196,12 @@ def _print_outcome(outcome) -> int:
     if outcome.verdict == "no_progress":
         print("warning: no_progress: the coder made no verified progress; nothing was delivered", file=sys.stderr)
         return 2
+    if outcome.verdict == "already_satisfied":
+        print("note: already_satisfied: the code already does what the problem asks; nothing was changed")
+        return 0
+    if outcome.verdict == "needs_input":
+        print("warning: needs_input: the problem describes the code differently from how it is; see the report",
+              file=sys.stderr)
     return 0 if outcome.verdict in ("full_green", "partial") else 1
 
 

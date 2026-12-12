@@ -50,6 +50,7 @@ class FeatureContext:
     context: str
     rules: str
     checklist: str
+    satisfied_claim: str = ""
 
 
 @dataclass
@@ -1298,3 +1299,42 @@ def test_a_passed_build_keeps_full_green(mini_repo, settings, problem):
     build = Spy(BuildResult("passed", ["npm", "run", "build"], "ok"))
     out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), build_check=build), n=1)
     assert out.verdict == "full_green" and events_of(out, "verdict_downgraded") == []
+
+
+# ---- features the code already satisfies; features nothing tests ----
+
+def satisfied():
+    def behave(fc, request, feedback):
+        sha = head(fc.repo)
+        return _outcome(feature_of(request), "satisfied", sha, sha, new=(2, 2), summary="already satisfied: x")
+    return behave
+
+
+def untested():
+    def behave(fc, request, feedback):
+        start = head(fc.repo)
+        (fc.repo / "u.txt").write_text("u\n", encoding="utf-8", newline="\n")
+        end = commit_all(fc.repo, "factory: f1 untested")
+        return _outcome(feature_of(request), "partial", start, end, new=(0, 0),
+                        summary="untested: no valid new test checks it")
+    return behave
+
+
+def test_every_feature_satisfied_is_already_satisfied_and_delivers_nothing(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [satisfied()], "f2": [satisfied()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert out.verdict == "already_satisfied"
+    assert [c["id"] for c in feats.calls] == ["f1", "f2"]  # neither is retried
+    assert not out.delivery_branch
+
+
+def test_a_satisfied_feature_beside_a_done_one_is_still_full_green(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [satisfied()], "f2": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats))
+    assert out.verdict == "full_green" and len(feats.calls) == 2
+
+
+def test_an_untested_feature_is_partial_and_never_retried(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [untested()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
+    assert out.verdict == "partial" and len(feats.calls) == 1
