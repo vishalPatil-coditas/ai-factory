@@ -80,6 +80,7 @@ uv run factory run --problem FILE [--repo URL_OR_PATH] [--ref REF] [--stack NAME
 uv run factory resume RUN_ID
 uv run factory change RUN_ID FILE
 uv run factory eval [--only STEM ...]
+uv run factory floor-mock [--port 8787] [--host 127.0.0.1] [--token [TEAM=]TOKEN ...]
 ```
 
 | Command or flag | What it does |
@@ -94,11 +95,42 @@ uv run factory eval [--only STEM ...]
 | `--no-questions` | Do not wait for answers; use the Manager's assumptions. |
 | `--team` | Team name in the status report (default: `team_name` in `factory.toml`). |
 | `change` | Sends a change request (a text or markdown file) to a run. The run plans it between features and builds it as extra features on the same branch; a stopped run picks it up on `resume`. The run page has the same thing as the **Change request** box. |
+| `floor-mock` | Runs a local stand-in for the buildathon's Factory Floor server, with a live page at `http://127.0.0.1:8787/`. See [Factory Floor](#factory-floor-live-screen). |
 | `eval` | Runs the requests in `evals/requests/` and scores them with the hidden tests. Stems: `01-pluck`, `02-between-query`, `03-search-limit`, `04-read-only`, `05-multi-feature`, `11-ts-shipping`, `12-ts-cart-merge`. |
 
 `--coder`, `--stack`, `--test-cmd`, `--push`, `--merge`, `--deploy`, `--no-questions` and `--team` apply to that run only; `factory.toml` is not changed.
 
 Exit codes of `run` and `resume`: `0` for `full_green` or `partial`, `2` for `no_progress` (nothing was delivered), `1` for anything else, `130` when you press Ctrl+C (the run stays resumable).
+
+## Factory Floor (live screen)
+
+During the buildathon every run reports itself to the organisers' Factory Floor screen, following their reporting guide:
+- a `pipeline` message with the factory's stages at the start (the labels of the stage table in `factory/workflow.py`: Problem + repo, Intake + stack, Analyst, Manager, Planner, Test Writer, Coder, Verifier, ...);
+- a `heartbeat` every `floor_interval_s` (60 s in `factory.toml`) with the stage, status, task progress, last test run, active agents, human interventions, links and token use per model;
+- a `stage_change` straight away (within about 5 s) when the stage or the status changes;
+- `human_intervention` when a person answers questions, sends a change request or resumes, and `artifact` for the pull request and the deploy;
+- the compulsory `done` when the run finishes, with any verdict. A run stopped by Ctrl+C or an error sends a last heartbeat with `status: blocked` instead, and `resume` picks reporting up again.
+
+The status is one of the guide's four: `waiting_on_human` while the run waits for answers, `blocked` after an error, `done` at the end, and `working` otherwise.
+
+**Configuration** lives in `.env` (see `.env.example`), so the address and token can change on the day without touching code:
+
+```
+FACTORY_FLOOR_URL=https://factory-floor.therixai.com/v1/events
+FACTORY_FLOOR_TOKEN=<your factory floor token>
+```
+
+That is the competition endpoint; every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>`. The token is the team's secret: keep it in `.env` only, never in a commit.
+
+An empty URL turns reporting off. The environment wins over `.env`. Reporting runs on a background thread in the run process, so it keeps going while an agent works. It never stops a run: each send times out after 5 s, it stays under 20 messages a minute (the server allows 30), and every attempt is a `floor_push` event in `events.jsonl` with the HTTP status. The token is never logged.
+
+**Try it locally:**
+
+1. `uv run factory floor-mock` (accepts the token `dev-token` for team `PromptStorm`; add `--token alpha=t1 --token beta=t2` for more teams).
+2. Open `http://127.0.0.1:8787/`.
+3. Put the two lines it prints into `.env` (in place of the competition values) and start a run.
+
+The page shows each team's tile: the stage strip with the current stage, status, the `now` line, progress, tests, agents, interventions, usage per model, a LIVE badge once there is a deploy link, STALLED after 3 minutes of silence, and the finish place after `done`. Below the tiles is every message received, with its answer code (202, 400 with the problems, 401, 429) and its body.
 
 ## Where the results end up
 
@@ -147,7 +179,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `team_name` | `ai-factory` | Name in the status report |
+| `team_name` | `PromptStorm` | Name in the status report and on the Factory Floor mock |
 | `run_budget_s` | 10800 | Longest a run or a resume may work, wall clock (3 h) |
 | `stop_at` | `2026-12-12 16:25` | Local clock time at which a run winds up (report, branch, PR), whenever it started: `HH:MM` (today) or `YYYY-MM-DD HH:MM`; `""` = off. The earlier of this and `run_budget_s` wins. A run refuses to start when it is less than 2 minutes away or past. |
 | `feature_budget_s` | 2400 | One feature |

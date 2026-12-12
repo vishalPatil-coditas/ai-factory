@@ -44,3 +44,13 @@ def _no_security_tools(monkeypatch):
     from factory import security
 
     monkeypatch.setattr(security, "_which", lambda name: None)
+
+
+@pytest.fixture(autouse=True)
+def _no_factory_floor(monkeypatch, tmp_path_factory):
+    """Runs in tests never report to a Factory Floor URL from the developer's own `.env` or shell."""
+    from factory import floor
+
+    monkeypatch.setattr(floor, "ENV_FILE", tmp_path_factory.mktemp("floor") / "no.env")
+    for name in (floor.URL_VAR, floor.TOKEN_VAR, floor.REPO_VAR, floor.DEPLOY_VAR):
+        monkeypatch.delenv(name, raising=False)

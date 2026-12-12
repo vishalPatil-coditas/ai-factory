@@ -1,4 +1,4 @@
-"""Command line entry point: `factory setup`, `proxy`, `run`, `resume`, `eval`, `ui`."""
+"""Command line entry point: `factory setup`, `proxy`, `run`, `resume`, `eval`, `ui`, `floor-mock`."""
 
 import argparse
 import os
@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from factory.coders.base import child_env
 from factory.config import load_settings
+from factory.envfile import parse_env_file
 from factory.errors import FactoryError
 from factory.intake import is_url, redact_url
 from factory.runner import apply_overrides, resume_run, run_problem
@@ -25,21 +26,6 @@ from factory.workspace import _git
 ROOT = Path(__file__).resolve().parent.parent
 TINYDB_URL = "https://github.com/msiemens/tinydb"
 TINYDB_TAG = "v4.9.0"
-
-
-def parse_env_file(path: Path) -> dict[str, str]:
-    """Parse simple KEY=VALUE lines; blank lines and # comments are skipped; a UTF-8 BOM is tolerated."""
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        values[key.strip()] = value
-    return values
 
 
 def find_litellm() -> str | None:
@@ -327,6 +313,12 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(signal.SIGTERM, previous)
 
 
+def cmd_floor_mock(args) -> int:
+    from factory.floor_mock import parse_tokens, serve
+
+    return serve(args.host, args.port, parse_tokens(args.token))
+
+
 def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(prog="factory")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -365,6 +357,12 @@ def _main(argv: list[str] | None) -> int:
     ui.add_argument("--host", default="127.0.0.1", help="interface to bind; use 0.0.0.0 to show it on another laptop")
     ui.add_argument("--port", type=int, default=8765)
     ui.set_defaults(func=cmd_ui)
+    fm = sub.add_parser("floor-mock", help="run a local Factory Floor receiver with a live page (default :8787)")
+    fm.add_argument("--host", default="127.0.0.1", help="interface to bind; 0.0.0.0 to reach it from another laptop")
+    fm.add_argument("--port", type=int, default=8787)
+    fm.add_argument("--token", action="append", metavar="[TEAM=]TOKEN",
+                    help="accepted token, repeatable; a bare token is team PromptStorm (default: dev-token)")
+    fm.set_defaults(func=cmd_floor_mock)
     args = parser.parse_args(argv)
     return args.func(args)
 

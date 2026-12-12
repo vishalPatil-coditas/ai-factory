@@ -16,7 +16,7 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from factory import floor, trail
+from factory import trail
 from factory.agents.manager import feature_request
 from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber
 from factory.coders import get_coder
@@ -24,6 +24,7 @@ from factory.coders.base import CoderAdapter
 from factory.config import Settings, seconds_until_stop
 from factory.errors import FactoryError
 from factory.events import RunLog
+from factory.floor import start_floor
 from factory.guards import scrub_process_env
 from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, push_target, redact_url, resolve_repo
@@ -281,12 +282,14 @@ def _log_budget(log: RunLog, settings: Settings, budget_s: float) -> None:
 
 def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
     settings, log, paths = s.settings, s.log, s.paths
+    # the Factory Floor screen: reads its URL and token before the environment is scrubbed; None when not configured
+    floor = _best_effort(log, "floor", start_floor, settings, log)
+    floor_verdict: str | None = None
+    floor_error: BaseException | None = None
     if settings.guard_env:  # before any child process starts: tests, installs, the Coder, the reporter
         log.log("orchestrator", "env_guard", removed=scrub_process_env(settings.guard_env_keep),
                 kept=sorted(settings.guard_env_keep))
     reporter = _best_effort(log, "start", _start_reporter, settings, paths.run_dir) if start_reporter else None
-    _best_effort(log, "floor", floor.send, floor.stages(), settings, log)
-    concluded = False
     try:
         try:
             if resumed or _prepare(s):
@@ -295,10 +298,11 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
             else:
                 verdict = s.stop_verdict or "stack_unknown"
         except BaseException as exc:  # incl. KeyboardInterrupt: record it, then let it propagate unchanged
+            floor_error = exc
             _fail(s, exc)
             raise
         outcome = _conclude(s, verdict)
-        concluded = True
+        floor_verdict = outcome.verdict
         return outcome
     finally:
         # the final snapshot includes run_end; the reporter would have written it too, but not if it never started
@@ -306,11 +310,10 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
                               settings.status_export_path, settings.prices_per_mtok)
         if status is not None:
             _best_effort(log, "status_push", push_status, status, paths.run_dir, settings, log)
-        # `done` only for a run that concluded; one that stopped on an error may still be resumed to the finish
-        _best_effort(log, "floor", floor.send_status, paths.run_dir, settings, log,
-                     "done" if concluded else "blocked", status)
         if reporter is not None:
             _best_effort(log, "stop", _stop_reporter, reporter)
+        if floor is not None:  # `done` for a finished run; a last `blocked` heartbeat for one that stopped
+            _best_effort(log, "floor_end", floor.finish, floor_verdict, floor_error)
 
 
 def _prepare(s: _Session) -> bool:

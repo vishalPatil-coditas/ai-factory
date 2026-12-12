@@ -19,7 +19,6 @@ from typing import TYPE_CHECKING
 
 from factory.config import load_settings
 from factory.events import RunLog
-from factory.floor import send_status
 from factory.fsutil import write_atomic
 from factory.guards import REFUSED
 from factory.status_push import push_status
@@ -279,7 +278,7 @@ def delivery_lines(info: dict) -> list[str]:
 def build_status(events: list[dict], now: datetime, commits: int | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     prices = prices_per_mtok or {}
-    events = [e for e in events if e.get("kind") not in ("status_push", "floor")]  # the export's own lines: not progress
+    events = [e for e in events if e.get("kind") not in ("status_push", "floor_push")]  # exports are not progress
     llm_calls = [e for e in events if e.get("kind") == "llm_call"]
     tokens = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) for e in llm_calls)
     cost = sum(((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)) * prices.get(e.get("alias"), 0.0)
@@ -376,7 +375,7 @@ def _duration(seconds: float) -> str:
     return f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
 
 
-def write_status(run_dir: Path, runs_root: Path, team: str = "ai-factory", export_path: Path | None = None,
+def write_status(run_dir: Path, runs_root: Path, team: str = "PromptStorm", export_path: Path | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     run_dir = Path(run_dir)
     runs_root = Path(runs_root)
@@ -475,7 +474,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--interval", type=float, default=60)
     parser.add_argument("--runs-root", type=Path, default=None)
-    parser.add_argument("--team", default="ai-factory")
+    parser.add_argument("--team", default="PromptStorm")
     parser.add_argument("--export", type=Path, default=None)
     args = parser.parse_args(argv)
     runs_root = args.runs_root or args.run_dir.parent
@@ -494,7 +493,6 @@ def main(argv: list[str] | None = None) -> int:
             return 0  # the run sends the final status itself
         if status is not None and settings is not None:
             push_status(status, args.run_dir, settings, log)  # never raises; queues when offline
-            send_status(args.run_dir, settings, log, status=status)  # the Factory Floor heartbeat; never raises
         time.sleep(args.interval)
 
 

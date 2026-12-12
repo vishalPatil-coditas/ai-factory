@@ -8,7 +8,7 @@ fix_loop_cap = 5
 test_writer_repairs = 2
 test_revision_after_loops = 2
 json_retries = 3
-status_interval_s = 60      # status.json, the status POST and the Factory Floor heartbeat
+status_interval_s = 180
 coder_timeout_s = 300
 coder_map_tokens = 512       # Aider's repo map (default 1024): smaller Coder requests fit a free tier's per-minute cap
 provider_wait_s = 60         # a Coder call stopped on a rate limit or too-large request: wait, then the next loop
@@ -39,16 +39,15 @@ trail = true
 # more after the last feature (main is pushed first when push_target = "main")
 issues = true
 issues_watch_s = 0
-team_name = "ai-factory"
+team_name = "PromptStorm"
 lint_cmd = []
 checklist = "checklists/standards.md"
 standards_check = true       # Coditas standards scan (Potato login, Sunset UI) before each commit; false switches it off
 security_check = true        # semgrep + pip-audit / npm audit on what each loop adds (skipped when the tools are missing)
+# Factory Floor live screen: set FACTORY_FLOOR_URL (https://factory-floor.therixai.com/v1/events) and FACTORY_FLOOR_TOKEN in .env (see .env.example)
+floor_interval_s = 60
+
 # Status POST to the organisers ("" = off). Map their format with status_fields; tokens come from the environment:
 # status_url = "https://example.org/api/status"
 # status_headers = { Authorization = "Bearer ${STATUS_TOKEN}" }
 # status_fields = { team = "team", done = "features_done", stage = "station", cost = "cost_usd", tests = "{tests_passed} of {tests_total}" }
-# Factory Floor (stages at the start, a heartbeat every status_interval_s, done at the end). The team token is read
-# from the environment variable floor_token_env names: export FLOOR_TOKEN=... before the run.
-# floor_url = "http://SERVER:8787/v1/events"
-floor_token_env = "FLOOR_TOKEN"

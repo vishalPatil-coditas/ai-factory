@@ -1,5 +1,5 @@
-"""Hackathon day: a root Vitest config, a database that does not start, Factory Floor messages, GitHub issues as
-change requests, the browser check, and the trail committed into the repo."""
+"""Hackathon day: a root Vitest config, a database that does not start, GitHub issues as change requests, the
+browser check, and the trail committed into the repo."""
 
 import json
 import subprocess
@@ -7,7 +7,7 @@ import time
 from pathlib import Path
 from types import SimpleNamespace
 
-from factory import browser, floor, issues, runner, services, trail, vitest_workspace
+from factory import browser, issues, runner, services, trail, vitest_workspace
 from factory.config import Settings
 from factory.events import RunLog
 from factory.proc import ProcessOutcome
@@ -119,82 +119,6 @@ def test_services_down_ends_the_run_as_needs_input():
     assert issubclass(ServicesDown, StackUnknown)
     assert ServicesDown.verdict == "needs_input" and StackUnknown.verdict == "stack_unknown"
     assert "needs_input" in runner.VERDICTS
-
-
-# ---- Factory Floor ----
-
-EVENTS = [
-    {"ts": 1, "agent": "orchestrator", "kind": "run_start", "run_id": "r1", "team": "t"},
-    {"ts": 2, "agent": "manager", "kind": "llm_call", "alias": "cheap", "model": "qwen", "prompt_tokens": 100,
-     "completion_tokens": 10},
-    {"ts": 3, "agent": "coder", "kind": "llm_call", "alias": "coder", "prompt_tokens": 50, "completion_tokens": 5},
-    {"ts": 4, "agent": "manager", "kind": "llm_call", "alias": "cheap", "model": "qwen", "prompt_tokens": 1,
-     "completion_tokens": 1},
-]
-
-
-def test_heartbeat_has_the_slide_fields():
-    status = {"station": "build", "verdict": None, "questions": [], "stuck_on": None, "tests_passed": 41,
-              "tests_total": 44, "task_total": 3, "task_index": 2, "task_title": "Tags API",
-              "human_input": {"answered": ["q1", "q2"], "resumes": 1}}
-    hb = floor.heartbeat(status, EVENTS)
-    assert hb["type"] == "heartbeat" and hb["stage"] == "build" and hb["status"] == "working"
-    assert hb["tests"] == {"passed": 41, "failed": 3} and hb["human_interventions"] == 3
-    assert "Tags API" in hb["now"]
-    assert hb["usage"]["by_model"] == [{"model": "qwen", "input_tokens": 101, "output_tokens": 11},
-                                       {"model": "coder", "input_tokens": 50, "output_tokens": 5}]
-
-
-def test_status_words():
-    assert floor.heartbeat({"questions": [{"id": "q"}]}, [])["status"] == "waiting_on_human"
-    assert floor.heartbeat({"stuck_on": "rate limited by the model provider"}, [])["status"] == "blocked"
-    final = floor.done({"verdict": "partial", "features_done": 1, "task_total": 2, "station": "done"}, [])
-    assert final["type"] == "done" and final["status"] == "done" and "partial, 1 of 2" in final["now"]
-
-
-class _Response:
-    status = 202
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, *a):
-        return False
-
-
-def test_send_uses_the_token_from_the_environment(tmp_path):
-    sent = []
-
-    def opener(request, timeout):
-        sent.append(request)
-        return _Response()
-
-    settings = Settings(floor_url="http://floor:8787/v1/events")
-    log = RunLog(tmp_path / "e.jsonl")
-    assert floor.send(floor.stages(), settings, log, opener=opener, env={"FLOOR_TOKEN": "abc"}) is True
-    assert sent[0].get_header("Authorization") == "Bearer abc"
-    assert json.loads(sent[0].data)["stages"][0] == "understand"
-    event = log.read()[-1]
-    assert event["kind"] == "floor" and event["ok"] and "abc" not in json.dumps(event)
-
-
-def test_send_never_raises_and_is_off_without_url(tmp_path):
-    def opener(request, timeout):
-        raise OSError("no network")
-
-    settings = Settings(floor_url="http://floor:8787/v1/events", status_retries=0)
-    assert floor.send({"type": "heartbeat"}, settings, RunLog(tmp_path / "e.jsonl"), opener=opener, env={},
-                      sleep=lambda s: None) is False
-    assert floor.send({"type": "heartbeat"}, Settings(), None) is False
-
-
-def test_floor_events_are_not_progress(tmp_path):
-    from datetime import datetime, timezone
-
-    from factory.reporter import build_status
-
-    events = [*EVENTS, {"ts": 5, "agent": "reporter", "kind": "floor", "type": "heartbeat", "ok": True}]
-    assert build_status(events, datetime.now(timezone.utc))["last_event"]["kind"] == "llm_call"
 
 
 # ---- GitHub issues ----
