@@ -116,7 +116,7 @@ The status is one of the guide's four: `waiting_on_human` while the run waits fo
 **Configuration** lives in `.env` (see `.env.example`), so the address and token can change on the day without touching code:
 
 ```
-FACTORY_FLOOR_URL=https://factory-floor.therixai.com/v1/events
+FACTORY_FLOOR_URL=<the Factory Floor events URL, see .env.example>
 FACTORY_FLOOR_TOKEN=<your factory floor token>
 FACTORY_FLOOR_TEAM=promptstorm
 ```
@@ -169,7 +169,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 
 | Alias | Used by | Model |
 |---|---|---|
-| `coder` | Coder | Team AIFWD `qwen3-coder-next` (`https://tokens.therixai.com/v1`), fallback OpenRouter `meta/muse-ember-1.1:free` |
+| `coder` | Coder | Team AIFWD `qwen3-coder-next` (endpoint `AIFWD_API_BASE` in `.env`), fallback OpenRouter `meta/muse-ember-1.1:free` |
 | `planner` | Manager, planner, test writer, stack setup, change impact | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |
 | `reviewer` | Reviewer | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |
 | `cheap` | Analyst summary, PR "What changed and why" | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |

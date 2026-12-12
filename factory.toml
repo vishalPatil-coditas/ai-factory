@@ -43,7 +43,7 @@ lint_cmd = []
 checklist = "checklists/standards.md"
 standards_check = true       # house standards scan (Potato login, Sunset UI) before each commit; false switches it off
 security_check = true        # semgrep + pip-audit / npm audit on what each loop adds (skipped when the tools are missing)
-# Factory Floor live screen: set FACTORY_FLOOR_URL (https://factory-floor.therixai.com/v1/events) and FACTORY_FLOOR_TOKEN in .env (see .env.example)
+# Factory Floor live screen: set FACTORY_FLOOR_URL and FACTORY_FLOOR_TOKEN in .env (see .env.example)
 floor_interval_s = 60
 
 # Status POST to the organisers ("" = off). Map their format with status_fields; tokens come from the environment:
