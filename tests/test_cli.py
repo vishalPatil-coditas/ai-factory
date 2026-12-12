@@ -48,37 +48,27 @@ def _proxy_setup(monkeypatch, tmp_path, env_text):
     return captured
 
 
-def test_cmd_proxy_passes_both_keys(monkeypatch, tmp_path):
-    captured = _proxy_setup(monkeypatch, tmp_path, "GROQ_API_KEY=gsk_one\nOPENROUTER_API_KEY=sk-or-two\n")
+def test_cmd_proxy_passes_aifwd_key(monkeypatch, tmp_path):
+    captured = _proxy_setup(monkeypatch, tmp_path, "AIFWD_API_KEY=tok_one\n")
     assert cli.main(["proxy"]) == 0
-    assert captured["env"]["GROQ_API_KEY"] == "gsk_one"
-    assert captured["env"]["OPENROUTER_API_KEY"] == "sk-or-two"
+    assert captured["env"]["AIFWD_API_KEY"] == "tok_one"
     assert captured["cmd"][0] == "litellm"
 
 
 def test_cmd_proxy_binds_loopback_on_configured_port(monkeypatch, tmp_path):
-    captured = _proxy_setup(monkeypatch, tmp_path, "GROQ_API_KEY=gsk_one\n")
+    captured = _proxy_setup(monkeypatch, tmp_path, "AIFWD_API_KEY=tok_one\n")
     assert cli.main(["proxy"]) == 0
     cmd = captured["cmd"]
     assert cmd[cmd.index("--host") + 1] == "127.0.0.1"
     assert cmd[cmd.index("--port") + 1] == "4555"
 
 
-def test_cmd_proxy_missing_groq_key(monkeypatch, tmp_path, capsys):
-    captured = _proxy_setup(monkeypatch, tmp_path, "OPENROUTER_API_KEY=sk-or-two\n")
+def test_cmd_proxy_missing_aifwd_key(monkeypatch, tmp_path, capsys):
+    captured = _proxy_setup(monkeypatch, tmp_path, "OTHER=tok_two\n")
     assert cli.main(["proxy"]) == 1
     err = capsys.readouterr().err
-    assert "GROQ_API_KEY" in err and "sk-or-two" not in err
+    assert "AIFWD_API_KEY" in err and "tok_two" not in err
     assert "cmd" not in captured
-
-
-def test_cmd_proxy_missing_openrouter_key_warns(monkeypatch, tmp_path, capsys):
-    captured = _proxy_setup(monkeypatch, tmp_path, "GROQ_API_KEY=gsk_one\n")
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    assert cli.main(["proxy"]) == 0
-    err = capsys.readouterr().err
-    assert "OPENROUTER_API_KEY" in err and "gsk_one" not in err
-    assert "OPENROUTER_API_KEY" not in captured["env"]
 
 
 def _outcome(tmp_path, verdict, branch="factory/r1"):
