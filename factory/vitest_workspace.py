@@ -9,6 +9,9 @@ wrong in three of eight runs; this script is deterministic.
   that calls it).
 - Each runs `pnpm --dir <package> exec vitest run --passWithNoTests --reporter=default --reporter=junit
   --outputFile.junit=<report>`, one after another (API tests share one database).
+- Vitest run once at the root instead, when the root config lists the projects (a `vitest.workspace.*`, or a
+  `vitest.config.*` with `projects:`), or when no package uses Vitest but the root does: a package run without the
+  root config would miss its environment (jsdom, setup files).
 - Each test's classname becomes `<package dir>/<file>`, so ids name the file from the repo root and two packages never
   collide.
 - Exit 0 when every package passed, 1 when tests failed, 2 when a package gave no report (a crash).
@@ -67,6 +70,33 @@ def uses_vitest(folder: Path) -> bool:
     return isinstance(scripts, dict) and "vitest" in str(scripts.get("test", ""))
 
 
+ROOT_CONFIGS = ("vitest.config.ts", "vitest.config.mts", "vitest.config.js", "vitest.config.mjs", "vitest.config.cts",
+                "vitest.config.cjs")
+
+
+def root_projects(repo: Path) -> bool:
+    """The root config runs every package itself (Vitest 3+ `test.projects`, or a workspace file)."""
+    if any(repo.glob("vitest.workspace.*")):
+        return True
+    for name in ROOT_CONFIGS:
+        try:
+            if "projects" in (repo / name).read_text(encoding="utf-8"):
+                return True
+        except OSError:
+            continue
+    return False
+
+
+def plan(repo: Path) -> list[str]:
+    """The folders to run Vitest in, in order: ["."] for one root run, else each package that uses Vitest."""
+    if (repo / "package.json").is_file() and root_projects(repo):
+        return ["."]
+    todo = [p for p in packages(repo) if uses_vitest(repo / p)]
+    if not todo and "." not in packages(repo) and uses_vitest(repo):
+        return ["."]
+    return todo
+
+
 def vitest_cmd(package: str, report: Path) -> list[str]:
     return ["pnpm", "--dir", package, "exec", "vitest", "run", "--passWithNoTests", "--reporter=default",
             "--reporter=junit", f"--outputFile.junit={report}"]
@@ -94,7 +124,7 @@ def main(argv: list[str], run=subprocess.run) -> int:
         print("usage: python -m factory.vitest_workspace <junit path>", file=sys.stderr)
         return 2
     out, repo = Path(argv[0]), Path.cwd()
-    todo = [p for p in packages(repo) if uses_vitest(repo / p)]
+    todo = plan(repo)
     if not todo:
         print("[vitest_workspace] no workspace package uses Vitest", file=sys.stderr)
         merge([], out)

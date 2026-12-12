@@ -167,7 +167,8 @@ def settings(tmp_path) -> Settings:
     checklist = tmp_path / "standards.md"
     checklist.write_text("- be good\n", encoding="utf-8")
     return Settings(runs_root=tmp_path / "runs", workspace_root=tmp_path / "ws", checklist=checklist,
-                    rules_dir=tmp_path / "no-rules", question_timeout_s=0, run_budget_s=1000)
+                    rules_dir=tmp_path / "no-rules", question_timeout_s=0, run_budget_s=1000,
+                    trail=False)  # the trail's own commit is tested in test_hackathon_day.py
 
 
 @pytest.fixture

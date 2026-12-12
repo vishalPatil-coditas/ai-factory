@@ -27,7 +27,7 @@ class Settings(BaseModel):
     test_writer_repairs: int = 2
     test_revision_after_loops: int = 2
     json_retries: int = 3
-    status_interval_s: int = 180
+    status_interval_s: int = 60  # status.json, the status POST and the Factory Floor heartbeat
     coder_timeout_s: int = 300
     coder_map_tokens: int = 1024  # Aider's repo map size; smaller keeps Coder requests under a free tier's TPM cap
     coder_typecheck: bool = True  # TypeScript repos: Aider type-checks after each edit and fixes errors in-session
@@ -69,6 +69,18 @@ class Settings(BaseModel):
     services: bool = True  # docker compose up -d --wait and the database scripts
     services_timeout_s: int = 600
     db_setup_cmds: list[list[str]] = []  # empty = the repo's db:reset / db:setup, else db:migrate + db:seed
+    # the finished app in a real browser, at the end of a run (factory/browser.py); reports, never blocks
+    browser_check: bool = True
+    app_start_cmd: list[str] = []  # empty = the repo's dev script, else each workspace package's dev, else start
+    app_url: str = "http://localhost:5173"  # the page to open once the app is up (Vite's default port)
+    app_start_timeout_s: int = 120
+    browser_timeout_s: int = 300
+    browser_max_pages: int = 5  # the home page plus the app's own links, clicked one by one
+    # the run's trail committed into the repo: factory-logs/<run id>/, FACTORY.md, README section (factory/trail.py)
+    trail: bool = True
+    # new GitHub issues of the repo become change requests (factory/issues.py)
+    issues: bool = True
+    issues_watch_s: int = 0  # after the last feature, keep looking for new issues this long (0: do not wait)
     pr_review: bool = True  # post the factory's review as a comment on the pull request
     merge: bool = False  # squash-merge the pull request when every gate and the repo's checks pass (needs push)
     deploy: bool = False  # run the repo's deploy workflow after the merge (needs merge)
@@ -93,6 +105,9 @@ class Settings(BaseModel):
     status_timeout_s: float = 5.0
     status_retries: int = 2
     status_queue_max: int = 500  # unsent payloads kept in status-outbox.jsonl
+    # Factory Floor, the organisers' screen (factory/floor.py): stages at the start, heartbeats, done at the end
+    floor_url: str = ""  # e.g. "http://SERVER:8787/v1/events"; empty = off
+    floor_token_env: str = "FLOOR_TOKEN"  # the environment variable holding the team token (never put it here)
     # security gate before each green commit (factory/security.py)
     security_check: bool = True
     security_semgrep: bool = True

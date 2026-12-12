@@ -14,8 +14,9 @@ from collections.abc import Callable
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 
+from factory import floor, trail
 from factory.agents.manager import feature_request
 from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber
 from factory.coders import get_coder
@@ -37,14 +38,20 @@ from factory.ship import ShipInput, github_repo
 from factory.state import FeatureState, RunState, load_state, save_state
 from factory.status_push import push_status
 from factory.supersede import INITIAL, ImpactInput
-from factory.services import prepare as prepare_services
+from factory.browser import check_app
+from factory.issues import poll as poll_issues
+from factory.services import ensure as ensure_services
 from factory.verifier import BuildResult, run_lint
 from factory.workspace import RunPaths, create_run, head, new_run_id, reset_hard, run_paths, snapshot
 
 AGENT = "orchestrator"
 _now = time.monotonic  # patched in tests
+_sleep = time.sleep  # patched in tests
+ISSUE_POLL_S = 60  # while waiting for new GitHub issues after the last feature
+PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
 Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error", "already_satisfied", "needs_input"]
+VERDICTS = get_args(Verdict)
 OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "team_name", "push_target")  # settable per run from the CLI
 ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
 
@@ -152,6 +159,7 @@ class _Session:
     pushed_sha: str = ""
     resumed_with_feedback: set[str] = field(default_factory=set)
     stop_verdict: str = ""  # set when setup ends the run on purpose (a problem that does not match the code)
+    issues_since: float = 0.0  # GitHub issues opened from this time on are new (the run's first start)
     # feature id -> (feature, the plan it came from, the answers for that plan); change requests add to it
     feature_plans: dict[str, tuple[Feature, ManagerPlan, dict[str, str]]] = field(default_factory=dict)
 
@@ -247,7 +255,9 @@ def resume_run(
     if state.profile is None:
         raise FactoryError(f"cannot resume {run_id}: its state has no stack profile")
     # a restart may have stopped the database container: bring the services back before any test runs
-    _best_effort(log, "services", prepare_services, paths.repo, settings, log)
+    if _best_effort(log, "services", ensure_services, paths.repo, settings, log, _make_ask(s)) is False:
+        raise FactoryError(f"cannot resume {run_id}: the database or services the tests need did not start "
+                           "(see the `services` event); fix them and resume again")
     return _drive(s, start_reporter, resumed=True)
 
 
@@ -275,6 +285,8 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
         log.log("orchestrator", "env_guard", removed=scrub_process_env(settings.guard_env_keep),
                 kept=sorted(settings.guard_env_keep))
     reporter = _best_effort(log, "start", _start_reporter, settings, paths.run_dir) if start_reporter else None
+    _best_effort(log, "floor", floor.send, floor.stages(), settings, log)
+    concluded = False
     try:
         try:
             if resumed or _prepare(s):
@@ -285,13 +297,18 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
         except BaseException as exc:  # incl. KeyboardInterrupt: record it, then let it propagate unchanged
             _fail(s, exc)
             raise
-        return _conclude(s, verdict)
+        outcome = _conclude(s, verdict)
+        concluded = True
+        return outcome
     finally:
         # the final snapshot includes run_end; the reporter would have written it too, but not if it never started
         status = _best_effort(log, "status", write_status, paths.run_dir, settings.runs_root, settings.team_name,
                               settings.status_export_path, settings.prices_per_mtok)
         if status is not None:
             _best_effort(log, "status_push", push_status, status, paths.run_dir, settings, log)
+        # `done` only for a run that concluded; one that stopped on an error may still be resumed to the finish
+        _best_effort(log, "floor", floor.send_status, paths.run_dir, settings, log,
+                     "done" if concluded else "blocked", status)
         if reporter is not None:
             _best_effort(log, "stop", _stop_reporter, reporter)
 
@@ -303,6 +320,7 @@ def _prepare(s: _Session) -> bool:
         resolution = hooks.resolve_stack(paths.repo, settings, s.llm, log, paths.run_dir, _make_ask(s))
     except hooks.stack_unknown_error as exc:
         log.log(AGENT, "stack_unknown", error=str(exc)[:500])
+        s.stop_verdict = getattr(exc, "verdict", "") if getattr(exc, "verdict", "") in VERDICTS else ""
         return False
     state.profile = resolution.profile
     baseline = resolution.baseline
@@ -452,6 +470,7 @@ def _run_features(s: _Session) -> None:
     def attempt(index: int, fs: FeatureState, retry_feedback: str | None) -> None:
         feature, from_plan, answers = s.feature_plans[fs.id]
         request = feature_request(feature, from_plan, answers)
+        _best_effort(log, "request", write_atomic, s.paths.run_dir / "requests" / f"{fs.id}.md", request)
         total = len(state.features)
         log.log(AGENT, "feature_start", index=index, total=total, id=fs.id, title=fs.title)
         before = fs.status
@@ -505,6 +524,8 @@ def _run_features(s: _Session) -> None:
         todo = [(i, f) for i, f in enumerate(state.features, 1)
                 if f.status not in ("done", "satisfied") and f.id not in tried]
         if not todo:
+            if _wait_for_issues(s):
+                continue
             break
         index, fs = todo[0]
         tried.add(fs.id)
@@ -530,9 +551,38 @@ def _run_features(s: _Session) -> None:
     _retry_push(s)
 
 
+def _issues_since(s: _Session) -> float:
+    """New issues are those opened at or after the run's first start (a resume keeps that time)."""
+    if not s.issues_since:
+        start = next((e for e in s.log.read() if e.get("kind") == "run_start"), None)
+        s.issues_since = float(start["ts"]) if start else time.time()
+    return s.issues_since
+
+
+def _wait_for_issues(s: _Session) -> bool:
+    """After the last feature, with `issues_watch_s`: deliver what is built (push to main), then look for new GitHub
+    issues every minute until one arrives (True: plan it) or the wait or the run's budget ends (False)."""
+    settings = s.settings
+    if not (settings.issues and settings.issues_watch_s > 0 and s.state.url):
+        return False
+    if settings.push and settings.push_target == "main":  # the freeze may come while waiting: main has the work
+        _best_effort(s.log, "delivery_end", _delivery_end, s, _verdict(s.state.features))
+    until = min(_now() + settings.issues_watch_s, s.deadline)
+    s.log.log(AGENT, "issues_wait", seconds=round(until - _now()))
+    while _now() < until:
+        _sleep(min(ISSUE_POLL_S, max(0.0, until - _now())))
+        if poll_issues(s.paths.run_dir, s.state.url, _issues_since(s), settings, s.log) or pending_changes(
+                s.paths.run_dir):
+            return True
+    s.log.log(AGENT, "issues_wait_end", reason="no new issue arrived")
+    return False
+
+
 def _take_changes(s: _Session) -> int:
-    """Plan every change request queued since the last look; their features are appended to the run. Returns how many
-    features were added. A Manager failure marks that request failed and the run goes on."""
+    """Plan every change request queued since the last look (new GitHub issues first become requests); their features
+    are appended to the run. Returns how many features were added. A Manager failure marks that request failed and
+    the run goes on."""
+    poll_issues(s.paths.run_dir, s.state.url, _issues_since(s), s.settings, s.log)
     added = 0
     for path in pending_changes(s.paths.run_dir):
         name = path.stem
@@ -800,6 +850,9 @@ def _delivery_end(s: _Session, verdict: str) -> None:
     if not any(f.status in ("done", "partial") for f in state.features):
         return
     build = _build_check(s) if settings.build_check and state.profile is not None else None
+    browser = _best_effort(s.log, "browser_check", check_app, s.paths.repo, s.paths.run_dir, settings, s.log)
+    if settings.trail:
+        _write_trail(s, verdict, browser)
     if not settings.push:
         return
     if settings.push_target == "main":  # no PR and no squash merge: the factory's own commits go on the branch
@@ -826,6 +879,23 @@ def _delivery_end(s: _Session, verdict: str) -> None:
     if result is not None and getattr(result, "pr_number", None):
         state.pr_number, state.pr_url = result.pr_number, result.pr_url
         save_state(s.paths.run_dir, state)
+
+
+def _write_trail(s: _Session, verdict: str, browser: dict | None) -> None:
+    """Commit factory-logs/, FACTORY.md and the README section on top of the delivered work, then deliver again."""
+    shots = [Path(p) for p in (browser or {}).get("screenshots") or []]
+    try:
+        sha = trail.write_trail(s.paths.repo, s.paths.run_dir, s.state, s.log.read(), verdict, s.problem,
+                                PROMPTS_DIR, shots)
+    except Exception as exc:  # the trail never costs the delivery
+        s.log.log(AGENT, "trail", ok=False, error=redact_url(f"{type(exc).__name__}: {exc}")[:500])
+        _best_effort(s.log, "trail_reset", reset_hard, s.paths.repo, s.state.last_green_sha or s.state.start_sha)
+        return
+    s.log.log(AGENT, "trail", ok=True, sha=sha or "", changed=sha is not None)
+    if sha:
+        s.state.last_green_sha = sha
+        save_state(s.paths.run_dir, s.state)
+        _deliver(s)
 
 
 def _fail(s: _Session, exc: BaseException) -> None:

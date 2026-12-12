@@ -11,19 +11,25 @@ factory either rejects the stack or counts every API test as broken. Done once, 
    `db:reset` / `db:setup`, else `db:migrate` then `db:seed` (each one that exists), run with the repo's package
    manager. A failing step is logged; the baseline then shows what still works.
 
-Every step is best effort and logged as one `services` event; nothing here raises.
+Every step is logged as one `services` event; nothing here raises. `ensure` wraps the steps for the run's start: when
+one fails, the API tests would fail at the baseline and be counted as already broken, so the run cannot protect them
+(and a pre-existing test failing at the freeze costs points). It asks the operator instead: `retry` (after fixing it,
+e.g. starting Docker) or `continue` without the services; no answer, or questions switched off, stops the run.
 """
 
 import shutil
 import subprocess
 from pathlib import Path
 
+from factory.schemas import Question
 from factory.stacks import pnpm_scripts
 
 COMPOSE_FILES = ("compose.yaml", "compose.yml", "docker-compose.yaml", "docker-compose.yml")
 RESET_SCRIPTS = ("db:reset", "db:setup")
 STEP_SCRIPTS = ("db:migrate", "db:seed")
 TAIL_CHARS = 800
+MAX_ASKS = 3  # questions about one failure before the run stops
+GO_ON = ("continue", "skip", "go on", "ignore")
 
 
 def env_files(repo: Path) -> list[str]:
@@ -95,3 +101,34 @@ def prepare(repo: Path, settings, log, run=subprocess.run) -> dict:
             break
     log.log("stack", "services", **record)
     return record
+
+
+def failed_step(record: dict) -> str:
+    """"" when every step worked, else the first one that failed and the end of its output."""
+    steps = [record["compose"]] if record.get("compose") else []
+    for step in [*steps, *(record.get("db") or [])]:
+        if not step.get("ok"):
+            tail = " ".join(str(step.get("tail", "")).split())[-400:]
+            return f"`{' '.join(step.get('cmd') or [])}` failed: {tail}"
+    return ""
+
+
+def ensure(repo: Path, settings, log, ask, run=subprocess.run) -> bool:
+    """`prepare`, and when a step fails ask whether to retry or go on without it. False: stop the run."""
+    for attempt in range(1, MAX_ASKS + 1):
+        failure = failed_step(prepare(repo, settings, log, run))
+        if not failure:
+            return True
+        question = Question(
+            id=f"services-{attempt}", default_assumption="", blocking=True,
+            question=(f"The database or services the tests need did not start: {failure} "
+                      "Fix it (for example start Docker) and answer `retry`, or answer `continue` to go on without "
+                      "them: tests that need the database then count as already failing, and the factory cannot "
+                      "protect them."))
+        answer = " ".join((ask(question) or "").split()).lower() if ask is not None else ""
+        log.log("stack", "services_failed", attempt=attempt, failure=failure[:600], answer=answer[:100])
+        if not answer:
+            return False
+        if answer.startswith(GO_ON):
+            return True
+    return False

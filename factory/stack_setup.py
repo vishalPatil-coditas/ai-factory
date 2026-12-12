@@ -26,7 +26,7 @@ from factory.guards import refusal
 from factory.llm import LLMClient
 from factory.proc import run_with_timeout
 from factory.schemas import Question
-from factory.services import prepare as prepare_services
+from factory.services import ensure as ensure_services
 from factory.stacks import (
     StackProfile,
     count_test_decls,
@@ -141,6 +141,14 @@ _GENERIC = StackProfile(
 
 class StackUnknown(FactoryError):
     """No stack could be resolved: nothing detected, the planner failed, and nobody answered."""
+
+    verdict = "stack_unknown"
+
+
+class ServicesDown(StackUnknown):
+    """The database the tests need did not start, and nobody said to go on without it."""
+
+    verdict = "needs_input"
 
 
 @dataclass
@@ -458,7 +466,9 @@ def resolve_stack(
         nonlocal services_done
         if not services_done:
             services_done = True
-            prepare_services(repo, settings, log)
+            if not ensure_services(repo, settings, log, ask):
+                raise ServicesDown("the database or services the tests need did not start (see the `services` "
+                                   "event); fix them and start the run again, or answer `continue` when asked")
 
     def attempt(profile: StackProfile, source: Source) -> StackResolution | str:
         outcome = _attempt(repo, profile, run_dir, settings, services)
