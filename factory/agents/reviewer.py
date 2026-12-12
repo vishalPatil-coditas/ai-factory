@@ -16,7 +16,7 @@ _CITED = re.compile(
     r"""^[\s\-*>`'"]*(?:reason\s*)?(?:"""
     r"""[(\[]\s*[abc]\s*[)\]]"""  # (a)  [b]
     r"""|[abc]\s*[).:]"""  # a)  b.  c:
-    r"""|(?:repository\s+|repo\s+|coditas\s+)?(?:checklist|rules?)\b"""
+    r"""|(?:repository\s+|repo\s+|house\s+)?(?:checklist|rules?)\b"""
     r"""|security\b"""
     r"""|(?:acceptance\s+)?criteri(?:on|a)\b"""
     r"""|(?:fixed\s+)?contract\b)""",

@@ -131,42 +131,21 @@ def test_failed_change_feature_gets_the_retry_pass(mini_repo, settings, problem)
     assert [c["id"] for c in feats.calls] == ["f1", "f2", "f2"] and out.verdict == "full_green"
 
 
-# ---- stop_at: the run winds up at a clock time ----
+# ---- the run budget sets the deadline ----
 
-def test_stop_at_sooner_than_the_budget_sets_the_deadline(mini_repo, settings, problem, monkeypatch):
-    monkeypatch.setattr(runner, "seconds_until_stop", lambda stop_at: 300.0)
-    settings.stop_at = "16:25"
+def test_run_budget_sets_the_deadline(mini_repo, settings, problem):
     feats = ScriptedFeatures({"f1": [done()]})
     out, _ = run(problem, mini_repo, settings, feats, [manager_json(1)])
-    assert 0 < feats.calls[0]["deadline"] - runner._now() <= 300  # not the 1000 s run_budget_s
+    assert 0 < feats.calls[0]["deadline"] - runner._now() <= 1000  # run_budget_s of the fixture
     budget = events_of(out, "budget")[0]
-    assert budget["seconds"] == 300 and budget["stop_at"] == "16:25" and budget["deadline_ts"] > 0
+    assert budget["seconds"] == 1000 and budget["run_budget_s"] == 1000 and budget["deadline_ts"] > 0
 
 
-def test_budget_wins_when_stop_at_is_later(mini_repo, settings, problem, monkeypatch):
-    monkeypatch.setattr(runner, "seconds_until_stop", lambda stop_at: 99999.0)
-    settings.stop_at = "23:59"
-    out, _ = run(problem, mini_repo, settings, ScriptedFeatures({"f1": [done()]}), [manager_json(1)])
-    assert events_of(out, "budget")[0]["seconds"] == 1000
-
-
-def test_stop_at_passed_refuses_to_start(mini_repo, settings, problem, monkeypatch):
-    from factory.errors import FactoryError
-
-    monkeypatch.setattr(runner, "seconds_until_stop", lambda stop_at: -60.0)
-    settings.stop_at = "16:25"
-    with pytest.raises(FactoryError, match="stop_at 16:25"):
-        run(problem, mini_repo, settings, ScriptedFeatures({}), [manager_json(1)])
-    assert not (settings.runs_root / "r1").exists()
-
-
-def test_resume_takes_the_time_left_before_stop_at(mini_repo, settings, problem, monkeypatch):
+def test_resume_gets_a_fresh_run_budget(mini_repo, settings, problem):
     settings.retry_failed_features = False
     run(problem, mini_repo, settings, ScriptedFeatures({"f1": [done()], "f2": [failed("edge")]}), [manager_json(2)])
-    monkeypatch.setattr(runner, "seconds_until_stop", lambda stop_at: 200.0)
-    settings.stop_at = "16:25"
     second = ScriptedFeatures({"f2": [done()]})
     out = runner.resume_run("r1", settings, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
                             hooks=make_hooks(second))
-    assert second.calls[0]["deadline"] - runner._now() <= 200
-    assert events_of(out, "budget")[-1]["seconds"] == 200
+    assert second.calls[0]["deadline"] - runner._now() <= 1000
+    assert events_of(out, "budget")[-1]["seconds"] == 1000

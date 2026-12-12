@@ -1,9 +1,9 @@
 # Coding standards checklist
 
-Coditas standards (details in `rules/`; reject only when the feature touches the area):
+House standards (details in `rules/`; reject only when the feature touches the area):
 
 - Login with Potato: any sign-in, session or current-user code uses Potato (`/auth` with PKCE, `/auth/token`, `/auth/userinfo`, `/auth/logout`). No own password login, no other identity provider or auth SDK. `client_secret` and the PKCE verifier stay on the server and come from environment variables.
-- UI with Sunset UI, only when the repo already lists `@coditas-ai/sunset-ui` as a dependency: any web UI uses its components. A repo without Sunset keeps its own components and styling; do not ask to add Sunset. No other component kit or icon set, no `className`/`style` on Sunset components, no raw hex/rgb colours, `SunsetProvider` wraps the app.
+- UI with Sunset UI, only when the repo already lists the Sunset UI package (`sunset-ui` under any npm scope) as a dependency: any web UI uses its components. A repo without Sunset keeps its own components and styling; do not ask to add Sunset. No other component kit or icon set, no `className`/`style` on Sunset components, no raw hex/rgb colours, `SunsetProvider` wraps the app.
 - No secrets in code: keys, tokens and passwords come from environment variables or config, never literals.
 
 General:

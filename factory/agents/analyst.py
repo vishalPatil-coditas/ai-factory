@@ -11,6 +11,7 @@ from pathlib import Path, PurePosixPath
 
 from factory import prompts
 from factory.llm import LLMClient
+from factory.standards import find_sunset_package
 from factory.stacks import (
     StackProfile,
     count_test_decls,
@@ -179,6 +180,7 @@ def _read_text(path: Path) -> str | None:
 
 # A rule file that starts with this line applies only to a repo whose dependency files name NAME (run 20261211-222201:
 # the Sunset UI rules sent a repo without Sunset to a private package registry and broke its build).
+_SUNSET_PACKAGE_PLACEHOLDER = "{{SUNSET_PACKAGE}}"  # in a rules file: the Sunset UI package name the repo uses
 _ONLY_IF_USES = re.compile(r"^\s*<!--\s*factory:\s*only-if-repo-uses\s+(\S+)\s*-->", re.IGNORECASE)
 
 
@@ -209,7 +211,8 @@ def collect_rules(repo: Path, rules_dir: Path | None) -> str:
         if condition and not _repo_uses(Path(repo), files, condition.group(1)):
             continue  # the rule is about a library this repo does not use
         kept.append((rel, text))
-    blocks = kept
+    package = find_sunset_package(Path(repo)) or "sunset-ui"
+    blocks = [(rel, text.replace(_SUNSET_PACKAGE_PLACEHOLDER, package)) for rel, text in kept]
     seen: set[str] = set()
     for pattern in RULES_PATTERNS:
         regex = _glob_regex(pattern)

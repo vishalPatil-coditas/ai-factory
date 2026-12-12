@@ -1,4 +1,4 @@
-/* Coditas Factory control screen. Plain JS, no build step. Talks only to this server's /api routes.
+/* AI Factory control screen. Plain JS, no build step. Talks only to this server's /api routes.
    Text from the server is always put in the page with textContent / text nodes, never as markup. */
 "use strict";
 
@@ -590,7 +590,7 @@ function viewRun(id) {
     chipSlot.replaceChildren(chip(label, kind));
     const elapsed = liveElapsed();
     elapsedEl.textContent = elapsed === null ? "-" : fmtDur(elapsed);
-    // the run logs its own deadline (run_budget_s, or stop_at when that is sooner); older runs fall back to the default
+    // the run logs its own deadline (from run_budget_s); older runs fall back to the default
     const left = run && run.verdict ? null
       : run && typeof run.deadline_ts === "number" ? run.deadline_ts - Date.now() / 1000
       : elapsed === null ? null : RUN_BUDGET_S - elapsed;

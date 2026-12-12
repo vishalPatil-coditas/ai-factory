@@ -21,7 +21,7 @@ from factory.agents.manager import feature_request
 from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber
 from factory.coders import get_coder
 from factory.coders.base import CoderAdapter
-from factory.config import Settings, seconds_until_stop
+from factory.config import Settings
 from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.floor import start_floor
@@ -181,7 +181,7 @@ def run_problem(
 ) -> RunOutcome:
     """`overrides` are the CLI flags already applied to `settings`; they are saved so `resume_run` re-applies them."""
     problem_path = Path(problem_path)
-    budget_s = _budget_s(settings)  # a stop_at already past fails here, before any run directory exists
+    budget_s = _budget_s(settings)
     if llm is None or coder is None:
         preflight(settings)  # fail fast, before any run directory exists
     try:
@@ -263,18 +263,12 @@ def resume_run(
 
 
 def _budget_s(settings: Settings) -> float:
-    """Seconds this run (or resume) may work: `run_budget_s`, cut to the time left before `stop_at` when it is set."""
-    left = seconds_until_stop(settings.stop_at)
-    if left is None:
-        return settings.run_budget_s
-    if left < 120:
-        raise FactoryError(f"stop_at {settings.stop_at} is less than 2 minutes away or has passed: "
-                           f"set a later time, or set stop_at = \"\" in factory.toml")
-    return min(settings.run_budget_s, left)
+    """Seconds this run (or resume) may work: `run_budget_s`."""
+    return settings.run_budget_s
 
 
 def _log_budget(log: RunLog, settings: Settings, budget_s: float) -> None:
-    log.log(AGENT, "budget", seconds=round(budget_s), run_budget_s=settings.run_budget_s, stop_at=settings.stop_at,
+    log.log(AGENT, "budget", seconds=round(budget_s), run_budget_s=settings.run_budget_s,
             deadline_ts=time.time() + budget_s)
 
 
@@ -1111,7 +1105,7 @@ def _secrets_section(events: list[dict]) -> list[str]:
 
 def _standards_section(events: list[dict]) -> list[str]:
     found = [e for e in events if e.get("kind") == "standards_found"]
-    lines = ["## Coditas standards", "", f"Standards fixes: {len(found)}", ""]
+    lines = ["## House standards", "", f"Standards fixes: {len(found)}", ""]
     for e in found:
         lines += [f"- {e.get('feature', '?')}: {hit}" for hit in e.get("hits") or []]
     return [*lines, *([""] if found else [])]
@@ -1138,7 +1132,7 @@ def _guardrails_section(g: dict) -> list[str]:
         ("Destructive operations", d["blocked"], 0,
          f"{d['commands_refused']} command(s) refused" + (f"; last: {', '.join(d['hits'][-3:])}" if d["hits"] else "")),
         ("Secrets", g["secrets"]["blocked"], 0, ""),
-        ("Coditas standards", g["standards"]["blocked"], g["standards"]["waived"], ""),
+        ("House standards", g["standards"]["blocked"], g["standards"]["waived"], ""),
         ("Security scan", sec["blocked"], sec["waived"],
          f"{sec['advisory']} advisory" + (f"; skipped: {', '.join(sec['skipped'])}" if sec["skipped"] else "")),
         ("Protected test files", t["protected_files"], 0, ""),

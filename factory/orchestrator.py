@@ -52,6 +52,7 @@ from factory.stacks import (
     is_artifact,
     is_protected_path,
 )
+from factory.standards import find_sunset_package
 from factory.standards import format_hits as format_standards
 from factory.standards import scan as scan_standards
 from factory.supersede import reassess_regressions
@@ -376,13 +377,17 @@ def _check_new_tests(r: TestResult, baseline: TestResult, files: list[str], prof
     return _Check(not wrong, new_ids, wrong, _wrong_reason_feedback(wrong, profile) if wrong else "")
 
 
-SUNSET_DOCS = Path("node_modules") / "@coditas-ai" / "sunset-ui" / "agents" / "components"
 SUNSET_DOCS_MAX = 5
+
+
+def sunset_docs_dir(name: str) -> Path:
+    """Where the Sunset UI package `name` ships its component docs: node_modules/<name>/agents/components."""
+    return Path("node_modules", *name.split("/"), "agents", "components")
 
 
 def _without_sunset_docs(read_files: list[Path]) -> list[Path]:
     """The Coder's read-only files minus component docs a previous feature added."""
-    return [p for p in read_files if SUNSET_DOCS.as_posix() not in Path(p).as_posix()]
+    return [p for p in read_files if "/sunset-ui/agents/components" not in Path(p).as_posix()]
 
 
 def _coder_tests(repo: Path, visible: list[Path], holdout: list[str]) -> list[Path]:
@@ -418,9 +423,10 @@ def drop_test_files(plan: Plan, profile: StackProfile) -> list[str]:
 
 def sunset_docs(repo: Path, plan: Plan) -> list[Path]:
     """Sunset component docs (installed with the package) whose component the plan mentions, at most 5."""
-    folder = repo / SUNSET_DOCS
-    if not folder.is_dir():
+    name = find_sunset_package(repo)
+    if name is None or not (repo / sunset_docs_dir(name)).is_dir():
         return []
+    folder = repo / sunset_docs_dir(name)
     text = "\n".join([plan.summary, *plan.acceptance_criteria, *plan.test_plan,
                       *(f"{t.description} {' '.join(t.files)}" for t in plan.tasks)])
     found: list[tuple[int, int, Path]] = []
@@ -967,9 +973,9 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 if waived:
                     log("standards_waived", loop=loop, hits=[f"{h.path}:{h.line} ({h.rule})" for h in waived])
                     standards_waived.update(f"{h.path} ({h.rule})" for h in waived)
-                    waiver_note = ("\n\n## Coditas standards hits waived by the factory\n"
+                    waiver_note = ("\n\n## House standards hits waived by the factory\n"
                                    "The automatic standards check flagged these twice and the Coder kept them; judge "
-                                   "whether they really break rules/coditas-potato.md or rules/coditas-sunset-ui.md "
+                                   "whether they really break the Potato or Sunset UI rules in the rules folder "
                                    "(require a change only if they do): " + "; ".join(sorted(standards_waived)))
                 security_feedback = security.check(repo, checkpoint_sha, loop) if security else None
                 if security_feedback:  # same shape again: never committed, the Coder hears what to fix
