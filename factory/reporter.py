@@ -18,7 +18,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from factory.config import load_settings
-from factory.events import RunLog
+from factory.events import QUIET_KINDS, RunLog
 from factory.fsutil import write_atomic
 from factory.guards import REFUSED
 from factory.status_push import push_status
@@ -278,7 +278,7 @@ def delivery_lines(info: dict) -> list[str]:
 def build_status(events: list[dict], now: datetime, commits: int | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     prices = prices_per_mtok or {}
-    events = [e for e in events if e.get("kind") not in ("status_push", "floor_push")]  # exports are not progress
+    events = [e for e in events if e.get("kind") not in QUIET_KINDS]  # exports are not progress
     llm_calls = [e for e in events if e.get("kind") == "llm_call"]
     tokens = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) for e in llm_calls)
     cost = sum(((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)) * prices.get(e.get("alias"), 0.0)
@@ -376,7 +376,9 @@ def _duration(seconds: float) -> str:
 
 
 def write_status(run_dir: Path, runs_root: Path, team: str = "promptstorm", export_path: Path | None = None,
-                 prices_per_mtok: dict[str, float] | None = None) -> dict:
+                 prices_per_mtok: dict[str, float] | None = None, log: RunLog | None = None) -> dict:
+    """Rewrite status.json and status.md (run dir and runs root, plus the export). With `log`, each write is logged
+    as a `status_write` event: the trail's activity on the control screen, never counted as progress."""
     run_dir = Path(run_dir)
     runs_root = Path(runs_root)
     events = RunLog(run_dir / "events.jsonl").read()
@@ -390,19 +392,28 @@ def write_status(run_dir: Path, runs_root: Path, team: str = "promptstorm", expo
     write_atomic(run_dir / "status.json", text)
     runs_root.mkdir(parents=True, exist_ok=True)
     write_atomic(runs_root / "latest-status.json", text)
+    files = ["status.json"]
     try:  # the slide-20 text is best effort: it never stops status.json
         md = render_status_md(status, TEMPLATE_PATH.read_text(encoding="utf-8"), team,
                               now.astimezone().strftime("%H:%M"))
         write_atomic(run_dir / "status.md", md)
         write_atomic(runs_root / "latest-status.md", md)
+        files.append("status.md")
         if export_path:
             try:
                 Path(export_path).parent.mkdir(parents=True, exist_ok=True)
                 write_atomic(Path(export_path), md)
+                files.append(Path(export_path).name)
             except OSError as exc:
                 print(f"status export failed: {exc}", file=sys.stderr)
     except Exception as exc:
         print(f"status.md failed: {type(exc).__name__}: {exc}", file=sys.stderr)
+    if log is not None:
+        try:  # the trail's activity line; it never costs the write
+            log.log("reporter", "status_write", files=files, features_done=status.get("features_done"),
+                    tests=f"{status.get('tests_passed') or 0} of {status.get('tests_total') or 0}")
+        except Exception:
+            pass
     return status
 
 
@@ -486,7 +497,7 @@ def main(argv: list[str] | None = None) -> int:
     log = RunLog(args.run_dir / "events.jsonl")
     while True:
         try:
-            status = write_status(args.run_dir, runs_root, args.team, args.export, prices)
+            status = write_status(args.run_dir, runs_root, args.team, args.export, prices, log)
         except Exception:  # e.g. a transient file lock; try again next interval
             status = None
         if status is not None and status["verdict"] is not None:

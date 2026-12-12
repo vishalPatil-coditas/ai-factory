@@ -158,6 +158,21 @@ def test_write_status_writes_run_and_latest_files(tmp_path):
     assert json.loads((tmp_path / "runs" / "latest-status.json").read_text(encoding="utf-8"))["run_id"] == "r1"
 
 
+def test_write_status_logs_each_write_as_trail_activity(tmp_path):
+    from factory.events import RunLog
+
+    run_dir = tmp_path / "runs" / "r1"
+    run_dir.mkdir(parents=True)
+    (run_dir / "events.jsonl").write_text(json.dumps(ev("run_start", run_id="r1")) + "\n", encoding="utf-8")
+    log = RunLog(run_dir / "events.jsonl")
+    write_status(run_dir, tmp_path / "runs", log=log)
+    writes = [e for e in log.read() if e["kind"] == "status_write"]
+    assert len(writes) == 1 and writes[0]["agent"] == "reporter"
+    assert writes[0]["files"] == ["status.json", "status.md"]
+    # the trail's own line is not progress: the next status still reports the run's last real event
+    assert write_status(run_dir, tmp_path / "runs")["last_event"]["kind"] == "run_start"
+
+
 def test_reporter_main_exits_when_run_ended(tmp_path):
     from factory.reporter import main
 

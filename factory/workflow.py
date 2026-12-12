@@ -2,13 +2,15 @@
 
 The stages follow the run diagram: problem -> intake -> analyst -> manager, then for each feature planner -> test
 writer -> coder -> verifier (red: revert and retry; green: hold-out check -> scans + review -> green commit), delivery
-after each feature, the trail beside it, and the ship steps at the end. Everything is derived from events.jsonl and
+after each feature, the trail beside it (a background stage: it never holds the run's progress), and the ship steps at
+the end. Everything is derived from events.jsonl and
 status.json; nothing here writes.
 """
 
 import math
 from collections import Counter
 
+from factory.events import QUIET_KINDS
 from factory.reporter import delivery_info, guardrails, usage_by_agent
 
 STATUSES = ("idle", "pending", "running", "completed", "failed")
@@ -18,9 +20,11 @@ TEXT_LIMIT = 300
 HEARTBEAT_STALE_S = 120
 LLM_WINDOW_S = 300
 CALL_ACTIVE_S = 15
+TRAIL_ACTIVE_S = 8  # the trail blinks this long after each write or push
 
 # The stage table: the single place to add a stage. `slot` is (row, col) in the diagram's grid; `kinds` and `agents`
 # say which events belong to the stage (a kind wins over an agent, so orchestrator events land on the right stage).
+# A `background` stage runs beside the pipeline: its events never make it the running stage.
 STAGES: list[dict] = [
     {"id": "problem", "label": "Problem + repo", "sub": "pasted on the screen", "group": None, "slot": (0, 0),
      "kinds": ("run_start", "run_resume", "budget", "budget_exceeded"), "agents": ()},
@@ -53,7 +57,8 @@ STAGES: list[dict] = [
     {"id": "delivery", "label": "Delivery", "sub": "branch in your repo", "group": None, "slot": (3, 1),
      "kinds": ("delivery", "push"), "agents": ()},
     {"id": "trail", "label": "Trail", "sub": "status.md every 3 min, report.md + ledger", "group": None,
-     "slot": (3, 2.5), "side": True, "kinds": ("status_push", "floor_push", "reporter_error", "run_end"), "agents": ("reporter",)},
+     "slot": (3, 2.5), "side": True, "background": True, "kinds": (*QUIET_KINDS, "reporter_error"),
+     "agents": ("reporter",)},
     {"id": "build_check", "label": "Build check", "sub": "repo's own build", "group": "ship", "slot": (4, 0),
      "kinds": ("build_check", "build_found"), "agents": ()},
     {"id": "pr", "label": "Pull request", "sub": "summary + ledger", "group": "ship", "slot": (4, 1),
@@ -105,6 +110,7 @@ _KIND_TO_STAGE = {k: s["id"] for s in STAGES for k in s["kinds"]}
 _AGENT_TO_STAGE = {a: s["id"] for s in STAGES for a in s["agents"]}
 _STAGE = {s["id"]: s for s in STAGES}
 _ORDER = [s["id"] for s in STAGES]
+_BACKGROUND = {s["id"] for s in STAGES if s.get("background")}
 
 
 def _trim(value, limit: int = TEXT_LIMIT):
@@ -248,8 +254,8 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
         if sid and in_scope(i, sid):
             owned[sid].append(i)
 
-    # the running node: the stage of the last placed event, while the run goes
-    last_idx = next((i for i in range(len(events) - 1, -1, -1) if stages[i]), None)
+    # the running node: the stage of the last placed event, while the run goes; a background stage never is
+    last_idx = next((i for i in range(len(events) - 1, -1, -1) if stages[i] and stages[i] not in _BACKGROUND), None)
     current = stages[last_idx] if (running_run and last_idx is not None) else None
     if current and not in_scope(last_idx, current):
         current = None  # the run is busy in another feature than the one on screen
@@ -267,7 +273,7 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
         """Index of the last placed event before `idx` (in `scope_feature` when given): who held the work."""
         for j in range(idx - 1, -1, -1):
             sid = stages[j]
-            if sid and sid != "trail" and events[j].get("kind") not in FEATURE_KINDS \
+            if sid and sid not in _BACKGROUND and events[j].get("kind") not in FEATURE_KINDS \
                     and (scope_feature is None or feats[j] == scope_feature):
                 return j
         return None
@@ -284,10 +290,9 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
             failed.setdefault(sid, []).append(_error_text(e))
         elif kind == "run_end" and e is run_end and e.get("error"):
             j = owner_at(i, None)
-            sid = stages[j] if j is not None else "trail"
-            if j is not None and not in_scope(j, sid):
-                sid = "trail"  # it failed inside a feature other than the one on screen
-            failed.setdefault(sid, []).append(_error_text(e))
+            sid = stages[j] if j is not None else "problem"
+            if j is None or in_scope(j, sid):  # failed inside a feature not on screen: the Errors tile counts it
+                failed.setdefault(sid, []).append(_error_text(e))
         elif kind == "ship_error":
             sid = owner_before(i, None) or "build_check"
             failed.setdefault(sid, []).append(_error_text(e))
@@ -327,15 +332,17 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
             state = "pending"
         else:
             state = "idle"
+        if nid in _BACKGROUND:
+            state = _background_state(mine, now, running_run)
         if nid == "pr" and mine and all(e.get("skipped") for e in mine if e.get("kind") == "pr") \
                 and any(e.get("kind") == "pr" for e in mine):
             state = "idle"
         ts = [e["ts"] for e in mine if isinstance(e.get("ts"), (int, float))]
         started_ts, ended_ts = (min(ts), max(ts)) if ts else (None, None)
-        if state == "running" and started_ts is not None:
+        if state == "running" and started_ts is not None and nid not in _BACKGROUND:
             ended_ts = None
         duration = None
-        if started_ts is not None:
+        if started_ts is not None and nid not in _BACKGROUND:  # a background stage has no span, only its last send
             duration = round(((now if ended_ts is None else ended_ts) - started_ts), 1)
 
         calls = llm_by_stage.get(nid, [])
@@ -369,7 +376,7 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
 
         node = {"id": nid, "label": stage["label"], "sub": stage.get("sub") or "", "group": group,
                 "slot": list(stage["slot"]) if stage.get("slot") else None, "optional": bool(stage.get("optional")),
-                "side": bool(stage.get("side")), "status": state, "started_ts": started_ts, "ended_ts": ended_ts,
+                "side": bool(stage.get("side")), "background": nid in _BACKGROUND, "status": state, "started_ts": started_ts, "ended_ts": ended_ts,
                 "duration_s": duration, "metrics": metrics, "inputs": inputs, "outputs": outputs,
                 "errors": errors[-ERROR_LIMIT:], "logs": [_log_line(e) for e in mine[-LOG_LIMIT:]],
                 "deps": {"upstream": upstream, "downstream": downstream, "services": services}}
@@ -377,6 +384,9 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
             node["attempts"] = len(reverts) + 1
         if node["optional"] and state == "idle" and (run_end is not None or not running_run):
             node["note"] = "not ticked"
+        if nid in _BACKGROUND:
+            node["last_sent_ts"] = ended_ts
+            node["note"] = _ago("sent", ended_ts, now) if ended_ts is not None else "no writes yet"
         nodes.append(node)
 
     by_id = {n["id"]: n for n in nodes}
@@ -386,6 +396,8 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
         is_active = False
         if kind == "back":
             is_active = retrying and current in ("coder", "verifier")
+        elif t in _BACKGROUND:
+            is_active = by_id[t]["status"] == "running"  # a pulse along the side line while a write goes out
         elif current and t == current and kind != "side":
             is_active = True
         edges.append({"id": f"{s}->{t}", "source": s, "target": t, "kind": kind, "label": label,
@@ -423,6 +435,28 @@ def aggregate(statuses) -> str:
         if s in seen:
             return s
     return "idle"
+
+
+def _background_state(mine: list[dict], now: float, running_run: bool) -> str:
+    """A background stage blinks only just after a write or push went out; a failed last send shows red."""
+    if not mine:
+        return "idle"
+    last = mine[-1]
+    if _is_bad(last):
+        return "failed"
+    ts = last.get("ts")
+    if running_run and isinstance(ts, (int, float)) and now - ts <= TRAIL_ACTIVE_S:
+        return "running"
+    return "idle"
+
+
+def _ago(verb: str, ts: float, now: float) -> str:
+    s = max(0, round(now - ts))
+    if s < 60:
+        return f"{verb} {s}s ago"
+    if s < 3600:
+        return f"{verb} {s // 60}m ago"
+    return f"{verb} {s // 3600}h ago"
 
 
 def _workspace_metrics(nid: str, mine: list[dict]) -> dict:
@@ -490,6 +524,10 @@ def _specialise(nid, mine, inputs, outputs, metrics, status, delivery, guards, f
     elif nid == "trail":
         outputs.update({"verdict": status.get("verdict"), "delivery_branch": status.get("delivery_branch"),
                         "files": "status.md, report.md"})
+        sends = [e for e in mine if e.get("kind") in QUIET_KINDS]
+        metrics.update({"writes": sum(e.get("kind") == "status_write" for e in sends),
+                        "pushes": sum(e.get("kind") != "status_write" for e in sends),
+                        "failed_sends": sum(_is_bad(e) for e in sends)})
     key = {"build_check": "build", "pr": "pr", "ci_checks": "checks", "merge": "merge", "deploy": "deploy"}.get(nid)
     if key and delivery.get(key):
         outputs.clear()
@@ -523,7 +561,8 @@ def _run_metrics(events, status, run_end, now, usage) -> dict:
 
 
 def _run_health(events, running_run, now) -> dict:
-    last_ts = next((e.get("ts") for e in reversed(events) if isinstance(e.get("ts"), (int, float))), None)
+    last_ts = next((e.get("ts") for e in reversed(events) if isinstance(e.get("ts"), (int, float))
+                    and e.get("kind") not in QUIET_KINDS), None)  # the trail's own lines are not progress
     recent = [e for e in events if e.get("kind") == "llm_call" and isinstance(e.get("ts"), (int, float))
               and e["ts"] >= now - LLM_WINDOW_S]
     failed = sum(1 for e in recent if e.get("ok") is False)

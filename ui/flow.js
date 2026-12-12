@@ -208,7 +208,7 @@
     }
 
     structureKey() {
-      return JSON.stringify([this.graph.nodes.map((n) => [n.id, n.group, n.slot, n.label, n.sub, n.optional]),
+      return JSON.stringify([this.graph.nodes.map((n) => [n.id, n.group, n.slot, n.label, n.sub, n.optional, n.background]),
         this.graph.edges.map((e) => [e.id, e.kind, e.label]), this.graph.groups.map((g) => g.id),
         [...this.collapsed].sort()]);
     }
@@ -421,9 +421,9 @@
           if (t) t.textContent = clip(n.sub, 70);
         }
         const st = STATUS_TEXT[n.status] ? n.status : "idle";
-        el.g.setAttribute("class", "flow-node status-" + st + (n.optional ? " optional" : "") +
+        el.g.setAttribute("class", "flow-node status-" + st + (n.optional ? " optional" : "") + (n.background ? " background" : "") +
           (n.summaryOf ? " summary" : "") + (id === this.selected ? " selected" : ""));
-        el.g.setAttribute("aria-label", n.label + ", " + STATUS_TEXT[st] + (n.note ? ", " + n.note : "") +
+        el.g.setAttribute("aria-label", n.label + (n.background ? ", background" : "") + ", " + STATUS_TEXT[st] + (n.note ? ", " + n.note : "") +
           (n.summaryOf ? ", collapsed group, press Enter to expand" : ""));
         el.corner.textContent = n.note ? n.note : fmtSecs(n.duration_s);
         el.badge.textContent = n.attempts && n.attempts > 1 ? "×" + n.attempts : "";
