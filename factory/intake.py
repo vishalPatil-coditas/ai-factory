@@ -153,3 +153,25 @@ def deliver_branch(run_repo: Path, pristine: Path, branch: str) -> None:
 
 def push_branch(run_repo: Path, url: str, branch: str) -> None:
     _git(run_repo, "push", url, f"+HEAD:refs/heads/{branch}", env=_NO_PROMPT)
+
+
+def push_target(run_repo: Path, url: str, target: str) -> tuple[bool, str, str]:
+    """Fast-forward refs/heads/<target> on `url` to the run copy's HEAD, never forced. Returns (ok, reason, the
+    target's sha before). Not pushed when the target moved since the run started (its tip is not in the run's
+    history): a force push could drop someone's commit, and a merge would be a commit the factory did not test."""
+    try:
+        _git(run_repo, "fetch", url, f"refs/heads/{target}", env=_NO_PROMPT)
+        remote = _git(run_repo, "rev-parse", "FETCH_HEAD").strip()
+    except FactoryError as exc:
+        return False, redact_url(f"cannot fetch {target}: {exc}")[:500], ""
+    try:
+        _git(run_repo, "merge-base", "--is-ancestor", remote, "HEAD")
+    except FactoryError:
+        return False, f"{target} moved since the run started ({remote[:7]} is not in the run's history)", remote
+    if remote == _git(run_repo, "rev-parse", "HEAD").strip():
+        return True, f"{target} already at this commit", remote
+    try:
+        _git(run_repo, "push", url, f"HEAD:refs/heads/{target}", env=_NO_PROMPT)
+    except FactoryError as exc:
+        return False, redact_url(f"push failed: {exc}")[:500], remote
+    return True, "", remote

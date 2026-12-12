@@ -161,7 +161,8 @@ function viewNew() {
     placeholder: "optional, e.g. npm test" });
   const coder = h("select", { id: "f-coder", name: "coder" },
     h("option", { value: "", text: "default" }), CODERS.map((c) => h("option", { value: c, text: c })));
-  const team = h("input", { id: "f-team", type: "text", name: "team", autocomplete: "off", placeholder: "Team name (optional)" });
+  const team = h("input", { id: "f-team", type: "text", name: "team", autocomplete: "off", value: "promptstorm",
+    placeholder: "promptstorm" });
   const push = h("input", { id: "f-push", type: "checkbox", name: "push" });
   const merge = h("input", { id: "f-merge", type: "checkbox", name: "merge", disabled: true });
   const deploy = h("input", { id: "f-deploy", type: "checkbox", name: "deploy", disabled: true });

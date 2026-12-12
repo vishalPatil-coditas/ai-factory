@@ -50,6 +50,7 @@ STATIC = {
     "/flow.js": ("flow.js", "text/javascript; charset=utf-8"),
     "/flow.css": ("flow.css", "text/css; charset=utf-8"),
     "/logo.png": ("logo.png", "image/png"),
+    "/promptstorm-logo.png": ("promptstorm-logo.png", "image/png"),
 }
 
 

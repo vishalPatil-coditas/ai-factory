@@ -1,4 +1,4 @@
-"""Command line entry point: `factory setup`, `proxy`, `run`, `resume`, `eval`, `ui`."""
+"""Command line entry point: `factory setup`, `proxy`, `run`, `resume`, `eval`, `ui`, `floor-mock`."""
 
 import argparse
 import os
@@ -14,6 +14,7 @@ from urllib.parse import urlparse
 
 from factory.coders.base import child_env
 from factory.config import load_settings
+from factory.envfile import parse_env_file
 from factory.errors import FactoryError
 from factory.intake import is_url, redact_url
 from factory.runner import apply_overrides, resume_run, run_problem
@@ -25,21 +26,6 @@ from factory.workspace import _git
 ROOT = Path(__file__).resolve().parent.parent
 TINYDB_URL = "https://github.com/msiemens/tinydb"
 TINYDB_TAG = "v4.9.0"
-
-
-def parse_env_file(path: Path) -> dict[str, str]:
-    """Parse simple KEY=VALUE lines; blank lines and # comments are skipped; a UTF-8 BOM is tolerated."""
-    values: dict[str, str] = {}
-    for line in path.read_text(encoding="utf-8-sig").splitlines():
-        line = line.strip()
-        if not line or line.startswith("#") or "=" not in line:
-            continue
-        key, _, value = line.partition("=")
-        value = value.strip()
-        if len(value) >= 2 and value[0] == value[-1] and value[0] in "\"'":
-            value = value[1:-1]
-        values[key.strip()] = value
-    return values
 
 
 def find_litellm() -> str | None:
@@ -144,24 +130,23 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     env_file = ROOT / ".env"
     if not env_file.exists():
         print(
-            f"{env_file} not found. Copy .env.example to .env and set GROQ_API_KEY and OPENROUTER_API_KEY.",
+            f"{env_file} not found. Copy .env.example to .env and set AIFWD_API_KEY and OPENROUTER_API_KEY.",
             file=sys.stderr,
         )
         return 1
     values = parse_env_file(env_file)
-    groq_key = values.get("GROQ_API_KEY")
-    if not groq_key:
-        print("GROQ_API_KEY is missing or empty in .env", file=sys.stderr)
+    aifwd_key = values.get("AIFWD_API_KEY")
+    if not aifwd_key:
+        print("AIFWD_API_KEY is missing or empty in .env", file=sys.stderr)
         return 1
     # UTF-8 mode: the litellm startup banner has non-cp1252 characters (crashes on Windows when output is redirected).
-    env = {**os.environ, "GROQ_API_KEY": groq_key, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
+    env = {**os.environ, "AIFWD_API_KEY": aifwd_key, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     openrouter_key = values.get("OPENROUTER_API_KEY")
     if openrouter_key:
         env["OPENROUTER_API_KEY"] = openrouter_key
     else:
         print(
-            "warning: OPENROUTER_API_KEY is missing or empty in .env; the coder alias will fail "
-            "(and fall back to Groq)",
+            "warning: OPENROUTER_API_KEY is missing or empty in .env; the OpenRouter Muse fallback will fail",
             file=sys.stderr,
         )
     try:
@@ -196,6 +181,13 @@ def _print_outcome(outcome) -> int:
     if outcome.verdict == "no_progress":
         print("warning: no_progress: the coder made no verified progress; nothing was delivered", file=sys.stderr)
         return 2
+    if outcome.verdict == "already_satisfied":
+        print("note: already_satisfied: the code already does what the problem asks; nothing was changed")
+        return 0
+    if outcome.verdict == "needs_input":
+        print("warning: needs_input: the run stopped for an answer it did not get (the problem does not match the "
+              "code, or the database did not start); see the report",
+              file=sys.stderr)
     return 0 if outcome.verdict in ("full_green", "partial") else 1
 
 
@@ -226,6 +218,8 @@ def cmd_run(args: argparse.Namespace) -> int:
         overrides["push"] = True
     if args.merge:
         overrides["merge"] = True
+    if getattr(args, "push_main", False):
+        overrides.update(push=True, push_target="main")
     if args.deploy:
         overrides["deploy"] = True
     if args.no_questions:
@@ -233,6 +227,10 @@ def cmd_run(args: argparse.Namespace) -> int:
     if args.team:
         overrides["team_name"] = args.team
     apply_overrides(settings, overrides)
+    if settings.merge and settings.push_target == "main":
+        print("error: --merge is for the PR flow; with push_target = main the run pushes to main itself",
+              file=sys.stderr)
+        return 2
     if settings.merge and not settings.push:
         print("error: --merge needs --push (the PR to merge only exists once the branch is pushed)", file=sys.stderr)
         return 2
@@ -314,6 +312,12 @@ def main(argv: list[str] | None = None) -> int:
             signal.signal(signal.SIGTERM, previous)
 
 
+def cmd_floor_mock(args) -> int:
+    from factory.floor_mock import parse_tokens, serve
+
+    return serve(args.host, args.port, parse_tokens(args.token))
+
+
 def _main(argv: list[str] | None) -> int:
     parser = argparse.ArgumentParser(prog="factory")
     sub = parser.add_subparsers(dest="command", required=True)
@@ -328,6 +332,8 @@ def _main(argv: list[str] | None) -> int:
     run.add_argument("--test-cmd", help='test command, e.g. "npm test"; use {junit} for the JUnit report path')
     run.add_argument("--coder", choices=["openhands", "aider"], help="override the coder for this run")
     run.add_argument("--push", action="store_true", help="push factory/<run_id> to the repo URL after each feature")
+    run.add_argument("--push-main", action="store_true",
+                     help="push factory/<run_id>, then fast-forward main to the last green commit (no PR, no merge)")
     run.add_argument("--merge", action="store_true",
                      help="merge the PR when every gate and the repo's checks pass; needs --push")
     run.add_argument("--deploy", action="store_true",
@@ -350,6 +356,12 @@ def _main(argv: list[str] | None) -> int:
     ui.add_argument("--host", default="127.0.0.1", help="interface to bind; use 0.0.0.0 to show it on another laptop")
     ui.add_argument("--port", type=int, default=8765)
     ui.set_defaults(func=cmd_ui)
+    fm = sub.add_parser("floor-mock", help="run a local Factory Floor receiver with a live page (default :8787)")
+    fm.add_argument("--host", default="127.0.0.1", help="interface to bind; 0.0.0.0 to reach it from another laptop")
+    fm.add_argument("--port", type=int, default=8787)
+    fm.add_argument("--token", action="append", metavar="[TEAM=]TOKEN",
+                    help="accepted token, repeatable; a bare token is team promptstorm (default: dev-token)")
+    fm.set_defaults(func=cmd_floor_mock)
     args = parser.parse_args(argv)
     return args.func(args)
 

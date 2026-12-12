@@ -146,8 +146,8 @@ def human_input_line(info: dict) -> str:
     return f"Human input: {text}"
 
 
-_DELIVERY_KINDS = ("build_check", "pr", "pr_review", "pr_checks", "merge", "deploy")
-_DELIVERY_KEYS = ("build", "pr", "pr_review", "checks", "merge", "deploy")
+_DELIVERY_KINDS = ("build_check", "pr", "pr_review", "pr_checks", "merge", "deploy", "push_main")
+_DELIVERY_KEYS = ("build", "pr", "pr_review", "checks", "merge", "deploy", "push_main")
 _META_FIELDS = ("ts", "agent", "kind", "feature")
 
 
@@ -267,13 +267,18 @@ def delivery_lines(info: dict) -> list[str]:
         lines.append(f"Deploy: success {deploy.get('url') or ''}".rstrip())
     else:
         lines.append(f"Deploy: failed: {_reasons(deploy)}")
+    main = info.get("push_main")
+    if main:  # push_target = "main": the PR lines above are "none" / "off"
+        target = main.get("target") or "main"
+        lines.append(f"Main: pushed {str(main.get('sha') or '')[:7]} to {target}" if main.get("ok")
+                     else f"Main: not pushed to {target}: {_reasons(main)}")
     return lines
 
 
 def build_status(events: list[dict], now: datetime, commits: int | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     prices = prices_per_mtok or {}
-    events = [e for e in events if e.get("kind") != "status_push"]  # the export's own log lines are not progress
+    events = [e for e in events if e.get("kind") not in ("status_push", "floor_push")]  # exports are not progress
     llm_calls = [e for e in events if e.get("kind") == "llm_call"]
     tokens = sum((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0) for e in llm_calls)
     cost = sum(((e.get("prompt_tokens") or 0) + (e.get("completion_tokens") or 0)) * prices.get(e.get("alias"), 0.0)
@@ -370,7 +375,7 @@ def _duration(seconds: float) -> str:
     return f"{seconds // 60}m {seconds % 60}s" if seconds >= 60 else f"{seconds}s"
 
 
-def write_status(run_dir: Path, runs_root: Path, team: str = "ai-factory", export_path: Path | None = None,
+def write_status(run_dir: Path, runs_root: Path, team: str = "promptstorm", export_path: Path | None = None,
                  prices_per_mtok: dict[str, float] | None = None) -> dict:
     run_dir = Path(run_dir)
     runs_root = Path(runs_root)
@@ -469,7 +474,7 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("run_dir", type=Path)
     parser.add_argument("--interval", type=float, default=60)
     parser.add_argument("--runs-root", type=Path, default=None)
-    parser.add_argument("--team", default="ai-factory")
+    parser.add_argument("--team", default="promptstorm")
     parser.add_argument("--export", type=Path, default=None)
     args = parser.parse_args(argv)
     runs_root = args.runs_root or args.run_dir.parent

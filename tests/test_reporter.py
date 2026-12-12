@@ -472,7 +472,7 @@ def test_delivery_info_takes_the_last_event_of_each_step_without_bookkeeping_fie
         ev("push", dt=8, ok=True),
     ]
     info = delivery_info(events)
-    assert set(info) == {"build", "pr", "pr_review", "checks", "merge", "deploy"}
+    assert set(info) == {"build", "pr", "pr_review", "checks", "merge", "deploy", "push_main"}
     assert info["build"] == {"status": "passed", "cmd": ["npm", "run", "build"], "tail": ""}
     assert info["pr"]["number"] == 12 and "ts" not in info["pr"] and "kind" not in info["pr"]
     assert info["checks"]["failed"] == ["ci"] and info["merge"]["blocked"] == ["the build check failed"]
@@ -480,7 +480,7 @@ def test_delivery_info_takes_the_last_event_of_each_step_without_bookkeeping_fie
 
 def test_delivery_info_is_empty_for_a_run_that_delivered_nothing():
     info = delivery_info([ev("run_start", run_id="r1")])
-    assert all(v is None for v in info.values()) and len(info) == 6
+    assert all(v is None for v in info.values()) and len(info) == 7
     assert delivery_lines(info) == [
         "Build: not run", "PR: none", "Review comment: not posted", "Checks: not checked", "Merge: off", "Deploy: off"]
 

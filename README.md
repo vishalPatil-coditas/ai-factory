@@ -26,7 +26,7 @@ Everything except the Verifier (reporter, reviewer, push, delivery, secrets tool
 ## Prerequisites
 
 - [uv](https://docs.astral.sh/uv/), git, Python 3.12 (`uv python install 3.12`).
-- Free-model API keys for the proxy (the trial used Groq and OpenRouter; see `.env.example`).
+- The Team AIFWD model token (`AIFWD_API_KEY`) and an OpenRouter key for the fallback (`OPENROUTER_API_KEY`), both in `.env`; see `.env.example`.
 - The toolchain of the language you will build in (for example Node for TypeScript, a JDK and Maven for Java). The factory installs the project's dependencies but not the language itself.
 
 ## Setup (once per machine)
@@ -80,6 +80,7 @@ uv run factory run --problem FILE [--repo URL_OR_PATH] [--ref REF] [--stack NAME
 uv run factory resume RUN_ID
 uv run factory change RUN_ID FILE
 uv run factory eval [--only STEM ...]
+uv run factory floor-mock [--port 8787] [--host 127.0.0.1] [--token [TEAM=]TOKEN ...]
 ```
 
 | Command or flag | What it does |
@@ -94,11 +95,43 @@ uv run factory eval [--only STEM ...]
 | `--no-questions` | Do not wait for answers; use the Manager's assumptions. |
 | `--team` | Team name in the status report (default: `team_name` in `factory.toml`). |
 | `change` | Sends a change request (a text or markdown file) to a run. The run plans it between features and builds it as extra features on the same branch; a stopped run picks it up on `resume`. The run page has the same thing as the **Change request** box. |
+| `floor-mock` | Runs a local stand-in for the buildathon's Factory Floor server, with a live page at `http://127.0.0.1:8787/`. See [Factory Floor](#factory-floor-live-screen). |
 | `eval` | Runs the requests in `evals/requests/` and scores them with the hidden tests. Stems: `01-pluck`, `02-between-query`, `03-search-limit`, `04-read-only`, `05-multi-feature`, `11-ts-shipping`, `12-ts-cart-merge`. |
 
 `--coder`, `--stack`, `--test-cmd`, `--push`, `--merge`, `--deploy`, `--no-questions` and `--team` apply to that run only; `factory.toml` is not changed.
 
 Exit codes of `run` and `resume`: `0` for `full_green` or `partial`, `2` for `no_progress` (nothing was delivered), `1` for anything else, `130` when you press Ctrl+C (the run stays resumable).
+
+## Factory Floor (live screen)
+
+During the buildathon every run reports itself to the organisers' Factory Floor screen, following their reporting guide:
+- a `pipeline` message with the factory's stages at the start (the labels of the stage table in `factory/workflow.py`: Problem + repo, Intake + stack, Analyst, Manager, Planner, Test Writer, Coder, Verifier, ...);
+- a `heartbeat` every `floor_interval_s` (60 s in `factory.toml`) with the stage, status, task progress, last test run, active agents, human interventions, links and token use per model;
+- a `stage_change` straight away (within about 5 s) when the stage or the status changes;
+- `human_intervention` when a person answers questions, sends a change request or resumes, and `artifact` for the pull request and the deploy;
+- the compulsory `done` when the run finishes, with any verdict. A run stopped by Ctrl+C or an error sends a last heartbeat with `status: blocked` instead, and `resume` picks reporting up again.
+
+The status is one of the guide's four: `waiting_on_human` while the run waits for answers, `blocked` after an error, `done` at the end, and `working` otherwise.
+
+**Configuration** lives in `.env` (see `.env.example`), so the address and token can change on the day without touching code:
+
+```
+FACTORY_FLOOR_URL=https://factory-floor.therixai.com/v1/events
+FACTORY_FLOOR_TOKEN=<your factory floor token>
+FACTORY_FLOOR_TEAM=promptstorm
+```
+
+That is the competition endpoint; every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>` and carries `"team": "promptstorm"` in its body. The team id is always sent in lower case; without `FACTORY_FLOOR_TEAM` it is `team_name` from `factory.toml`, lowered. The token is the team's secret: keep it in `.env` only, never in a commit.
+
+An empty URL turns reporting off. The environment wins over `.env`. Reporting runs on a background thread in the run process, so it keeps going while an agent works. It never stops a run: each send times out after 5 s, it stays under 20 messages a minute (the server allows 30), and every attempt is a `floor_push` event in `events.jsonl` with the HTTP status. The token is never logged.
+
+**Try it locally:**
+
+1. `uv run factory floor-mock` (accepts the token `dev-token` for team `promptstorm`; add `--token alpha=t1 --token beta=t2` for more teams).
+2. Open `http://127.0.0.1:8787/`.
+3. Put the two lines it prints into `.env` (in place of the competition values) and start a run.
+
+The page shows each team's tile: the stage strip with the current stage, status, the `now` line, progress, tests, agents, interventions, usage per model, a LIVE badge once there is a deploy link, STALLED after 3 minutes of silence, and the finish place after `done`. Below the tiles is every message received, with its answer code (202, 400 with the problems, 401, 429) and its body.
 
 ## Where the results end up
 
@@ -132,14 +165,14 @@ The runs folder is `../factory-runs` next to this repo (override with the enviro
 
 ## Models (`litellm.yaml`, proxy key `sk-factory-local`)
 
-Agents never call a provider directly; they use four aliases through the proxy. On Saturday, edit `litellm.yaml` to point them at the organisers' free models. Do not add aliases. The file also has two fallback routes (`coder-fallback`, `openrouter-fallback`) and a `router_settings.fallbacks` block that send failed requests to Groq and OpenRouter. When you switch, edit or delete those too, so that every route uses only the organisers' endpoint.
+Agents never call a provider directly; they use four aliases through the proxy. All four point at the organisers' (Team AIFWD) OpenAI-compatible endpoint. When it fails or rate-limits, LiteLLM falls back to OpenRouter's free Muse Ember 1.1 (`openrouter-fallback`, key `OPENROUTER_API_KEY`). Free endpoints log inputs: never run a proprietary repository through them. Do not add aliases.
 
-| Alias | Used by | Trial model |
+| Alias | Used by | Model |
 |---|---|---|
-| `coder` | Coder | OpenRouter paid `deepseek/deepseek-v4.1-flash-1017`, fallback OpenRouter `nvidia/nemotron-3-ultra-550b-a55b:free`, then Groq `gpt-oss-120b` |
-| `planner` | Manager, planner, test writer, stack setup, change impact | OpenRouter DeepSeek V4.1 Flash 1017, fallback Nemotron, then Groq `gpt-oss-120b` |
-| `reviewer` | Reviewer | OpenRouter DeepSeek V4.1 Flash 1017, fallback Nemotron, then Groq `gpt-oss-120b` |
-| `cheap` | Analyst summary, PR "What changed and why" | OpenRouter DeepSeek V4.1 Flash 1017, fallback Nemotron, then Groq `gpt-oss-120b` |
+| `coder` | Coder | Team AIFWD `qwen3-coder-next` (`https://tokens.therixai.com/v1`), fallback OpenRouter `meta/muse-ember-1.1:free` |
+| `planner` | Manager, planner, test writer, stack setup, change impact | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |
+| `reviewer` | Reviewer | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |
+| `cheap` | Analyst summary, PR "What changed and why" | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |
 
 ## Settings
 
@@ -147,7 +180,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `team_name` | `ai-factory` | Name in the status report |
+| `team_name` | `promptstorm` | Name in the status report and on the Factory Floor mock |
 | `run_budget_s` | 10800 | Longest a run or a resume may work, wall clock (3 h) |
 | `feature_budget_s` | 2400 | One feature |
 | `status_interval_s` | 180 | How often `status.md` is rewritten |
