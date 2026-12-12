@@ -36,8 +36,8 @@ app_url = "http://localhost:5173"
 # The run's trail committed into the repo: factory-logs/<run id>/, FACTORY.md, a README section
 trail = true
 # New GitHub issues (opened after the run started) become change requests; issues_watch_s keeps the run waiting for
-# more after the last feature (main is pushed first when push_target = "main")
-issues = true
+# more after the last feature (main is pushed first when push_target = "main"). Off: the run builds only what it is given.
+issues = false
 issues_watch_s = 0
 team_name = "promptstorm"
 lint_cmd = []

@@ -18,7 +18,7 @@ This page covers the factory itself. Each run also commits its own `FACTORY.md` 
 | 8 | Reviewer | Model | Approves, or sends back required changes |
 | 9 | Delivery | Code | Green commit, branch updated, trail written; optional push, pull request, merge and deploy; a browser click-through at the end |
 
-Stations 4 to 8 repeat for each feature, on top of the last green commit, for up to 5 fix loops. A feature that cannot go green is reset and the next one starts. Failed or partial features get one retry at the end if time is left. Change requests (the run page, `factory change`, or new GitHub issues) are planned into the same run and branch between features.
+Stations 4 to 8 repeat for each feature, on top of the last green commit, for up to 5 fix loops. A feature that cannot go green is reset and the next one starts. Failed or partial features get one retry at the end if time is left. Change requests (the run page or `factory change`) are planned into the same run and branch between features.
 
 Every model call goes through one LiteLLM proxy and one of four aliases: `planner`, `reviewer`, `cheap`, `coder`. The shipped [litellm.yaml](litellm.yaml) maps all four to the open-weight `qwen3-coder-next`, with a free OpenRouter model as a fallback. The factory rewrites `status.md` every 3 minutes and reports to the Factory Floor every minute.
 
