@@ -1,35 +1,43 @@
 model_list:
   # Routing is per agent: each agent asks for one alias (planner = Manager, Planner, Test Writer, stack setup,
   # change impact; reviewer = Reviewer; cheap = Analyst, PR summary; coder = Aider).
-  # Buildathon day (12 Dec): every alias uses the organisers' (Team AIFWD) model, qwen3-coder-next, through their
-  # OpenAI-compatible endpoint: its URL is AIFWD_API_BASE and its key AIFWD_API_KEY, both in .env.
+  # Buildathon day (12 Dec, paid OpenRouter credit, key OPENROUTER_API_KEY in .env):
+  #   planner, cheap, coder = DeepSeek V4.1 Flash 1017 (open weights; ~285 tok/s, ~1 s to first token, $0.15/$0.60)
+  #   reviewer             = Kimi K3.1 Pro (strongest open-weights model; ~93 tok/s, writes little)
+  # provider.sort = price: OpenRouter tries the cheapest hosts first, then falls back to the others. Without it,
+  # Kimi calls landed on $2/$10 hosts instead of the $0.25/$8.10 ones.
   - model_name: planner
     litellm_params:
-      model: openai/qwen3-coder-next
-      api_base: os.environ/AIFWD_API_BASE
-      api_key: os.environ/AIFWD_API_KEY
+      model: openrouter/deepseek/deepseek-v4.1-flash-1017
+      api_key: os.environ/OPENROUTER_API_KEY
+      extra_body: {provider: {sort: price}}
   - model_name: reviewer
     litellm_params:
-      model: openai/qwen3-coder-next
-      api_base: os.environ/AIFWD_API_BASE
-      api_key: os.environ/AIFWD_API_KEY
+      model: openrouter/moonshotai/kimi-k3.1-pro
+      api_key: os.environ/OPENROUTER_API_KEY
+      extra_body: {provider: {sort: price}}
   - model_name: cheap
     litellm_params:
-      model: openai/qwen3-coder-next
-      api_base: os.environ/AIFWD_API_BASE
-      api_key: os.environ/AIFWD_API_KEY
+      model: openrouter/deepseek/deepseek-v4.1-flash-1017
+      api_key: os.environ/OPENROUTER_API_KEY
+      extra_body: {provider: {sort: price}}
   - model_name: coder
     litellm_params:
-      model: openai/qwen3-coder-next
-      api_base: os.environ/AIFWD_API_BASE
-      api_key: os.environ/AIFWD_API_KEY
-  # Fallback alias (used only through router_settings.fallbacks below): OpenRouter's free Muse Ember 1.1, a different
-  # provider, for when the AIFWD endpoint fails or rate-limits. Key: OPENROUTER_API_KEY in .env.
-  # Free endpoints log inputs: never run a proprietary repository through them.
+      model: openrouter/deepseek/deepseek-v4.1-flash-1017
+      api_key: os.environ/OPENROUTER_API_KEY
+      extra_body: {provider: {sort: price}}
+  # Fallback aliases (used only through router_settings.fallbacks below), in order:
+  # 1. OpenRouter's free Muse Ember 1.1. Free endpoints log inputs: never run a proprietary repository through them.
+  # 2. The organisers' (Team AIFWD) qwen3-coder-next, a different provider: URL AIFWD_API_BASE, key AIFWD_API_KEY.
   - model_name: openrouter-fallback
     litellm_params:
       model: openrouter/meta/muse-ember-1.1:free
       api_key: os.environ/OPENROUTER_API_KEY
+  - model_name: aifwd-fallback
+    litellm_params:
+      model: openai/qwen3-coder-next
+      api_base: os.environ/AIFWD_API_BASE
+      api_key: os.environ/AIFWD_API_KEY
 
 litellm_settings:
   num_retries: 5
@@ -43,11 +51,12 @@ router_settings:
   model_group_retry_policy:
     coder: {RateLimitErrorRetries: 1, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
     openrouter-fallback: {RateLimitErrorRetries: 0, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
+    aifwd-fallback: {RateLimitErrorRetries: 1, BadRequestErrorRetries: 0, TimeoutErrorRetries: 0}
   fallbacks:
-    - coder: ["openrouter-fallback"]
-    - planner: ["openrouter-fallback"]
-    - reviewer: ["openrouter-fallback"]
-    - cheap: ["openrouter-fallback"]
+    - coder: ["openrouter-fallback", "aifwd-fallback"]
+    - planner: ["openrouter-fallback", "aifwd-fallback"]
+    - reviewer: ["openrouter-fallback", "aifwd-fallback"]
+    - cheap: ["openrouter-fallback", "aifwd-fallback"]
 
 general_settings:
   master_key: sk-factory-local

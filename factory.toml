@@ -51,3 +51,12 @@ floor_interval_s = 60
 # status_url = "https://example.org/api/status"
 # status_headers = { Authorization = "Bearer ${STATUS_TOKEN}" }
 # status_fields = { team = "team", done = "features_done", stage = "station", cost = "cost_usd", tests = "{tests_passed} of {tests_total}" }
+
+# USD per 1M tokens per alias (one blended in+out rate, from the token mix of the 12 Dec runs):
+# planner/cheap/coder = DeepSeek V4.1 Flash ($0.15 in / $0.60 out), reviewer = Kimi K3.1 Pro ($0.25 / $8.10).
+# Fallbacks (free Muse Ember, organisers' Qwen) cost nothing and are left out.
+[prices_per_mtok]
+planner = 0.33
+cheap = 0.41
+coder = 0.17
+reviewer = 1.4
