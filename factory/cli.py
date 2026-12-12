@@ -352,7 +352,7 @@ def _main(argv: list[str] | None) -> int:
     fm.add_argument("--host", default="127.0.0.1", help="interface to bind; 0.0.0.0 to reach it from another laptop")
     fm.add_argument("--port", type=int, default=8787)
     fm.add_argument("--token", action="append", metavar="[TEAM=]TOKEN",
-                    help="accepted token, repeatable; a bare token is team PromptStorm (default: dev-token)")
+                    help="accepted token, repeatable; a bare token is team promptstorm (default: dev-token)")
     fm.set_defaults(func=cmd_floor_mock)
     args = parser.parse_args(argv)
     return args.func(args)
