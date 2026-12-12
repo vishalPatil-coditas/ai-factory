@@ -32,12 +32,12 @@ def _package_json(repo: Path, **fields) -> None:
 
 def test_builtin_keys_and_detect_order():
     assert set(BUILTIN) == {
-        "pnpm-vitest", "python-pytest", "node-jest", "node-vitest", "java-maven", "java-gradle", "go", "dotnet",
+        "pnpm-vitest", "python-pytest", "node-jest", "node-vitest", "node-test", "java-maven", "java-gradle", "go", "dotnet",
         "rust-cargo", "ruby-rspec",
     }
     assert DETECT_ORDER == [
-        "pnpm-vitest", "node-vitest", "node-jest", "java-maven", "java-gradle", "go", "dotnet", "rust-cargo", "ruby-rspec",
-        "python-pytest",
+        "pnpm-vitest", "node-vitest", "node-jest", "node-test", "java-maven", "java-gradle", "go", "dotnet", "rust-cargo",
+        "ruby-rspec", "python-pytest",
     ]
     assert all(name == profile.name for name, profile in BUILTIN.items())
 

@@ -439,7 +439,8 @@ def test_generic_still_accepts_a_missing_feature(detail):
 
 def test_profiles_without_wrong_reason_are_unchanged():
     from factory.verifier import failed_for_right_reason
-    assert all(p.wrong_reason == [] for p in BUILTIN.values())
+    # node-test alone rejects test files that cannot load (tests/test_node_test.py)
+    assert all(p.wrong_reason == [] for name, p in BUILTIN.items() if name != "node-test")
     assert failed_for_right_reason("ReferenceError: require is not defined in ES module scope",
                                    BUILTIN["node-jest"]) == failed_for_right_reason(
         "ReferenceError: x is not defined", BUILTIN["node-jest"])
