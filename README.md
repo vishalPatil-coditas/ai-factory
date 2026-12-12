@@ -116,9 +116,11 @@ The status is one of the guide's four: `waiting_on_human` while the run waits fo
 **Configuration** lives in `.env` (see `.env.example`), so the address and token can change on the day without touching code:
 
 ```
-FACTORY_FLOOR_URL=http://SERVER:8787/v1/events
-FACTORY_FLOOR_TOKEN=ft_...
+FACTORY_FLOOR_URL=https://factory-floor.therixai.com/v1/events
+FACTORY_FLOOR_TOKEN=<your factory floor token>
 ```
+
+That is the competition endpoint; every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>`. The token is the team's secret: keep it in `.env` only, never in a commit.
 
 An empty URL turns reporting off. The environment wins over `.env`. Reporting runs on a background thread in the run process, so it keeps going while an agent works. It never stops a run: each send times out after 5 s, it stays under 20 messages a minute (the server allows 30), and every attempt is a `floor_push` event in `events.jsonl` with the HTTP status. The token is never logged.
 
@@ -126,7 +128,7 @@ An empty URL turns reporting off. The environment wins over `.env`. Reporting ru
 
 1. `uv run factory floor-mock` (accepts the token `dev-token` for team `PromptStorm`; add `--token alpha=t1 --token beta=t2` for more teams).
 2. Open `http://127.0.0.1:8787/`.
-3. Put the two lines it prints into `.env` and start a run.
+3. Put the two lines it prints into `.env` (in place of the competition values) and start a run.
 
 The page shows each team's tile: the stage strip with the current stage, status, the `now` line, progress, tests, agents, interventions, usage per model, a LIVE badge once there is a deploy link, STALLED after 3 minutes of silence, and the finish place after `done`. Below the tiles is every message received, with its answer code (202, 400 with the problems, 401, 429) and its body.
 
