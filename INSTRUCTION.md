@@ -9,7 +9,7 @@ You give the factory two things: a **problem statement** (a markdown file or pas
 - [uv](https://docs.astral.sh/uv/) and git. Python 3.12 is installed by uv in the next step.
 - The toolchain of the language you will build in (for example Node for TypeScript, a JDK and Maven for Java). The factory installs the project's dependencies, not the language.
 - API keys for the models. The factory never calls a provider directly. Every agent asks the LiteLLM proxy for one of four aliases: `planner`, `reviewer`, `cheap`, `coder`. `litellm.yaml` maps each alias to a real model. Edit that file to use other models, but keep the four alias names.
-- `.env` holds the keys. Copy `.env.example` to `.env` and fill it in. The shipped `litellm.yaml` reads `OPENROUTER_API_KEY` and `GROQ_API_KEY`. `uv run factory proxy` refuses to start if `GROQ_API_KEY` is empty. If you use other providers, edit `litellm.yaml` and start LiteLLM by hand with your keys exported (see section 8).
+- `.env` holds the keys. Copy `.env.example` to `.env` and fill it in. The shipped `litellm.yaml` reads `AIFWD_API_BASE` and `AIFWD_API_KEY` (the model endpoint) and `OPENROUTER_API_KEY` (the fallback). `uv run factory proxy` refuses to start if `AIFWD_API_BASE` or `AIFWD_API_KEY` is empty, and warns if `OPENROUTER_API_KEY` is. If you use other providers, edit `litellm.yaml` and start LiteLLM by hand with your keys exported (see section 8).
 - Optional: the [GitHub CLI](https://cli.github.com), signed in with `gh auth login` (scopes `repo` and `workflow`). It is needed only to open a pull request, merge or deploy.
 - Optional: `semgrep`, `pip-audit` and `gitleaks`. If a scan tool is missing, the factory skips it and logs that.
 
@@ -97,7 +97,7 @@ The order is the same every time.
 | 1 | **Problem + repo** | The run starts and a budget is logged. |
 | 2 | **Intake + stack** | A git URL is cloned once into `workspace/` (a pristine copy that is never edited). The factory works on a separate copy in the run folder. It detects the language and test runner, installs dependencies and runs the existing tests once as a baseline. If it cannot find a test command it asks you (or ends `stack_unknown` when questions are off). |
 | 3 | **Analyst** | Reads the file tree, a symbol index and the rules files. Writes `CONTEXT.md` and `RULES.md`. |
-| 4 | **Manager** | Splits the problem into 1 to 8 ordered features. It may ask up to 5 questions (see below). Writes `features.json`. |
+| 4 | **Manager** | Splits the problem into 1 to 3 ordered features (`max_features` in `factory.toml`; 8 at most). It may ask up to 5 questions (see below). Writes `features.json`. |
 | 5 | **Planner** | A plan for the feature: acceptance criteria and up to 6 tasks. |
 | 6 | **Test Writer** | Writes tests before any code: visible tests, plus a hold-out file the Coder never sees. New tests must fail for the right reason. |
 | 7 | **Coder** | Aider changes the source only. It may not touch tests or test config. |
@@ -106,7 +106,7 @@ The order is the same every time.
 | 10 | **Scans and review** | Before each green commit: secrets scan, house standards scan and security gate. A hit is reverted and sent back to the Coder. Then the Reviewer checks the diff against `checklists/standards.md` and `rules/`. (A separate guard blocks destructive operations in added code before any test runs it.) |
 | 11 | **Green commit** | The feature is committed. The next feature builds on it. A failed feature is reset and the run moves on. |
 | 12 | **Delivery** | The branch `factory/<run id>` is updated after each finished feature. |
-| 13 | **Build check, Pull request, CI checks, Merge, Deploy** | At the end. The build check always runs. The pull request needs a push. Merge and deploy run only if you asked for them. |
+| 13 | **Build check, Pull request, CI checks, Merge, Deploy** | At the end. The build check runs when at least one feature is done or partial and `build_check` is on. The pull request needs a push. Merge and deploy run only if you asked for them. |
 
 Stages 5 to 12 repeat for each feature. After the last feature, failed or partial features get one retry if budget remains.
 
@@ -135,12 +135,12 @@ In PowerShell: `Get-Content ..\factory-runs\<run id>\events.jsonl -Wait`.
 
 ### Questions to you
 
-Only the Manager asks questions (and the stack step, for a test command). They are saved in `questions.json`. On the run page, type your answers and press **Send answers**. Only questions marked `blocking` pause the run, for at most 120 seconds (`question_timeout_s`). Others use the Manager's stated assumption at once. An unanswered question also falls back to its assumption. `answers-used.json` and the report say which answers were given and which were assumed. With `--no-questions` the run never waits.
+The Manager asks questions. The stack step also asks for a test command it cannot find, the database step asks to retry or continue when the database does not start, and the run asks once when the problem does not match the code. They are saved in `questions.json`. On the run page, type your answers and press **Send answers**. Only questions marked `blocking` pause the run, for at most 120 seconds (`question_timeout_s`). Others use the Manager's stated assumption at once. An unanswered question also falls back to its assumption. `answers-used.json` and the report say which answers were given and which were assumed. With `--no-questions` the run never waits.
 
 ## 5. Stop, resume, change requests
 
 - **Stop** on the run page asks you to confirm, then ends the run. Ctrl+C in a terminal does the same. The run stays resumable.
-- **Resume**, or the command below, continues from the last green commit. It keeps the run's overrides (`--push`, `--merge`, `--deploy`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`). It gets a fresh time budget, cut to the time left before `stop_at`.
+- **Resume**, or the command below, continues from the last green commit. It keeps the run's overrides (`--push`, `--merge`, `--deploy`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`). It gets a fresh time budget (`run_budget_s`).
 
   ```
   uv run factory resume <run id>
@@ -193,7 +193,7 @@ Settings live in `factory.toml`. An unknown key is an error. The rest are in [RE
 
 | Setting | Default | Meaning |
 |---|---|---|
-| `team_name` | `ai-factory` | Name in the status report |
+| `team_name` | `promptstorm` | Name in the status report |
 | `run_budget_s` | 10800 | Longest a run may work (3 hours) |
 | `feature_budget_s` | 2400 | Longest one feature may take |
 | `coder` | `aider` (shipped file) | `aider` or `openhands` |
@@ -212,7 +212,7 @@ Settings live in `factory.toml`. An unknown key is an error. The rest are in [RE
 | What you see | Do this |
 |---|---|
 | The proxy is not reachable | Start `uv run factory proxy` and leave it running. Check it with `curl http://127.0.0.1:4000/health/liveliness`. |
-| `factory proxy` says `GROQ_API_KEY is missing` | Fill it in `.env`, or start LiteLLM by hand with your keys exported: `set -a; source .env; set +a; litellm --config litellm.yaml --host 127.0.0.1 --port 4000`. |
+| `factory proxy` says `AIFWD_API_KEY` or `AIFWD_API_BASE` `is missing` | Fill it in `.env`, or start LiteLLM by hand with your keys exported: `set -a; source .env; set +a; litellm --config litellm.yaml --host 127.0.0.1 --port 4000`. |
 | `stuck on: waiting for answers` | Answer on the run page and press **Send answers**, or wait for the timeout. |
 | The screen asks for a test command, or the run ends `stack_unknown` | Give a command that runs the tests and writes JUnit XML, with `{junit}` where the path goes. With questions off, start a new run with `--stack` and/or `--test-cmd`. |
 | Wrong stack detected | Start a new run with `--stack <profile>`. |

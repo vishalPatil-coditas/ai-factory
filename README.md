@@ -17,11 +17,11 @@ Operating it on the day: read [docs/BUILD-GUIDE.md](docs/BUILD-GUIDE.md), sectio
    - **Verifier**: runs the test command and reads the **JUnit XML**. This is the only judge of green. No model decides pass or fail.
    - Hold-out tests run once the visible tests are green; the coder only gets the names of the ones that fail.
    - A **secrets scan** runs before every commit. A hit reverts the change. An optional **security gate** (semgrep on the added lines, pip-audit / npm audit on added dependencies) sends high-severity findings back to the Coder; missing tools are skipped and logged.
-   - **Reviewer**: checks the diff against `checklists/standards.md` and `rules/`. It can reject once per feature, then green work ships.
+   - **Reviewer**: checks the diff against `checklists/standards.md` and `rules/`. It can reject at most twice per feature (`reviewer_max_rejections`), then green work ships with the open points in the report.
 6. A feature that fails is reset to its last green commit and the next one continues. Failed or partial features get one retry at the end if budget remains.
 7. A **status report** (`status.md`, the shape on slide 20 of the organisers' deck) is rewritten every `status_interval_s` (default 180 s). Everything in it is computed from the run, never typed.
 
-Everything except the Verifier (reporter, reviewer, push, delivery, secrets tool, status export) is best-effort: if it fails, the failure is logged and the verdict does not change.
+The Verifier, the secrets scan and the Reviewer are gates. The other steps (reporter, push, delivery, status export, browser check) are best-effort: if one fails, the failure is logged and the verdict does not change. Two end-of-run checks do change it: a failed build check turns `full_green` into `partial`, and a change to the original repo makes the verdict `error`.
 
 ## Prerequisites
 
@@ -141,7 +141,7 @@ Three places, so that any way the organisers collect the code finds it:
 2. **A local branch `factory/<run id>`** in the pristine repo (the clone in `workspace/`, or the local path you gave). It is updated after each finished feature. The branch you have checked out and its files are never touched. Check it out with `git -C <repo> checkout factory/<run id>`.
 3. **Pushed** to branch `factory/<run id>` on the original URL, only if the repo was given as a URL and you passed `--push` or ticked the push box. With a local path, `--push` or the box pushes nothing. A failed push is logged and shown, never fatal.
 
-**Delivery after the push** (needs the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`, scopes `repo` and `workflow`). At the end of a run the factory builds the code once (the build check: `npm run build` or `tsc --noEmit`, `compileall` for Python, Gradle or Maven without tests; it never changes the verdict). When the repo is a GitHub URL and the push worked, it then opens a pull request from `factory/<run id>` with the run report as its body (a draft unless the verdict is `full_green` and the build passed), updates that pull request on a resume, and posts the factory's review (reviewer verdict, required changes, standards hits, build result) as a comment. **Merging is off by default.** With `--merge` it waits for the repo's checks and squash-merges only if the verdict is `full_green`, the Reviewer approved every feature, the build passed, and no secrets or waived standards hit was recorded; it never uses `--admin` or `--auto`, and a repo that requires a human approval is left for a person. With `--deploy` it then runs the repo's deploy workflow (`deploy_workflow` in `factory.toml`, else any active workflow with "deploy" in its name) and waits for it. Every step is shown in the report's *Delivery* section and on the run page; a failed step is logged, never fatal.
+**Delivery after the push** (needs the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`, scopes `repo` and `workflow`). At the end of a run the factory builds the code once (the build check: `npm run build` or `tsc --noEmit`, `compileall` for Python, Gradle or Maven without tests; a failed build turns `full_green` into `partial`). When the repo is a GitHub URL and the push worked, it then opens a pull request from `factory/<run id>` with the run report as its body (a draft unless the verdict is `full_green` and the build did not fail), updates that pull request on a resume, and posts the factory's review (reviewer verdict, required changes, standards hits, build result) as a comment. **Merging is off by default.** With `--merge` it waits for the repo's checks and squash-merges only if the verdict is `full_green`, the Reviewer approved every feature, the build did not fail, and no secrets or waived standards hit was recorded; it never uses `--admin` or `--auto`, and a repo that requires a human approval is left for a person. With `--deploy` it then runs the repo's deploy workflow (`deploy_workflow` in `factory.toml`, else any active workflow with "deploy" in its name) and waits for it. Every step is shown in the report's *Delivery* section and on the run page; a failed step is logged, never fatal.
 
 The runs folder is `../factory-runs` next to this repo (override with the environment variable `FACTORY_RUNS_ROOT`). A run folder holds:
 
@@ -188,7 +188,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `question_timeout_s` | 120 | How long to wait for answers |
 | `ask_questions` | true | false = never wait |
 | `push` | false | Push `factory/<run id>` to the repo URL |
-| `build_check` | true | Build the finished code once at the end (a failed build never changes the verdict) |
+| `build_check` | true | Build the finished code once at the end (a failed build turns `full_green` into `partial`) |
 | `pr` / `pr_review` | true / true | With push: open a pull request / post the factory's review comment on it |
 | `merge` / `deploy` | false / false | Merge the pull request when all gates and checks pass / run the deploy workflow after it (`--merge`, `--deploy`) |
 | `deploy_workflow` | empty | Workflow file or name to run for a deploy; empty = auto-detect |

@@ -53,7 +53,7 @@ class Settings(BaseModel):
     max_features: int = 8
     retry_failed_features: bool = True
     push: bool = False
-    build_check: bool = True  # build the finished code once at the end of a run (never changes the verdict)
+    build_check: bool = True  # build the finished code once at the end of a run (a failure turns full_green into partial)
     build_timeout_s: int = 600
     build_in_loop: bool = True  # also build every green loop of a feature; a failing build is reverted with its output
     pr: bool = True  # with push: open (or update) a pull request for the delivery branch
