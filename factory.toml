@@ -1,7 +1,7 @@
 # Factory settings. Relative paths resolve against this file's folder.
 runs_root = "../factory-runs"      # sibling of this repo; override with env FACTORY_RUNS_ROOT
 target_repo = "workspace/tinydb"
-proxy_url = "http://127.0.0.1:4000"
+proxy_url = "http://127.0.0.1:4100"
 proxy_key = "sk-factory-local"
 coder = "aider"              # "openhands" or "aider"
 fix_loop_cap = 5
