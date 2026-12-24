@@ -264,3 +264,12 @@ def test_a_dead_floor_never_changes_the_verdict(mini_repo, settings, problem, mo
     out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
     assert out.verdict == "full_green"
     assert any(e.get("ok") is False for e in events_of(out, "floor_push"))
+
+
+def test_a_decision_on_a_plan_is_a_human_intervention_and_a_timeout_is_not():
+    decided = {"ts": 1, "agent": "manager", "kind": "approval_done", "action": "approve", "by": "Asha", "note": ""}
+    timed_out = {**decided, "action": "none", "by": ""}
+    assert floor.interventions([decided, timed_out]) == 1
+    assert floor.intervention_event(decided, 1)["message"] == "a person approved the plan"
+    assert floor.intervention_event({**decided, "action": "change"}, 1)["message"] == \
+        "a person asked for changes to the plan"

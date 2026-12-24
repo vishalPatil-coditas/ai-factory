@@ -44,6 +44,11 @@ class Settings(BaseModel):
     checklist: Path = Path("checklists/standards.md")
     question_timeout_s: int = 120
     ask_questions: bool = True
+    # "required": the plan waits for a person before anything is built (factory/approval.py); nobody deciding in time
+    # stops the run as needs_input, and `factory resume` shows the plan again
+    approval: Literal["off", "required"] = "off"
+    approval_timeout_s: int = 1800
+    approval_max_rounds: int = 3  # plans shown per start or resume, the first one included
     status_export_path: Path | None = None
     team_name: str = "promptstorm"
     reviewer_max_rejections: int = 2  # at 1 the review points never reached the Coder (runs of 11 Dec)

@@ -10,6 +10,7 @@ Operating it on the day: read [docs/BUILD-GUIDE.md](docs/BUILD-GUIDE.md), sectio
 2. **Stack.** It detects the language and test runner from the repo (Python/pytest, Node/Jest or Vitest, Java Maven or Gradle, Go, .NET, Rust, Ruby/RSpec). Each stack is a profile in `factory/stacks.py`. If detection fails it asks for the test command on the screen; with questions off (`--no-questions`) it ends `stack_unknown` instead. Dependencies are installed and the existing tests run once as a baseline.
 3. **Analyst.** Reads the file tree, a symbol index and the rules files, and writes `CONTEXT.md`.
 4. **Manager.** Splits the problem into 1 to `max_features` ordered features (3 in `factory.toml`). Besides the Analyst's context it gets excerpts of the source the problem names (`factory/code_sources.py`: names such as `viewMode` for "view mode", found with `git grep`; logged as `manager_inputs`) and only the title and "Applies when" line of each house standard, and it is told to plan the smallest change. It may ask up to 5 questions; you answer them on the screen. Only `blocking` questions pause the run, for at most `question_timeout_s` (default 120 s); the others use the Manager's stated assumption straight away. A blocking question left unanswered also falls back to its assumption.
+   - **Plan approval** (off by default, ticked on the New run page): the run writes the plan to `spec.md` in the run folder and waits up to `approval_timeout_s` (30 minutes) for a person to approve it or ask for changes. Nothing is built before that. Asking for changes makes the Manager plan again, for at most `approval_max_rounds` plans. If nobody decides, the run stops as `needs_input`; approve the plan, then resume it. Plans of change requests sent later are approved the same way.
 5. **Per feature**, in order, each on top of the last green commit:
    - **Planner**: a plan of up to 6 tasks.
    - **Test writer**: tests the coder can see, plus a **hold-out** file of edge-case tests the coder never sees. Both are checked to fail for the right reason before any code is written.
@@ -56,17 +57,19 @@ Terminal 2, the control screen:
 uv run factory ui
 ```
 
-Open http://127.0.0.1:8765/. On **New run**: paste the problem statement (or load a `.md` file), enter the repo URL or local path, optionally a ref, stack and test command, then press **Start run**. The run page shows the status block, the features, the questions (type answers, press **Send answers**), a live event tail, and the buttons **Stop**, **Resume** and **Open report**. A run keeps going if you close the browser. Only one run at a time.
+Open http://127.0.0.1:8765/. On **New run**: paste the problem statement (or load a `.md` file), enter the repo URL or local path, optionally a ref, stack and test command, then press **Start run**. The run page shows the status block, the features, the plan waiting for approval (**Approve** or **Request changes**), the questions (type answers, press **Send answers**), a live event tail, and the buttons **Stop**, **Resume** and **Open report**. A run keeps going if you close the browser. Only one run at a time.
 
 The same thing from the command line:
 
 ```
 uv run factory run --problem problem.md --repo https://github.com/org/project.git
 uv run factory run --problem problem.md --repo ../some-local-repo --ref main --no-questions
+uv run factory run --problem problem.md --repo ../some-local-repo --approval
+uv run factory approve <run id>              # or: --change notes.md to ask for a different plan
 uv run factory resume <run id>
 ```
 
-`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. For a run started on the screen it is the start time plus a slug of the problem's first line, and it is shown at the top of the run page. `resume` continues a stopped run from its last green commit. It keeps that run's overrides (`--push`, `--merge`, `--deploy`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, and the matching fields on the New run page), which are saved in `state.json` and re-applied. It gets a fresh `run_budget_s`. A run that stopped before the Manager produced its features cannot be resumed; start a new run.
+`<run id>` is the run folder name under the runs folder (for example `20261212-143015-problem`); `run` prints it. For a run started on the screen it is the start time plus a slug of the problem's first line, and it is shown at the top of the run page. `resume` continues a stopped run from its last green commit. It keeps that run's overrides (`--push`, `--merge`, `--deploy`, `--team`, `--coder`, `--stack`, `--test-cmd`, `--no-questions`, `--approval`, and the matching fields on the New run page), which are saved in `state.json` and re-applied. It gets a fresh `run_budget_s`. A run that stopped before the Manager produced its features cannot be resumed; start a new run.
 
 ## Commands
 
@@ -76,9 +79,10 @@ uv run factory proxy
 uv run factory ui [--port 8765] [--host 127.0.0.1]
 uv run factory run --problem FILE [--repo URL_OR_PATH] [--ref REF] [--stack NAME]
                    [--test-cmd "CMD"] [--coder openhands|aider] [--push]
-                   [--merge] [--deploy] [--no-questions] [--run-id NAME] [--team NAME]
+                   [--merge] [--deploy] [--no-questions] [--approval [required|off]] [--run-id NAME] [--team NAME]
 uv run factory resume RUN_ID
 uv run factory change RUN_ID FILE
+uv run factory approve RUN_ID [--change FILE] [--by NAME]
 uv run factory eval [--only STEM ...]
 uv run factory floor-mock [--port 8787] [--host 127.0.0.1] [--token [TEAM=]TOKEN ...]
 ```
@@ -93,12 +97,14 @@ uv run factory floor-mock [--port 8787] [--host 127.0.0.1] [--token [TEAM=]TOKEN
 | `--merge` | Squash-merge the pull request when every gate and the repo's checks pass (off by default). Needs `--push`. |
 | `--deploy` | Run the repo's deploy workflow after the merge (off by default). Needs `--merge`. |
 | `--no-questions` | Do not wait for answers; use the Manager's assumptions. |
+| `--approval` | Wait for a person to approve the plan before anything is built; `--approval off` switches it off for this run when `factory.toml` asks for it. It cannot be used with `--no-questions`. |
 | `--team` | Team name in the status report (default: `team_name` in `factory.toml`). |
 | `change` | Sends a change request (a text or markdown file) to a run. The run plans it between features and builds it as extra features on the same branch; a stopped run picks it up on `resume`. The run page has the same thing as the **Change request** box. |
+| `approve` | Approves the plan a run is waiting on. With `--change FILE` it asks for a different plan instead. `--by` records a name; nothing checks it. A run that already stopped goes on with `resume`. |
 | `floor-mock` | Runs a local stand-in for the buildathon's Factory Floor server, with a live page at `http://127.0.0.1:8787/`. See [Factory Floor](#factory-floor-live-screen). |
 | `eval` | Runs the requests in `evals/requests/` and scores them with the hidden tests. Stems: `01-pluck`, `02-between-query`, `03-search-limit`, `04-read-only`, `05-multi-feature`, `11-ts-shipping`, `12-ts-cart-merge`. |
 
-`--coder`, `--stack`, `--test-cmd`, `--push`, `--merge`, `--deploy`, `--no-questions` and `--team` apply to that run only; `factory.toml` is not changed.
+`--coder`, `--stack`, `--test-cmd`, `--push`, `--merge`, `--deploy`, `--no-questions`, `--approval` and `--team` apply to that run only; `factory.toml` is not changed.
 
 Exit codes of `run` and `resume`: `0` for `full_green` or `partial`, `2` for `no_progress` (nothing was delivered), `1` for anything else, `130` when you press Ctrl+C (the run stays resumable).
 
@@ -156,6 +162,8 @@ The runs folder is `../factory-runs` next to this repo (override with the enviro
 | `CONTEXT.md` | the analyst's picture of the repo |
 | `RULES.md` | the rules text the agents got (from `rules/` and the repo) |
 | `questions.json`, `answers.json` | the Manager's questions and your answers |
+| `spec.md` | the plan a person is asked to approve, or approved (only with the approval step) |
+| `approval.json`, `approval-decision.json` | which plan is waiting, and the decision on it |
 | `answers-used.json` | which answers the features were built with, and which were assumed |
 | `impact.json`, `changes/*.impact.json` | whether the problem / a change request modifies tested behaviour, and the tests retired for it |
 | `pr-body.md` | the pull request description: summary, traceability ledger, gate results, report |
@@ -187,6 +195,9 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `status_export_path` | unset | Also copy the status here |
 | `question_timeout_s` | 120 | How long to wait for answers |
 | `ask_questions` | true | false = never wait |
+| `approval` | `off` | `required` = wait for a person to approve the plan before anything is built |
+| `approval_timeout_s` | 1800 | How long to wait for that; then the run stops and can be resumed |
+| `approval_max_rounds` | 3 | Plans shown for one problem before the run stops |
 | `push` | false | Push `factory/<run id>` to the repo URL |
 | `build_check` | true | Build the finished code once at the end (a failed build turns `full_green` into `partial`) |
 | `pr` / `pr_review` | true / true | With push: open a pull request / post the factory's review comment on it |

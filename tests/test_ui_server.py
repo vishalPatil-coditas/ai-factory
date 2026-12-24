@@ -657,3 +657,75 @@ def test_workflow_static_files_are_served(env):
     for path, ctype in (("/flow.js", "text/javascript"), ("/flow.css", "text/css")):
         resp = urllib.request.urlopen(env.base + path)
         assert resp.headers["Content-Type"].startswith(ctype)
+
+
+# ---- the approval step ----
+
+def waiting_plan(env, summary="Add a cart"):
+    from factory import approval
+    from factory.events import RunLog
+    from factory.schemas import ManagerPlan
+    from factory.spec import render_spec
+    d = env.settings.runs_root / "r1"
+    if not d.exists():
+        make_run(env.settings, "r1", {})
+    plan = ManagerPlan.model_validate({"summary": summary, "questions": [], "assumptions": [], "features": [
+        {"id": "f1", "title": "Cart", "description": "A cart", "acceptance_criteria": ["items are kept"]}]})
+    return d, approval.post_request(d, render_spec("r1", plan, {}, {}, ""), 1, RunLog(d / "events.jsonl"))
+
+
+def decide(env, **body):
+    return call_json(env.base, "/api/runs/r1/approval", "POST", body)
+
+
+def test_get_run_shows_the_plan_waiting_for_approval(env):
+    make_run(env.settings, "r1", {"approval": {"digest": "old"}})
+    assert call_json(env.base, "/api/runs/r1")[1]["approval"] is None  # what is on disk wins over an old snapshot
+    _, digest = waiting_plan(env)
+    shown = call_json(env.base, "/api/runs/r1")[1]["approval"]
+    assert shown["digest"] == digest and shown["state"] == "open" and shown["round"] == 1
+    assert "### f1: Cart" in shown["spec"] and shown["decision"] is None
+
+
+def test_post_approval_saves_the_decision(env):
+    d, digest = waiting_plan(env)
+    assert decide(env, digest=digest, action="approve", by="Asha") == (200, {"running": False})
+    saved = json.loads((d / "approval-decision.json").read_text(encoding="utf-8"))
+    assert (saved["digest"], saved["action"], saved["by"]) == (digest, "approve", "Asha")
+    assert call_json(env.base, "/api/runs/r1")[1]["approval"]["decision"]["action"] == "approve"
+
+
+def test_stale_approval_is_refused(env):
+    from factory import approval
+    d, old = waiting_plan(env)
+    _, new = waiting_plan(env, "Add a smaller cart")
+    code, data = decide(env, digest=old, action="approve")
+    assert code == 409 and "changed" in data["error"]
+    assert not (d / "approval-decision.json").exists()
+    assert decide(env, digest=new, action="approve")[0] == 200
+    approval.close_request(d, "approve")
+    assert decide(env, digest=new, action="approve")[0] == 409
+
+
+def test_bad_approval_bodies_are_refused(env):
+    _, digest = waiting_plan(env)
+    assert decide(env, digest=digest, action="change", note=" ")[0] == 400
+    assert decide(env, digest=digest, action="maybe")[0] == 400
+    assert decide(env, digest=digest)[0] == 400
+    assert decide(env, digest=5, action="approve")[0] == 400
+    assert decide(env, digest=digest, action="approve", extra="x")[0] == 400
+    assert call_json(env.base, "/api/runs/nope/approval", "POST", {"digest": digest, "action": "approve"})[0] == 404
+
+
+@pytest.mark.parametrize("value, flag", [(None, None), (True, "required"), (False, "off")])
+def test_start_passes_the_approval_choice(env, value, flag):
+    assert start(env, **({} if value is None else {"approval": value}))[0] == 201
+    argv = env.spawn.calls[0][0]
+    assert (argv[argv.index("--approval") + 1] if "--approval" in argv else None) == flag
+
+
+def test_start_refuses_approval_without_questions(env):
+    code, data = start(env, approval=True, no_questions=True)
+    assert code == 400 and "approval" in data["error"]
+    assert start(env, approval="yes")[0] == 400
+    assert start(env, approval=False, no_questions=True)[0] == 201

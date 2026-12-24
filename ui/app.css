@@ -162,6 +162,10 @@ input[type=file]::file-selector-button:hover { background: rgba(153, 0, 230, 0.0
 
 .status-block { margin: 0; padding: 16px 18px; background: var(--brand-grey-3); border-radius: 8px; border: 1px solid var(--brand-grey-2);
   font: 400 0.875rem/1.55 var(--font-mono); white-space: pre-wrap; overflow-wrap: anywhere; }
+.plan-card { margin-bottom: 20px; }
+.plan-card .q-head h2 { margin: 0; }
+.status-block.plan { max-height: 60vh; overflow: auto; }
+.plan-form { display: grid; gap: 12px; margin-top: 14px; }
 .feature-list { list-style: none; margin: 0; padding: 0; }
 .feature-list li { display: flex; align-items: center; gap: 12px; padding: 11px 0; border-bottom: 1px solid var(--brand-grey-2); }
 .feature-list li:last-child { border-bottom: none; }

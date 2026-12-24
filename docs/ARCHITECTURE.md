@@ -89,6 +89,7 @@ flowchart TD
 | Stack profiles and detection | `factory/stacks.py`, `factory/stack_setup.py` |
 | Repo intake and delivery | `factory/intake.py`, `factory/workspace.py` |
 | Questions | `factory/questions.py` |
+| Plan approval | `factory/approval.py`, `factory/spec.py` |
 | Secrets scan, security gate | `factory/secrets.py`, `factory/security.py` |
 | Superseded tests (change impact) | `factory/supersede.py`, `prompts/change_impact.md` |
 | Status POST, auto-tickets, ledger and PR description | `factory/status_push.py`, `factory/tickets.py`, `factory/ledger.py`, `prompts/pr_summary.md` |
@@ -224,6 +225,7 @@ The Jest profile installs `jest-junit` with `npm install --no-save`, so it never
 - **Retry pass.** After the last feature, each `failed` or `partial` feature gets one more attempt, with its earlier failure summary as feedback, if budget remains (`retry_failed_features`).
 - **Change requests** (`factory/changes.py`). A change sent while the run is going (the run page's Change request box, or `factory change <run id> <file>`) is saved as `changes/cr-<time>-<nn>.md` in the run folder. Before each feature, and once more after the last one, the run gives every new request to the Manager with the original problem and the features already planned; the features it returns are numbered after the existing ones, appended to the run and built in the same pass, on the same branch. Their questions are not asked (defaults are used). `<name>.plan.json` (or `<name>.error` when the Manager failed) marks a request as taken, so Resume rebuilds the change features from it and never plans a request twice. A change that replaces tested behaviour retires the tests it names first (section 4, *Superseded tests*); every other earlier test stays protected.
 - **Questions** (`factory/questions.py`). Only the Manager asks (and the stack resolver, for a test command). Questions are written to `questions.json`. Only `blocking` questions pause the run, for at most `question_timeout_s` (120 s). The run polls `answers.json` every 2 seconds. An unanswered question uses its default assumption, and `report.md` says which answers were assumed. With `--no-questions` the run never waits.
+- **Plan approval** (`factory/approval.py`, `factory/spec.py`). With `approval = "required"` the run stops between the Manager and the first feature. It writes the plan to `spec.md` (features, acceptance criteria, answers, assumptions, tests to retire), posts `approval.json` with the plan's digest, and polls `approval-decision.json` every 2 seconds for at most `approval_timeout_s`. A decision names the digest of the plan that was read, so an approval of an older plan never lets a newer one through. *Approve* builds the plan. *Request changes* gives the note to the Manager, which plans again, for at most `approval_max_rounds` plans. No decision ends the run `needs_input` with nothing built; `resume` shows the same plan again and uses a decision given in the meantime. The time spent waiting is added to the run's budget. A change request's plan goes through the same step; one that nobody approves is marked failed, the tests its impact check retired are put back, and it has to be sent again. Names on decisions are typed in and not checked. Decisions are kept in `state.json` and listed in the report.
 - **Budgets.** `run_budget_s` (10800) is the longest a run or a resume may work. The run's deadline is logged as a `budget` event (`deadline_ts`), which the control screen counts down. `feature_budget_s` (2400) is one feature. They are checked before each loop and between coder tasks. A coder call that has already started can finish first (up to `coder_timeout_s`, 300). A feature stops at whichever limit comes first.
 - **Process-tree kill** (`factory/proc.py`). Every long external command (coder, test run, install) goes through `run_with_timeout`. On timeout it kills the whole process tree: `taskkill /T /F` on Windows, `killpg` on macOS and Linux (the child is started in its own session). Without this, `npx` or `mvn` children keep running after the timeout. See "Running on a Mac" in the Saturday guide for what this does not cover.
 - **Pristine safety.** The cloned or given repo is never edited. At the end `snapshot` compares its HEAD and working tree with the start. A change makes the verdict `error` (`pristine_changed`).
@@ -296,7 +298,7 @@ Every field is computed from the event log and git, never typed by a person:
 - `tests`: passing of total from the latest whole-suite test run.
 - `commits`: commits in the run copy since the start (`git rev-list --count`).
 - `cost`: tokens priced with `prices_per_mtok`; see section 10.
-- `stuck on`: `waiting for answers (q1), 2m left`, `rate limited by the model provider` (a 429 in the last 5 minutes), `feature fN failed: ...` (in the last 10 minutes), `error: ...`, or `nothing`.
+- `stuck on`: `waiting for answers (q1), 2m left`, `waiting for approval of the plan, 10m left`, `rate limited by the model provider` (a 429 in the last 5 minutes), `feature fN failed: ...` (in the last 10 minutes), `error: ...`, or `nothing`.
 
 **Final report** (`report.md`, from `write_report` in `factory/runner.py`): verdict, delivery branch and checkout command, push failure if any, final commit, stack and test command, a table of features (status, attempts, new tests, hold-out, reviewer), warnings (done with no new tests, green but not approved by the reviewer, failed or partial reasons), the Planner's summaries, questions with answered or assumed, a Delivery section (build, PR, review comment, checks, merge, deploy), known-failing baseline tests, secrets findings, usage (tokens, calls, 429s, wall time) and test-quality notes.
 
@@ -304,7 +306,7 @@ Every field is computed from the event log and git, never typed by a person:
 
 `uv run factory ui` serves a local web page (`factory/ui_server.py`, static files in `ui/`). It uses the Python standard library only, with plain HTML, CSS and JavaScript, polling every 2 seconds. It loads no external files, so it works on event wifi.
 
-**What it shows.** *New run*: problem statement (typed, or loaded from a `.md` or `.txt` file), repo URL or path, ref, stack, test command, coder, a push box (off by default), "Merge when checks pass" (needs push) and "Deploy after merge" (needs merge) boxes, team name, a "skip questions" box. *Run page*: the status block as text, the feature list with a state per feature, the current station, tests passing, commits, tokens, elapsed time and budget left, the questions with an answer box each and the countdown, a live tail of events, the delivery branch with a copy button, the delivery lines (build, PR link, checks, merge, deploy), and the buttons **Stop** (asks to confirm), **Resume** and **Open report**. *Runs*: past runs, newest first.
+**What it shows.** *New run*: problem statement (typed, or loaded from a `.md` or `.txt` file), repo URL or path, ref, stack, test command, coder, a push box (off by default), "Merge when checks pass" (needs push) and "Deploy after merge" (needs merge) boxes, team name, a "skip questions" box, and "Approve the plan before building" (ticked by default, cleared by "skip questions"). *Run page*: the status block as text, the feature list with a state per feature, the current station, tests passing, commits, tokens, elapsed time and budget left, the plan waiting for approval with **Approve** and **Request changes**, the questions with an answer box each and the countdown, a live tail of events, the delivery branch with a copy button, the delivery lines (build, PR link, checks, merge, deploy), and the buttons **Stop** (asks to confirm), **Resume** and **Open report**. *Runs*: past runs, newest first.
 
 A run is a **separate process** (`python -m factory.cli run ...`). `<runs folder>/active.json` records its id and process id. So a run keeps going if the browser closes or the screen server is restarted. Only one run at a time (a second start gets HTTP 409).
 
@@ -315,10 +317,11 @@ A run is a **separate process** (`python -m factory.cli run ...`). `<runs folder
 | `GET /api/active` | The running job, or null |
 | `GET /api/runs` | List runs from the runs folder |
 | `POST /api/runs` | Start a run; 409 if one is active |
-| `GET /api/runs/<id>` | `status.json` plus questions and answers |
+| `GET /api/runs/<id>` | `status.json` plus questions, answers and the plan waiting for approval |
 | `GET /api/runs/<id>/events?after=<n>` | Event lines after `n`, 200 per page |
 | `GET /api/runs/<id>/status.md`, `/report.md` | Text |
 | `POST /api/runs/<id>/answers` | Save answers |
+| `POST /api/runs/<id>/approval` | Approve the plan or ask for changes; 409 if that plan is no longer the one waiting |
 | `POST /api/runs/<id>/stop` | Kill the run's process |
 | `POST /api/runs/<id>/resume` | Start `factory resume <id>` |
 | `GET /status.md`, `/status.json` | The newest status, for whoever collects it |
@@ -327,7 +330,7 @@ A run is a **separate process** (`python -m factory.cli run ...`). `<runs folder
 
 ## 10. Cost and time
 
-- **Time budgets.** `run_budget_s`, `feature_budget_s`, `coder_timeout_s`, `test_timeout_s`, `install_timeout_s` (900), `question_timeout_s`, all in `factory.toml`. Section 6 says how they are checked.
+- **Time budgets.** `run_budget_s`, `feature_budget_s`, `coder_timeout_s`, `test_timeout_s`, `install_timeout_s` (900), `question_timeout_s`, `approval_timeout_s`, all in `factory.toml`. Section 6 says how they are checked.
 - **Token accounting.** Every proxy call is an `llm_call` event with prompt and completion tokens (`factory/llm.py`). Aider's own usage is parsed from its `Tokens: N sent, M received` lines and logged as `llm_call` events with alias `coder` (`factory/coders/aider_coder.py`, `factory/usage.py`). **OpenHands coder tokens are not counted.** The status and the report sum the events. Each proxy call also logs the model that really answered (`model`, from LiteLLM's `x-litellm-model-name` header) and the proxy's `retries` and `fallbacks`; Aider's calls do not carry this.
 - **Dollars.** The free models cost nothing. If the organisers want numbers, add a `[prices_per_mtok]` table at the end of `factory.toml`, for example `planner = 0.5` (USD per 1M tokens, one price per alias for prompt and completion together). Without it the status shows `$0.00` and still shows tokens.
 - **Free-model limits** (from the trial): Groq allows 8,000 tokens per minute per model and OpenRouter's free tier 50 requests per day. The proxy retries 5 times and falls back across providers (`litellm.yaml`); for the Coder it retries a rate limit once and a too-large request or a timeout never (`model_group_retry_policy`). A 429 shows up in the status as `rate limited`, the Coder's included.

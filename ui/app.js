@@ -167,6 +167,7 @@ function viewNew() {
   const merge = h("input", { id: "f-merge", type: "checkbox", name: "merge", disabled: true });
   const deploy = h("input", { id: "f-deploy", type: "checkbox", name: "deploy", disabled: true });
   const noQuestions = h("input", { id: "f-noq", type: "checkbox", name: "no_questions" });
+  const approval = h("input", { id: "f-approval", type: "checkbox", name: "approval", checked: true });
   const submit = h("button", { class: "btn btn-cta", type: "submit", text: "Start run" });
 
   const form = h("form", { class: "card", novalidate: true },
@@ -183,6 +184,9 @@ function viewNew() {
       h("label", { class: "check" }, noQuestions,
         h("span", {}, "Skip questions",
           h("small", { text: "The Manager uses its default assumptions instead of asking." }))),
+      h("label", { class: "check" }, approval,
+        h("span", {}, "Approve the plan before building",
+          h("small", { text: "The run shows you its plan and waits. If nobody approves in time it stops, and you can resume it." }))),
       // the delivery chain in one group, in order: each step needs the one before it
       h("fieldset", { class: "options field wide" },
         h("legend", { text: "Delivery" }),
@@ -210,12 +214,19 @@ function viewNew() {
   push.addEventListener("change", syncShip);
   merge.addEventListener("change", syncShip);
 
+  // skipping questions says nobody is there, so nobody could approve either
+  noQuestions.addEventListener("change", () => {
+    if (noQuestions.checked) approval.checked = false;
+    approval.disabled = noQuestions.checked;
+  });
+
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
     errorSlot.replaceChildren();
     syncShip();
     const body = { problem: problem.value, repo: repo.value, stack: stack.value, push: push.checked,
-      merge: merge.checked, deploy: deploy.checked, no_questions: noQuestions.checked };
+      merge: merge.checked, deploy: deploy.checked, no_questions: noQuestions.checked,
+      approval: approval.checked };
     for (const [key, el] of [["ref", ref], ["test_cmd", testCmd], ["coder", coder], ["team", team]]) {
       if (el.value.trim()) body[key] = el.value.trim();
     }
@@ -320,7 +331,7 @@ function eventFields(e) {
 
 function viewRun(id) {
   const st = {
-    run: null, statusMd: null, tail: [], cursor: 0, wait: null, failed: false, lastOk: null,
+    run: null, statusMd: null, tail: [], cursor: 0, wait: null, planDeadline: null, failed: false, lastOk: null,
     fetchedAt: 0, firstTry: Date.now(), tailDirty: true, busy: false, confirmTimer: null,
   };
   let alive = true;
@@ -359,6 +370,22 @@ function viewRun(id) {
   const questionsBody = h("div", {});
   const sendBtn = h("button", { class: "btn btn-primary", type: "button", text: "Send answers", hidden: true });
   const questionsMsg = h("div", { class: "hint" });
+  const planChip = h("span", {});
+  const planCountdown = h("span", { class: "countdown", hidden: true });
+  const planText = h("p", { class: "q-text" });
+  const planPre = h("pre", { class: "status-block plan", tabindex: "0", "aria-label": "Plan" });
+  const planName = h("input", { type: "text", "aria-label": "Your name", autocomplete: "name", maxlength: "80",
+    placeholder: "Your name (optional, not checked)" });
+  const planNote = h("textarea", { "aria-label": "What to change in the plan",
+    placeholder: "To ask for changes, say here what should be different." });
+  const approveBtn = h("button", { class: "btn btn-primary", type: "button", text: "Approve" });
+  const replanBtn = h("button", { class: "btn btn-secondary", type: "button", text: "Request changes" });
+  const planMsg = h("div", { class: "hint", role: "status" });
+  const planForm = h("div", { class: "plan-form" }, planName, planNote,
+    h("div", { class: "row" }, approveBtn, replanBtn));
+  const planCard = h("section", { class: "card plan-card", hidden: true, "aria-label": "Plan approval" },
+    h("div", { class: "q-head" }, h("h2", { text: "Plan" }), h("div", { class: "row" }, planCountdown, planChip)),
+    planText, planPre, planForm, planMsg);
   const changeInput = h("textarea", { "aria-label": "Change request",
     placeholder: "Paste the change request. The run adds it as new features after the feature it is building now." });
   const changeBtn = h("button", { class: "btn btn-primary", type: "button", text: "Send change" });
@@ -381,7 +408,7 @@ function viewRun(id) {
         h("div", { class: "meta" }, chipSlot,
           h("div", {}, elapsedEl, "elapsed"), h("div", {}, budgetEl, "budget left"))),
       h("div", { class: "hero-actions" }, stopBtn, confirmBox, resumeBtn, reportLink)),
-    stuckSlot,
+    stuckSlot, planCard,
     h("section", { class: "tiles", "aria-label": "Run numbers" },
       tile("Station", stationEl, stationSub), tile("Tests passing", testsEl, null),
       tile("Commits", commitsEl, null), tile("Tokens", tokensEl, tokensSub)),
@@ -506,7 +533,53 @@ function viewRun(id) {
     updateCountdowns();
   }
 
+  /* the plan waiting for approval. A decision carries the digest of the plan on this page, so the server refuses it
+     when a newer plan has replaced the one that was read. */
+  let shownPlan = null;
+  function renderPlan() {
+    const req = st.run ? st.run.approval : null;
+    const state = approvalState(req, !!(activeRun && activeRun.run_id === id));
+    planCard.hidden = !state;
+    if (!state) return;
+    if (req.digest !== shownPlan) { // only then: re-writing it every poll would drop a selection in it
+      shownPlan = req.digest;
+      planPre.textContent = req.spec || "(the plan's text is not available; see spec.md in the run folder)";
+    }
+    planChip.replaceChildren(chip(state.label, state.chip));
+    planText.textContent = state.text;
+    planForm.hidden = !state.open;
+    updateCountdowns();
+  }
+
+  async function decide(action) {
+    const note = planNote.value.trim();
+    if (action === "change" && !note) {
+      planMsg.textContent = "Say what to change first.";
+      planNote.focus();
+      return;
+    }
+    approveBtn.disabled = replanBtn.disabled = true;
+    try {
+      const res = await api("POST", runUrl(id, "approval"),
+        { digest: shownPlan, action, note, by: planName.value.trim() });
+      planMsg.textContent = res.ok ? "" : errorText(res);
+      if (res.ok) planNote.value = "";
+    } catch (err) {
+      planMsg.textContent = "Could not reach the control server. Your text is still here; try again.";
+    }
+    approveBtn.disabled = replanBtn.disabled = false;
+    tick();
+  }
+  approveBtn.addEventListener("click", () => decide("approve"));
+  replanBtn.addEventListener("click", () => decide("change"));
+
   function updateCountdowns() {
+    const planLeft = typeof st.planDeadline === "number" ? st.planDeadline - Date.now() / 1000 : null;
+    planCountdown.hidden = planLeft === null || planForm.hidden || !(activeRun && activeRun.run_id === id);
+    if (!planCountdown.hidden) {
+      planCountdown.textContent = planLeft > 0 ? fmtClock(planLeft) + " left" : "time is up";
+      planCountdown.classList.toggle("late", planLeft <= 0);
+    }
     if (!st.wait) return;
     const left = typeof st.wait.deadline === "number" ? st.wait.deadline - Date.now() / 1000 : null;
     for (const card of qCards.values()) {
@@ -667,6 +740,7 @@ function viewRun(id) {
         h("div", { class: "branch" }, h("code", { text: run.delivery_branch }), copy));
       branchCard.hidden = false;
     }
+    renderPlan();
     renderQuestions();
   }
 
@@ -708,6 +782,8 @@ function viewRun(id) {
       if (st.tail.length > TAIL_LINES) st.tail.shift();
       if (e.kind === "questions_wait") st.wait = { ids: Array.isArray(e.ids) ? e.ids : [], deadline: e.deadline_ts };
       else if (["questions_done", "run_end", "run_start", "run_resume"].includes(e.kind)) st.wait = null;
+      if (e.kind === "approval_wait") st.planDeadline = e.deadline_ts;
+      else if (["approval_done", "run_end", "run_start", "run_resume"].includes(e.kind)) st.planDeadline = null;
     }
     if (events.length) st.tailDirty = true;
   }
@@ -755,6 +831,22 @@ function viewRun(id) {
 }
 
 
+/* What the plan card says: { open: a decision is possible, label, chip, text }, or null when no plan was posted. */
+function approvalState(req, running) {
+  if (!req || !req.digest) return null;
+  const resume = running ? "" : " Press Resume to go on.";
+  if (req.state === "open" && !req.decision) {
+    return running
+      ? { open: true, label: "waiting", chip: "running", text: "Read the plan. Nothing is built until you approve it." }
+      : { open: true, label: "waiting", chip: "partial",
+        text: "The run stopped and nothing was built from this plan. Decide here, then press Resume." };
+  }
+  const action = req.state === "open" ? req.decision.action : req.state;
+  if (action === "approve") return { open: false, label: "approved", chip: "done", text: "This plan is approved." + (req.state === "open" ? resume : "") };
+  if (action === "change") return { open: false, label: "changes asked for", chip: "pending", text: "The Manager plans again with your note." + resume };
+  return { open: false, label: "not approved", chip: "failed", text: "Nobody approved this plan in time, so it was not built." };
+}
+
 function humanInputText(info) {
   if (!info) return "";
   const plural = (n, word) => n + " " + word + (n === 1 ? "" : "s");
@@ -762,6 +854,7 @@ function humanInputText(info) {
   const done = [];
   if (answered.length) done.push(plural(answered.length, "question") + " answered (" + answered.join(", ") + ")");
   if (resumes) done.push(plural(resumes, "resume"));
+  if (info.decisions) done.push(plural(info.decisions, "decision") + " on plans");
   let text = done.length ? done.join(", ") : (defaulted ? "no answers or resumes" : "none");
   if (defaulted) text += "; " + plural(defaulted, "question") + " used " + (defaulted === 1 ? "its" : "their") + " default assumption";
   return "Human input: " + text;

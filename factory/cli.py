@@ -12,6 +12,7 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+from factory.approval import SPEC_FILE, read_request
 from factory.coders.base import child_env
 from factory.config import load_settings
 from factory.envfile import parse_env_file
@@ -188,7 +189,12 @@ def _print_outcome(outcome) -> int:
     if outcome.verdict == "already_satisfied":
         print("note: already_satisfied: the code already does what the problem asks; nothing was changed")
         return 0
-    if outcome.verdict == "needs_input":
+    if outcome.verdict == "needs_input" and (read_request(outcome.paths.run_dir) or {}).get("state") == "open":
+        run_id = outcome.paths.run_dir.name
+        print(f"warning: needs_input: nobody approved the plan in time, so nothing was built. Read "
+              f"{outcome.paths.run_dir / SPEC_FILE}, then `factory approve {run_id}` (or add `--change FILE`) and "
+              f"`factory resume {run_id}`", file=sys.stderr)
+    elif outcome.verdict == "needs_input":
         print("warning: needs_input: the run stopped for an answer it did not get (the problem does not match the "
               "code, or the database did not start); see the report",
               file=sys.stderr)
@@ -228,9 +234,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         overrides["deploy"] = True
     if args.no_questions:
         overrides["ask_questions"] = False
+    if args.approval:
+        overrides["approval"] = args.approval
     if args.team:
         overrides["team_name"] = args.team
     apply_overrides(settings, overrides)
+    if settings.approval == "required" and not settings.ask_questions:
+        print("error: --approval waits for a person and --no-questions says nobody is there; use one of them "
+              "(approval = \"required\" in factory.toml counts too: add --approval off)", file=sys.stderr)
+        return 2
     if settings.merge and settings.push_target == "main":
         print("error: --merge is for the PR flow; with push_target = main the run pushes to main itself",
               file=sys.stderr)
@@ -267,6 +279,26 @@ def cmd_change(args: argparse.Namespace) -> int:
         print(f"change not queued: {exc}", file=sys.stderr)
         return 1
     print(f"queued {name}: the run plans it as soon as its current feature ends (a stopped run: on Resume)")
+    return 0
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    from factory.approval import save_decision
+
+    settings = load_settings(ROOT / "factory.toml")
+    run_dir = settings.runs_root / args.run_id
+    if not (run_dir / "state.json").exists():
+        print(f"no run {args.run_id!r} in {settings.runs_root}", file=sys.stderr)
+        return 1
+    request = read_request(run_dir) or {}
+    try:
+        note = Path(args.change).read_text(encoding="utf-8") if args.change else ""
+        save_decision(run_dir, request.get("digest", ""), "change" if args.change else "approve", note, args.by or "")
+    except (OSError, ValueError) as exc:
+        print(f"decision not saved: {exc}", file=sys.stderr)
+        return 1
+    print(f"{'changes asked for on' if args.change else 'approved'} plan {request['round']} of {args.run_id} "
+          f"({run_dir / SPEC_FILE}); a stopped run goes on with `factory resume {args.run_id}`")
     return 0
 
 
@@ -343,6 +375,8 @@ def _main(argv: list[str] | None) -> int:
     run.add_argument("--deploy", action="store_true",
                      help="run the repo's deploy workflow after the merge; needs --merge")
     run.add_argument("--no-questions", action="store_true", help="do not wait for answers; use the assumptions")
+    run.add_argument("--approval", nargs="?", const="required", choices=["required", "off"],
+                     help="show the plan and wait for a person before building (overrides approval in factory.toml)")
     run.add_argument("--run-id", help="name of the run folder (default: timestamp and problem file name)")
     run.add_argument("--team", help="team name for the status report")
     run.set_defaults(func=cmd_run)
@@ -353,6 +387,11 @@ def _main(argv: list[str] | None) -> int:
     ch.add_argument("run_id")
     ch.add_argument("file", help="the change request as a text or markdown file")
     ch.set_defaults(func=cmd_change)
+    ap = sub.add_parser("approve", help="approve the plan a run is waiting with, or ask for changes to it")
+    ap.add_argument("run_id")
+    ap.add_argument("--change", metavar="FILE", help="do not approve: ask for the changes in this text file")
+    ap.add_argument("--by", metavar="NAME", help="your name for the report (written down, not checked)")
+    ap.set_defaults(func=cmd_approve)
     ev = sub.add_parser("eval", help="run the eval requests and score them with the hidden tests")
     ev.add_argument("--only", nargs="+", metavar="STEM", help="run only these request stems, e.g. 01-pluck")
     ev.set_defaults(func=cmd_eval)

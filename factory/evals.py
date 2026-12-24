@@ -321,6 +321,7 @@ def run_evals(settings: Settings, only: list[str] | None = None) -> list[EvalRow
             run_dir = settings.runs_root / run_id
             run_settings = settings.model_copy(deep=True)
             run_settings.ask_questions = False  # nobody is there to answer
+            run_settings.approval = "off"  # or to approve a plan
             repo_source = _repo_source(spec, settings)
             outcome, pipeline_exc = None, None
             try:

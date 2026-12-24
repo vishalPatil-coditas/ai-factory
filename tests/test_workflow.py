@@ -318,3 +318,23 @@ def test_aggregate_prefers_the_worst_status():
     assert aggregate(["completed", "failed", "running"]) == "failed"
     assert aggregate(["completed", "pending"]) == "pending"
     assert aggregate([]) == "idle"
+
+
+def test_an_open_approval_makes_the_manager_pending():
+    log = start_run(Log())
+    log("manager", "approval_requested", digest="d1", round=1)
+    log("manager", "approval_wait", digest="d1", timeout_s=1800, deadline_ts=NOW + 300)
+    nodes = nodes_of(build_workflow(log.events, {}, active=True, now=NOW))
+    assert nodes["manager"]["status"] == "pending"
+    assert nodes["manager"]["inputs"]["approval"] == "round 1, waiting"
+    log("manager", "approval_done", digest="d1", action="approve", by="Asha", note="")
+    nodes = nodes_of(build_workflow(log.events, {}, active=True, now=NOW))
+    assert nodes["manager"]["status"] == "running"
+    assert nodes["manager"]["inputs"]["approval"] == "round 1, approved by Asha"
+
+
+def test_the_approval_stop_stays_on_the_manager():
+    log = start_run(Log())
+    log("orchestrator", "approval_stop", reason="nobody decided on the plan in time")
+    assert set(nodes_of(build_workflow(log.events, {}, active=True, now=NOW))) == set(
+        nodes_of(build_workflow(start_run(Log()).events, {}, active=True, now=NOW)))

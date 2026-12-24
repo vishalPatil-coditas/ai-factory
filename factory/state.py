@@ -48,6 +48,9 @@ class RunState(BaseModel):
     overrides: dict[str, Any] = {}  # CLI flags (--push, --coder, ...) re-applied by `factory resume`
     # tests retired because a change replaced the behaviour they check: {name, tests, sha, feature, reason}
     superseded: list[dict[str, Any]] = []
+    # every decision a person made on a plan: {name ("problem" or cr-...), action, digest, round, by, note, ts}
+    approvals: list[dict[str, Any]] = []
+    replan_note: str = ""  # changes asked for that no plan includes yet: a resumed run plans again first
 
 
 def load_state(run_dir: Path) -> RunState:

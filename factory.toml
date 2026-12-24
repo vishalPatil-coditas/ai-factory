@@ -39,6 +39,9 @@ trail = true
 # more after the last feature (main is pushed first when push_target = "main"). Off: the run builds only what it is given.
 issues = false
 issues_watch_s = 0
+# "required": a run shows its plan and builds nothing until a person approves it (run page, or factory approve);
+# no decision in approval_timeout_s stops the run, resume goes on. The New run page has its own box for this.
+approval = "off"
 team_name = "promptstorm"
 lint_cmd = []
 checklist = "checklists/standards.md"

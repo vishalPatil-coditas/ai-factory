@@ -52,7 +52,8 @@ Each gate is in the code. A gate that finds a problem reverts to the last green 
 - **A change request retires only the tests it names**, backed by a word-for-word quote, in its own `factory: retire` commit. Earlier tests stay protected, and every retirement can be audited.
 - **Questions are bounded.** Only blocking questions wait, for at most 120 seconds. After that the Manager's assumption is used and the report says so.
 - **A person decides to ship.** Push, merge and deploy are off by default. Merge needs a full-green verdict, an approving Reviewer, no failed build, and no waived secrets, standards or security hits.
-- **No edits after Start.** People may watch, answer questions, stop, resume and send change requests, nothing else.
+- **A person can approve the plan before anything is built.** With `approval = "required"` the run posts its plan as `spec.md` and waits. No answer is never a yes: the run stops as `needs_input` and can be resumed. An approval counts only for the exact plan that was read.
+- **No edits after Start.** People may watch, answer questions, approve or send back the plan, stop, resume and send change requests, nothing else.
 
 ## 4. Where it got stuck, and what we did
 
