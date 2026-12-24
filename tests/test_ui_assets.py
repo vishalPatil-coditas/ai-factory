@@ -218,11 +218,40 @@ def run_js(start: str, end: str, expression: str):
     return json.loads(result.stdout)
 
 
+def approval_box(size, skip_questions, choice=None):
+    import json
+    return run_js("function approvalBox", "/* What the plan card says",
+                  f"approvalBox({json.dumps(size)}, {json.dumps(skip_questions)}, {json.dumps(choice)})")
+
+
 def test_new_run_asks_for_approval_by_default_and_not_when_questions_are_skipped():
+    assert approval_box("standard", False) == {"checked": True, "disabled": False}
+    assert approval_box("standard", True) == {"checked": False, "disabled": True}
     js = read("app.js")
-    assert re.search(r'const approval = h\("input", \{ id: "f-approval", type: "checkbox", name: "approval", checked: true \}\)', js)
-    assert "if (noQuestions.checked) approval.checked = false" in js
-    assert "approval.disabled = noQuestions.checked" in js
+    assert "approval: approval.checked" in js and "approvalBox(size.value, noQuestions.checked, approvalChoice)" in js
+
+
+def test_the_approval_box_follows_the_size_until_a_person_ticks_it():
+    assert approval_box("fix", False)["checked"] is False
+    assert approval_box("large", False)["checked"] is True
+    assert approval_box("fix", False, True)["checked"] is True
+    assert approval_box("large", False, False)["checked"] is False
+
+
+def test_skipping_questions_does_not_switch_the_approval_of_a_large_run_off():
+    """The box stays ticked, so the server refuses the start; only a person unticking it lets the run go without."""
+    assert approval_box("large", True) == {"checked": True, "disabled": False}
+    assert approval_box("large", True, False) == {"checked": False, "disabled": False}
+
+
+def test_the_size_choices_match_the_factory():
+    from factory.sizes import SIZES
+    js = read("app.js")
+    choices = run_js("const SIZES", "const RUN_BUDGET_S", "SIZES")
+    assert list(choices) == list(SIZES) and 'id: "f-size"' in js and "size: size.value" in js
+    for name, hours in (("fix", "1 hour"), ("large", "6 hours")):
+        assert hours in choices[name] and SIZES[name]["run_budget_s"] == int(hours[0]) * 3600
+    assert "one feature" in choices["fix"] and f"{SIZES['large']['max_features']} features" in choices["large"]
 
 
 def test_run_view_sends_the_digest_of_the_plan_that_was_read():

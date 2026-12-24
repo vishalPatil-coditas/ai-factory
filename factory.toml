@@ -45,6 +45,9 @@ issues_watch_s = 0
 # "required": a run shows its plan and builds nothing until a person approves it (run page, or factory approve);
 # no decision in approval_timeout_s stops the run, resume goes on. The New run page has its own box for this.
 approval = "off"
+# Size of a run without --size: "fix" or "large" go over max_features, the two budgets and approval above
+# (factory/sizes.py). The New run page has its own choice for this.
+size = "standard"
 team_name = "promptstorm"
 lint_cmd = []
 checklist = "checklists/standards.md"

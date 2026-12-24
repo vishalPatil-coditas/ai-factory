@@ -38,6 +38,7 @@ from factory.reporter import (
 from factory.questions import ANSWERS_FILE, QUESTIONS_FILE, read_answers
 from factory.schemas import Feature, ManagerPlan, Question
 from factory.ship import ShipInput, github_repo
+from factory.sizes import apply_size, feature_limit, too_big
 from factory.spec import (
     EARLIER_HEADING, NOT_APPROVED, approved_text, commit_spec, earlier_specs, render_spec, spec_file,
 )
@@ -60,13 +61,15 @@ PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error", "already_satisfied", "needs_input"]
 VERDICTS = get_args(Verdict)
 OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "approval", "team_name",
-                 "push_target")  # settable per run from the CLI
+                 "push_target", "size")  # settable per run from the CLI
 BASELINE_IDS_FILE = "baseline-ids.json"  # only with the approval step: a new plan is checked against these tests
 ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
 
 
 def apply_overrides(settings: Settings, overrides: dict[str, Any]) -> None:
-    """Apply per-run settings overrides (this run only; factory.toml is untouched). Unknown keys are ignored."""
+    """Apply per-run settings overrides (this run only; factory.toml is untouched). Unknown keys are ignored.
+    The size goes first: it beats factory.toml, and a flag given for one of its settings beats the size."""
+    apply_size(settings, overrides.get("size", settings.size))
     for key in OVERRIDE_KEYS:
         if key in overrides:
             setattr(settings, key, overrides[key])
@@ -80,6 +83,7 @@ class RunOutcome:
     features: list[FeatureState]
     paths: RunPaths
     delivery_branch: str
+    note: str = ""  # why the run stopped, when a person has to start it differently
 
 
 def _no_build_check(repo: Path, profile: Any, settings: Settings) -> BuildResult:
@@ -169,6 +173,7 @@ class _Session:
     delivered_sha: str = ""
     pushed_sha: str = ""
     resumed_with_feedback: set[str] = field(default_factory=set)
+    stop_note: str = ""  # the outcome's note
     stop_verdict: str = ""  # set when setup ends the run on purpose (a problem that does not match the code)
     issues_since: float = 0.0  # GitHub issues opened from this time on are new (the run's first start)
     # feature id -> (feature, the plan it came from, the answers for that plan); change requests add to it
@@ -209,7 +214,7 @@ def run_problem(
     start_sha = head(paths.repo)
     state = RunState(
         run_id=run_id, problem_path=str(problem_path), repo_source=redact_url(repo_source), pristine=str(pristine.path),
-        url=pristine.url, ref=ref, start_sha=start_sha, last_green_sha=start_sha,
+        url=pristine.url, ref=ref, start_sha=start_sha, last_green_sha=start_sha, size=settings.size,
         overrides={k: v for k, v in (overrides or {}).items() if k in OVERRIDE_KEYS},
     )
     log.log(AGENT, "run_start", run_id=run_id, problem=str(problem_path), repo_source=redact_url(repo_source),
@@ -236,8 +241,9 @@ def resume_run(
     paths = run_paths(run_dir)
     state = load_state(run_dir)
     if not state.features or not paths.features.exists():
-        raise FactoryError(f"run {run_id} stopped before the Manager split the problem; start a new run instead")
-    apply_overrides(settings, state.overrides)  # --push, --coder, ... given when the run started
+        raise FactoryError(f"run {run_id} stopped before it had features to build; start a new run instead")
+    # --push, --coder, ... given when the run started, and its size: factory.toml may name another one by now
+    apply_overrides(settings, {"size": state.size, **state.overrides})
     budget_s = _budget_s(settings)
     if llm is None or coder is None:
         preflight(settings)
@@ -358,7 +364,13 @@ def _plan(s: _Session, problem: str, test_ids: set[str]) -> bool:
     `problem` is what the Manager reads: the problem statement, or that and the changes asked for in its last plan."""
     settings, hooks, log, paths, state = s.settings, s.hooks, s.log, s.paths, s.state
     plan = hooks.make_features(problem, *_manager_inputs(s, problem), s.llm, settings.json_retries,
-                               settings.max_features)
+                               feature_limit(settings))
+    s.stop_note = too_big(settings, plan)
+    if s.stop_note:  # before the impact check, which may already remove tests
+        s.stop_verdict = "needs_input"
+        log.log(AGENT, "size_stop", size=settings.size, features=len(plan.features), limit=settings.max_features,
+                suggest="standard", reason=s.stop_note[:500])
+        return False
     if settings.supersede_initial and test_ids:  # does the problem change what the repo's own tests check?
         plan = _assess_impact(s, INITIAL, s.problem, plan, paths.run_dir / "impact.json", test_ids=test_ids)
         correction = _premise_check(s)
@@ -418,7 +430,7 @@ def _ask_approval(s: _Session, name: str, title: str, plan: ManagerPlan, answers
     run_dir, round_no = s.paths.run_dir, len(_decisions(s, name, "change")) + 1
 
     def page(text: str) -> str:
-        return render_spec(title, plan, answers_used, impact, text)
+        return render_spec(title, plan, answers_used, impact, text, size=s.settings.size)
 
     digest = approval.post_request(run_dir, page(f"Round {round_no}: waiting for a person to approve this plan or to "
                                                  "ask for changes. Nothing of it is built yet."), round_no, s.log)
@@ -478,7 +490,8 @@ def _save_spec(s: _Session) -> None:
         approved = _decisions(s, INITIAL, "approve")
         text = render_spec(state.run_id, plan, {"answers": answers, "answered": answered},
                            _read_record(s.paths.run_dir / "impact.json"),
-                           f"{approved_text(approved[-1])}." if approved else NOT_APPROVED, asked=s.problem)
+                           f"{approved_text(approved[-1])}." if approved else NOT_APPROVED,
+                           asked=s.problem, size=s.settings.size)
         sha = commit_spec(repo, s.settings.spec_dir, state.run_id, text)
         lint = s.settings.lint_cmd or (state.profile.lint_cmd if state.profile else [])
         if lint and not run_lint(repo, lint)[0]:  # it passed on the original code: every loop would fail it now
@@ -817,10 +830,12 @@ def _plan_change(s: _Session, path: Path, name: str, text: str) -> tuple[Manager
         try:
             problem = change_problem(s.problem, wanted, known)
             plan = s.hooks.make_features(problem, *_manager_inputs(s, problem), s.llm, s.settings.json_retries,
-                                         s.settings.max_features)
+                                         feature_limit(s.settings))
             plan = renumber(plan, next_number(ids), ids)
         except Exception as exc:
             return None, redact_url(f"{type(exc).__name__}: {exc}")[:500]
+        if too_big(s.settings, plan):  # the run itself goes on; only this request is not built
+            return None, too_big(s.settings, plan)[:500]
         plan = _assess_impact(s, name, text, plan, marker)
         if not gated:
             return plan, ""
@@ -983,7 +998,8 @@ def _conclude(s: _Session, verdict: Verdict) -> RunOutcome:
     s.state.verdict = verdict
     save_state(s.paths.run_dir, s.state)
     s.log.log(AGENT, "run_end", **_end_fields(s, verdict))
-    outcome = RunOutcome(s.state.run_id, verdict, _final_sha(s), s.state.features, s.paths, s.state.delivery_branch)
+    outcome = RunOutcome(s.state.run_id, verdict, _final_sha(s), s.state.features, s.paths, s.state.delivery_branch,
+                         s.stop_note)
     _best_effort(s.log, "report", lambda: write_report(s.paths, outcome, s.state, s.log.read()))
     return outcome
 
@@ -1199,7 +1215,10 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
     lines += [f"Final commit: {outcome.final_sha or 'n/a'}"]
     if not for_pr:
         lines.append(f"Run copy: {paths.repo}")
-    lines += [human_input_line(status["human_input"]), _approval_line(paths, state), *_spec_line(events), ""]
+    lines += [human_input_line(status["human_input"]), f"Size: {state.size}", _approval_line(paths, state),
+              *_spec_line(events), ""]
+    if outcome.note:
+        lines += [outcome.note, ""]
     end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
     if end and end.get("error"):
         lines += [f"ERROR: {end['error']}", ""]

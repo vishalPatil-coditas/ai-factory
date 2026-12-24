@@ -729,3 +729,21 @@ def test_start_refuses_approval_without_questions(env):
     assert code == 400 and "approval" in data["error"]
     assert start(env, approval="yes")[0] == 400
     assert start(env, approval=False, no_questions=True)[0] == 201
+
+
+# ---- the size of a run ----
+
+@pytest.mark.parametrize("size", [None, "fix", "standard", "large"])
+def test_start_passes_the_size(env, size):
+    assert start(env, **({} if size is None else {"size": size}))[0] == 201
+    argv = env.spawn.calls[0][0]
+    assert (argv[argv.index("--size") + 1] if "--size" in argv else None) == size
+
+
+def test_start_refuses_a_bad_size_and_a_large_run_with_nobody_there(env):
+    for size in ("huge", "", 3, ["fix"]):
+        code, data = start(env, size=size)
+        assert code == 400 and "size" in data["error"], size
+    code, data = start(env, size="large", no_questions=True)
+    assert code == 400 and "approval" in data["error"]
+    assert start(env, size="large", no_questions=True, approval=False)[0] == 201  # said on purpose

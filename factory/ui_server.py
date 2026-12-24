@@ -28,6 +28,7 @@ from factory.coders.base import child_env
 from factory.config import Settings
 from factory.events import RunLog
 from factory.fsutil import write_atomic
+from factory.sizes import SIZES
 from factory.stacks import BUILTIN
 from factory.workflow import build_workflow
 
@@ -72,7 +73,8 @@ class StartRequest:
     no_questions: bool = False
     merge: bool = False
     deploy: bool = False
-    approval: bool | None = None  # None: what factory.toml says
+    approval: bool | None = None  # None: what the size or factory.toml says
+    size: str | None = None  # None: what factory.toml says
 
 
 def _one_line(name: str, value, limit: int, *, required: bool = False) -> str | None:
@@ -122,14 +124,18 @@ def validate(req: StartRequest) -> StartRequest:
             raise ValueError(f"{name} must be true or false")
     if req.approval is not None and not isinstance(req.approval, bool):
         raise ValueError("approval must be true or false")
-    if req.approval and req.no_questions:
-        raise ValueError("approval needs a person, and no_questions says nobody is there")
+    if req.size is not None and (not isinstance(req.size, str) or req.size not in SIZES):
+        raise ValueError(f"size must be one of: {', '.join(SIZES)}")
+    by_size = SIZES[req.size or "standard"].get("approval") == "required"
+    if req.no_questions and (by_size if req.approval is None else req.approval):
+        raise ValueError("approval needs a person, and no_questions says nobody is there; switch one of them off"
+                         + (" (a large run has approval on unless you switch it off)" if req.size == "large" else ""))
     if req.merge and not req.push:
         raise ValueError("merge needs push")
     if req.deploy and not req.merge:
         raise ValueError("deploy needs merge")
     return StartRequest(req.problem, repo, ref, req.stack, test_cmd, req.coder, req.push, team, req.no_questions,
-                        req.merge, req.deploy, req.approval)
+                        req.merge, req.deploy, req.approval, req.size)
 
 
 def _slug(text: str, limit: int = 30) -> str:
@@ -312,6 +318,8 @@ class JobManager:
                 argv.append("--no-questions")
             if req.approval is not None:
                 argv += ["--approval", "required" if req.approval else "off"]
+            if req.size is not None:
+                argv += ["--size", req.size]
             self._launch(run_id, argv, "wb")
             return run_id
 

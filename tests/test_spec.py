@@ -105,6 +105,15 @@ def test_digest_ignores_the_approval_lines_and_follows_the_plan():
     assert len(spec_digest(waiting)) == 64
 
 
+def test_the_size_stands_under_the_title_and_is_part_of_what_is_approved():
+    text = render_spec("r1", plan(), ANSWERS, {}, "Waiting", size="large")
+    assert text.startswith("# Plan for approval: r1\n\nSize: large\n\n## Goal\n")
+    assert "Size:" not in render_spec("r1", plan(), ANSWERS, {}, "Waiting")
+    assert spec_digest(text) != spec_digest(render_spec("r1", plan(), ANSWERS, {}, "Waiting", size="standard"))
+    saved = render_spec("r1", plan(), ANSWERS, {}, "Waiting", asked="Build a shop", size="large")
+    assert saved.startswith("# Spec: r1\n\nSize: large\n\n## What was asked\n\n> Build a shop\n\n## Goal\n")
+
+
 # ---- the spec committed into the target repo, and read back by the next run ----
 
 KEY = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"  # key-shaped, not a key

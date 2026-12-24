@@ -47,6 +47,8 @@ class Settings(BaseModel):
     # "required": the plan waits for a person before anything is built (factory/approval.py); nobody deciding in time
     # stops the run as needs_input, and `factory resume` shows the plan again
     approval: Literal["off", "required"] = "off"
+    # how much planning and time a run gets (factory/sizes.py); a size other than "standard" goes over the settings here
+    size: Literal["fix", "standard", "large"] = "standard"
     approval_timeout_s: int = 1800
     approval_max_rounds: int = 3  # plans shown per start or resume, the first one included
     status_export_path: Path | None = None

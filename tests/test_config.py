@@ -150,3 +150,12 @@ def test_spec_dir_is_kept_in_one_form():
     assert Settings(runs_root="runs").spec_dir == "docs/specs"
     assert Settings(runs_root="runs", spec_dir="notes\\specs/").spec_dir == "notes/specs"
     assert Settings(runs_root="runs", spec_dir="").spec_dir == ""
+
+
+def test_size_is_standard_unless_factory_toml_says_so(tmp_path):
+    assert Settings().size == "standard"
+    (tmp_path / "factory.toml").write_text('size = "large"\n')
+    assert load_settings(tmp_path / "factory.toml").size == "large"
+    (tmp_path / "factory.toml").write_text('size = "huge"\n')
+    with pytest.raises(ValidationError, match="size"):
+        load_settings(tmp_path / "factory.toml")

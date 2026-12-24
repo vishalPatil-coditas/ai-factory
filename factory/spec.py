@@ -72,12 +72,13 @@ def quoted(text: str) -> list[str]:
 
 
 def render_spec(run_id: str, plan: ManagerPlan, answers_used: dict, impact: dict, approval: str,
-                asked: str = "") -> str:
+                asked: str = "", size: str = "") -> str:
     """`answers_used` is answers-used.json, `impact` the saved impact check ({} when there was none), `approval` the
     text of the last section, which `spec_digest` leaves out. `asked` is the request itself, for the copy in the repo:
-    a person who approves a plan has just written it."""
-    head = [f"# Spec: {_line(run_id)}", "", "## What was asked", "", *quoted(asked)] if asked else [
-        f"# Plan for approval: {_line(run_id)}"]
+    a person who approves a plan has just written it. `size` is the size of the run (factory/sizes.py)."""
+    head = [f"# Spec: {_line(run_id)}" if asked else f"# Plan for approval: {_line(run_id)}",
+            *(["", f"Size: {_line(size)}"] if size else []),
+            *(["", "## What was asked", "", *quoted(asked)] if asked else [])]
     lines = [*head, "", "## Goal", "", _line(plan.summary), "",
              "## Decisions and assumptions", "", *_decisions(plan, answers_used, impact), "", "## Units of work", "",
              *_units(plan)]

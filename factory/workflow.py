@@ -37,7 +37,7 @@ STAGES: list[dict] = [
      "kinds": ("manager", "questions_posted", "questions_wait", "questions_done", "questions_skipped",
                "change_request", "change_request_failed", "change_request_planned", "change_impact",
                "change_impact_failed", "approval_requested", "approval_wait", "approval_done", "approval_skipped",
-               "approval_stop"), "agents": ("manager", "change_impact")},
+               "approval_stop", "size_stop"), "agents": ("manager", "change_impact")},
     {"id": "planner", "label": "Planner", "sub": "writes the plan", "group": "feature", "slot": (1, 0),
      "kinds": ("feature_start",), "agents": ("planner",)},
     {"id": "test_writer", "label": "Test Writer", "sub": "visible + hold-out", "group": "feature", "slot": (1, 1),

@@ -5,6 +5,12 @@
 const STACKS = ["auto", "python-pytest", "node-jest", "node-vitest", "java-maven", "java-gradle", "go", "dotnet",
   "rust-cargo", "ruby-rspec"];
 const CODERS = ["aider", "openhands"];
+// what a run of each size gets (factory/sizes.py has the numbers)
+const SIZES = {
+  fix: "A small repair: one feature, 1 hour, and no plan approval. It stops if the work needs more than one feature.",
+  standard: "What factory.toml says.",
+  large: "Up to 8 features, 6 hours, and a person approves the plan first.",
+};
 const RUN_BUDGET_S = 10800; // fallback only: a run reports its own deadline (deadline_ts)
 const POLL_MS = 2000;
 const TAIL_LINES = 50;
@@ -168,6 +174,10 @@ function viewNew() {
   const deploy = h("input", { id: "f-deploy", type: "checkbox", name: "deploy", disabled: true });
   const noQuestions = h("input", { id: "f-noq", type: "checkbox", name: "no_questions" });
   const approval = h("input", { id: "f-approval", type: "checkbox", name: "approval", checked: true });
+  const size = h("select", { id: "f-size", name: "size" }, Object.keys(SIZES).map((s) => h("option", { value: s, text: s })));
+  size.value = "standard";
+  const sizeField = field("Size", size, SIZES.standard);
+  let approvalChoice = null; // what a person ticked in the approval box; null: the box follows the size
   const submit = h("button", { class: "btn btn-cta", type: "submit", text: "Start run" });
 
   const form = h("form", { class: "card", novalidate: true },
@@ -176,6 +186,7 @@ function viewNew() {
       h("div", { class: "field wide" }, h("label", { for: "f-file", text: "Load from file" }), picker,
         h("span", { class: "hint", text: "A .md or .txt file fills the box above; you can still edit it." })),
       field("Repository", repo, "A git URL or a local path. The factory works on a copy.", true),
+      sizeField,
       field("Ref", ref, "Branch, tag or commit to start from."),
       field("Stack", stack, "auto detects it from the repo."),
       field("Test command", testCmd, "Leave empty to use the stack's default."),
@@ -214,11 +225,13 @@ function viewNew() {
   push.addEventListener("change", syncShip);
   merge.addEventListener("change", syncShip);
 
-  // skipping questions says nobody is there, so nobody could approve either
-  noQuestions.addEventListener("change", () => {
-    if (noQuestions.checked) approval.checked = false;
-    approval.disabled = noQuestions.checked;
-  });
+  const syncApproval = () => {
+    Object.assign(approval, approvalBox(size.value, noQuestions.checked, approvalChoice));
+    sizeField.querySelector(".hint").textContent = SIZES[size.value];
+  };
+  approval.addEventListener("change", () => { approvalChoice = approval.checked; });
+  noQuestions.addEventListener("change", syncApproval);
+  size.addEventListener("change", syncApproval);
 
   form.addEventListener("submit", async (ev) => {
     ev.preventDefault();
@@ -226,7 +239,7 @@ function viewNew() {
     syncShip();
     const body = { problem: problem.value, repo: repo.value, stack: stack.value, push: push.checked,
       merge: merge.checked, deploy: deploy.checked, no_questions: noQuestions.checked,
-      approval: approval.checked };
+      approval: approval.checked, size: size.value };
     for (const [key, el] of [["ref", ref], ["test_cmd", testCmd], ["coder", coder], ["team", team]]) {
       if (el.value.trim()) body[key] = el.value.trim();
     }
@@ -831,6 +844,14 @@ function viewRun(id) {
   every(() => { if (st.run) { renderHeader(); updateCountdowns(); } }, 1000);
 }
 
+
+/* The approval box on the New run page; what it shows is what is sent. A person's own tick (choice) wins; otherwise a
+   fix goes without approval and the other sizes ask for it. Skipping questions says nobody is there, so it clears the
+   box, except for a large run: its approval only goes off by hand, and until then the server refuses that start. */
+function approvalBox(size, skipQuestions, choice) {
+  if (skipQuestions && size !== "large") return { checked: false, disabled: true };
+  return { checked: choice ?? size !== "fix", disabled: false };
+}
 
 /* What the plan card says: { open: a decision is possible, label, chip, text }, or null when no plan was posted. */
 function approvalState(req, running) {

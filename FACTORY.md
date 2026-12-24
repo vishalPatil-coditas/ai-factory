@@ -54,6 +54,7 @@ Each gate is in the code. A gate that finds a problem reverts to the last green 
 - **A person decides to ship.** Push, merge and deploy are off by default. Merge needs a full-green verdict, an approving Reviewer, no failed build, and no waived secrets, standards or security hits.
 - **A person can approve the plan before anything is built.** With `approval = "required"` the run posts its plan as `spec.md` and waits. No answer is never a yes: the run stops as `needs_input` and can be resumed. An approval counts only for the exact plan that was read.
 - **The plan is saved in the repo it changes.** Run folders stay on one machine, so the next run could not see why something was built. The plan is now the first commit of a run, the end of the run adds the result, and the next Manager reads the newest ones. It keeps the request's own words, so check it before using a public repo.
+- **The size of a run sets planning and time, never the checks.** `--size fix` skips the approval and builds one feature; when the plan needs more, the run stops and says so instead of squeezing the work into one. The report shows the size above the approval line.
 - **No edits after Start.** People may watch, answer questions, approve or send back the plan, stop, resume and send change requests, nothing else.
 
 ## 4. Where it got stuck, and what we did

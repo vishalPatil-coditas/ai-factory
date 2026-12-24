@@ -348,5 +348,6 @@ def test_an_open_approval_makes_the_manager_pending():
 def test_the_approval_stop_stays_on_the_manager():
     log = start_run(Log())
     log("orchestrator", "approval_stop", reason="nobody decided on the plan in time")
+    log("orchestrator", "size_stop", size="fix", features=3, limit=1, reason="too big for a fix")
     assert set(nodes_of(build_workflow(log.events, {}, active=True, now=NOW))) == set(
         nodes_of(build_workflow(start_run(Log()).events, {}, active=True, now=NOW)))

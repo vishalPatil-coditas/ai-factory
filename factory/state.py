@@ -46,6 +46,7 @@ class RunState(BaseModel):
     pr_url: str = ""
     features: list[FeatureState] = []
     verdict: str | None = None
+    size: str = "standard"  # the size the run started with, whether a flag or factory.toml chose it
     overrides: dict[str, Any] = {}  # CLI flags (--push, --coder, ...) re-applied by `factory resume`
     # tests retired because a change replaced the behaviour they check: {name, tests, sha, feature, reason}
     superseded: list[dict[str, Any]] = []

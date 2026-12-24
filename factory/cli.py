@@ -19,6 +19,7 @@ from factory.envfile import parse_env_file
 from factory.errors import FactoryError
 from factory.intake import is_url, redact_url
 from factory.runner import apply_overrides, resume_run, run_problem
+from factory.sizes import SIZES
 from factory.stack_setup import install
 from factory.stacks import BUILTIN, render_cmd
 from factory.verifier import run_tests
@@ -189,7 +190,10 @@ def _print_outcome(outcome) -> int:
     if outcome.verdict == "already_satisfied":
         print("note: already_satisfied: the code already does what the problem asks; nothing was changed")
         return 0
-    if outcome.verdict == "needs_input" and (read_request(outcome.paths.run_dir) or {}).get("state") == "open":
+    note = getattr(outcome, "note", "")
+    if outcome.verdict == "needs_input" and note:
+        print(f"warning: needs_input: nothing was built. {note}", file=sys.stderr)
+    elif outcome.verdict == "needs_input" and (read_request(outcome.paths.run_dir) or {}).get("state") == "open":
         run_id = outcome.paths.run_dir.name
         print(f"warning: needs_input: nobody approved the plan in time, so nothing was built. Read "
               f"{outcome.paths.run_dir / SPEC_FILE}, then `factory approve {run_id}` (or add `--change FILE`) and "
@@ -236,12 +240,15 @@ def cmd_run(args: argparse.Namespace) -> int:
         overrides["ask_questions"] = False
     if args.approval:
         overrides["approval"] = args.approval
+    if args.size:
+        overrides["size"] = args.size
     if args.team:
         overrides["team_name"] = args.team
     apply_overrides(settings, overrides)
     if settings.approval == "required" and not settings.ask_questions:
         print("error: --approval waits for a person and --no-questions says nobody is there; use one of them "
-              "(approval = \"required\" in factory.toml counts too: add --approval off)", file=sys.stderr)
+              "(approval = \"required\" in factory.toml and --size large count too: add --approval off)",
+              file=sys.stderr)
         return 2
     if settings.merge and settings.push_target == "main":
         print("error: --merge is for the PR flow; with push_target = main the run pushes to main itself",
@@ -377,6 +384,9 @@ def _main(argv: list[str] | None) -> int:
     run.add_argument("--no-questions", action="store_true", help="do not wait for answers; use the assumptions")
     run.add_argument("--approval", nargs="?", const="required", choices=["required", "off"],
                      help="show the plan and wait for a person before building (overrides approval in factory.toml)")
+    run.add_argument("--size", choices=list(SIZES),
+                     help="how much planning and time: fix (one feature, 1 h, no approval), standard (what "
+                          "factory.toml says) or large (up to 8 features, 6 h, a person approves the plan)")
     run.add_argument("--run-id", help="name of the run folder (default: timestamp and problem file name)")
     run.add_argument("--team", help="team name for the status report")
     run.set_defaults(func=cmd_run)
