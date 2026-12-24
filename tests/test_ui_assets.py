@@ -269,3 +269,15 @@ def test_human_input_text_counts_decisions_like_the_report():
              {"answered": ["q1"], "defaulted": 1, "resumes": 2, "decisions": 2}]
     got = run_js("function humanInputText", "/* The delivery end", f"{json.dumps(infos)}.map(humanInputText)")
     assert got == [human_input_line(i) for i in infos]
+
+
+def test_a_skipped_feature_has_its_own_badge():
+    known = re.search(r"FEATURE_STATUSES = \[(.*?)\]", read("app.js")).group(1)
+    assert '"skipped"' in known and ".chip.skipped" in read("app.css")
+
+
+def test_feature_note_says_what_is_needed_and_why_it_was_skipped():
+    features = ('[{needs: ["f1", "f2"]}, {status: "skipped", needs: ["f1"], reason: "needs f1, which failed"}, '
+                '{status: "pending"}, {status: "done", needs: ["f1"]}]')
+    assert run_js("function featureNote", "function humanInputText", f"{features}.map(featureNote)") == [
+        "needs f1, f2", "needs f1, which failed", "", "needs f1"]

@@ -368,11 +368,12 @@ def _plan(s: _Session, problem: str, test_ids: set[str]) -> bool:
             plan = plan.model_copy(update={"assumptions": [*plan.assumptions, correction]})
     s.plan = plan
     write_atomic(paths.features, plan.model_dump_json(indent=2))
-    log.log(AGENT, "manager", features=[{"id": f.id, "title": f.title} for f in plan.features],
-            questions=len(plan.questions))
+    log.log(AGENT, "manager", questions=len(plan.questions),
+            features=[{"id": f.id, "title": f.title, **({"needs": f.depends_on} if f.depends_on else {})}
+                      for f in plan.features])
 
     s.answers = _ask_questions(s, plan)
-    state.features = [FeatureState(id=f.id, title=f.title) for f in plan.features]
+    state.features = [FeatureState(id=f.id, title=f.title, depends_on=f.depends_on) for f in plan.features]
     state.replan_note = ""
     save_state(paths.run_dir, state)
     return True
@@ -597,6 +598,18 @@ def _read_answers_used(paths: RunPaths) -> tuple[dict[str, str], list[str]]:
         return {}, []
 
 
+def blocked_by(feature: Feature, states: list[FeatureState]) -> list[str]:
+    """The ids of the features `feature` needs that failed or were skipped. A `partial` one does not block: its working
+    part is in the tree."""
+    stopped = {f.id for f in states if f.status in ("failed", "skipped")}
+    return [i for i in feature.depends_on if i in stopped]
+
+
+def _skip_reason(needs: list[str], states: list[FeatureState]) -> str:
+    status = {f.id: f.status for f in states}
+    return "needs " + ", and ".join(f"{i}, which {'failed' if status[i] == 'failed' else 'was skipped'}" for i in needs)
+
+
 def _run_features(s: _Session) -> None:
     settings, log, state, plan = s.settings, s.log, s.state, s.plan
     assert plan is not None and state.profile is not None
@@ -618,6 +631,9 @@ def _run_features(s: _Session) -> None:
         feature, from_plan, answers = s.feature_plans[fs.id]
         request = feature_request(feature, from_plan, answers)
         _best_effort(log, "request", _save_request, s.paths.run_dir, fs.id, request)
+        half = [f.id for f in state.features if f.id in feature.depends_on and f.status == "partial"]
+        if half:
+            log.log(AGENT, "dependency_partial", id=fs.id, needs=half)
         total = len(state.features)
         log.log(AGENT, "feature_start", index=index, total=total, id=fs.id, title=fs.title)
         before = fs.status
@@ -657,6 +673,25 @@ def _run_features(s: _Session) -> None:
         if fs.status in ("done", "partial"):
             _deliver(s)
 
+    def blocked(fs: FeatureState) -> bool:
+        """Checked before every attempt: True when a feature this one needs was not built, so it costs no attempt and
+        no model call. A skipped feature whose way is free again goes back to `pending`."""
+        needs = blocked_by(s.feature_plans[fs.id][0], state.features)
+        if not needs:
+            if fs.status == "skipped":
+                fs.status, fs.summary = "pending", ""
+                log.log(AGENT, "feature_unblocked", id=fs.id)
+                save_state(s.paths.run_dir, state)
+            return False
+        reason = _skip_reason(needs, state.features)
+        if fs.status in ("failed", "partial"):  # an earlier attempt's own result (and its work in the tree) stays
+            log.log(AGENT, "retry_blocked", id=fs.id, needs=needs, reason=reason)
+        elif (fs.status, fs.summary) != ("skipped", reason):
+            fs.status, fs.summary = "skipped", reason
+            log.log(AGENT, "feature_skipped", id=fs.id, title=fs.title, needs=needs, summary=reason)
+            save_state(s.paths.run_dir, state)
+        return True
+
     def out_of_budget(where: str) -> bool:
         if _now() < s.deadline:
             return False
@@ -676,6 +711,8 @@ def _run_features(s: _Session) -> None:
             break
         index, fs = todo[0]
         tried.add(fs.id)
+        if blocked(fs):
+            continue
         if out_of_budget(f"before {fs.id}"):
             break
         feedback = fs.summary or None  # only set when a resumed run meets a feature that already had an attempt
@@ -685,13 +722,18 @@ def _run_features(s: _Session) -> None:
 
     if settings.retry_failed_features:
         for index, fs in enumerate(state.features, 1):
-            if fs.status not in ("failed", "partial") or fs.id in s.resumed_with_feedback:
+            if fs.status not in ("failed", "partial", "skipped") or fs.id in s.resumed_with_feedback:
                 continue
             if fs.summary.startswith(UNTESTED):  # the Test Writer already failed on it: a retry repeats that
+                continue
+            if blocked(fs):  # a skipped feature runs here, for the first time, when a retry built what it needs
                 continue
             if out_of_budget(f"retry of {fs.id}"):
                 break
             attempt(index, fs, fs.summary or None)
+    for fs in state.features:  # the budget may have ended before a skipped feature was looked at again
+        if fs.status == "skipped":
+            blocked(fs)
 
     # a resumed run may have crashed between a feature's state save and its delivery
     _deliver(s)
@@ -753,7 +795,7 @@ def _take_changes(s: _Session) -> int:
             continue
         write_atomic(path.with_suffix(".plan.json"), plan.model_dump_json(indent=2))
         s.feature_plans.update({f.id: (f, plan, {}) for f in plan.features})
-        s.state.features.extend(FeatureState(id=f.id, title=f.title) for f in plan.features)
+        s.state.features.extend(FeatureState(id=f.id, title=f.title, depends_on=f.depends_on) for f in plan.features)
         save_state(s.paths.run_dir, s.state)
         s.log.log(AGENT, "change_request_planned", name=name, summary=plan.summary[:300],
                   features=[{"id": f.id, "title": f.title} for f in plan.features],
@@ -1181,7 +1223,8 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
         lines += ["| id | title | status | attempts | new tests | hold-out | reviewer |",
                   "|---|---|---|---|---|---|---|"]
         for f in state.features:
-            lines.append(f"| {f.id} | {_cell(f.title)} | {f.status} | {f.attempts} | {f.new_passed}/{f.new_total} | "
+            title = f.title + (f" (needs {', '.join(f.depends_on)})" if f.depends_on else "")
+            lines.append(f"| {f.id} | {_cell(title)} | {f.status} | {f.attempts} | {f.new_passed}/{f.new_total} | "
                          f"{f.holdout_passed}/{f.holdout_total} | {_reviewer(f)} |")
     else:
         lines.append("None.")
@@ -1192,7 +1235,7 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
             warnings.append(f"WARNING: {f.id} is done but has no new tests, so green proves nothing about it")
         if f.status == "done" and f.reviewer_approved is not True:
             warnings.append(f"WARNING: {f.id} is green but the reviewer did not approve")
-        if f.status in ("failed", "partial") and f.summary:
+        if f.status in ("failed", "partial", "skipped") and f.summary:
             warnings.append(f"{f.id} {f.status}: {f.summary}")
         if f.dropped_tests:
             warnings.append(f"{f.id}: Unfinished tests removed from the delivered branch (they still failed; "

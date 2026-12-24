@@ -15,7 +15,8 @@ STATE_FILE = "state.json"
 class FeatureState(BaseModel):
     id: str
     title: str
-    status: Literal["pending", "running", "done", "partial", "failed", "satisfied"] = "pending"
+    status: Literal["pending", "running", "done", "partial", "failed", "satisfied", "skipped"] = "pending"
+    depends_on: list[str] = []  # the features this one needs; it is `skipped` when one of them was not built
     attempts: int = 0
     start_sha: str | None = None
     end_sha: str | None = None

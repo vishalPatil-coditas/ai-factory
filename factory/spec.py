@@ -83,6 +83,8 @@ def render_spec(run_id: str, plan: ManagerPlan, answers_used: dict, impact: dict
              *_units(plan)]
     lines += ["## Dependency map", "",
               *(f"- {f.id} needs {', '.join(f.depends_on) or 'nothing first'}" for f in plan.features), "",
+              *(["If a unit fails, the units that need it are skipped, not built.", ""]
+                if any(f.depends_on for f in plan.features) else []),
               APPROVAL_HEADING, "", approval.strip()]
     return "\n".join(lines).rstrip() + "\n"
 

@@ -9,7 +9,7 @@ const RUN_BUDGET_S = 10800; // fallback only: a run reports its own deadline (de
 const POLL_MS = 2000;
 const TAIL_LINES = 50;
 const EVENT_PAGE = 200;
-const FEATURE_STATUSES = ["pending", "running", "done", "partial", "failed"];
+const FEATURE_STATUSES = ["pending", "running", "done", "partial", "failed", "skipped"];
 
 const view = document.getElementById("view");
 let cleanups = [];
@@ -727,9 +727,10 @@ function viewRun(id) {
     featureCount.textContent = features.length
       ? "  " + features.filter((f) => f.status === "done").length + " of " + features.length + " done" : "";
     featureList.replaceChildren(...(features.length ? features.map((f) => {
-      const known = FEATURE_STATUSES.includes(f.status);
+      const known = FEATURE_STATUSES.includes(f.status), note = featureNote(f);
       return h("li", { class: f.status === "running" ? "current" : "" },
-        h("span", { class: "fid", text: f.id }), h("span", { class: "ftitle", text: f.title || "(untitled)" }),
+        h("span", { class: "fid", text: f.id }),
+        h("span", { class: "ftitle", text: f.title || "(untitled)" }, note ? h("span", { class: "fneeds", text: note }) : null),
         chip(known ? f.status : String(f.status), known ? f.status : "pending"));
     }) : [h("li", {}, h("span", { class: "empty", text: "The Manager has not planned features yet." }))]));
 
@@ -845,6 +846,12 @@ function approvalState(req, running) {
   if (action === "approve") return { open: false, label: "approved", chip: "done", text: "This plan is approved." + (req.state === "open" ? resume : "") };
   if (action === "change") return { open: false, label: "changes asked for", chip: "pending", text: "The Manager plans again with your note." + resume };
   return { open: false, label: "not approved", chip: "failed", text: "Nobody approved this plan in time, so it was not built." };
+}
+
+/* Under a feature's title: the features it needs, or why it was skipped. */
+function featureNote(f) {
+  if (f.status === "skipped" && f.reason) return f.reason;
+  return Array.isArray(f.needs) && f.needs.length ? "needs " + f.needs.join(", ") : "";
 }
 
 function humanInputText(info) {

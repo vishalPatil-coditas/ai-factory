@@ -108,7 +108,7 @@ The order is the same every time.
 | 12 | **Delivery** | The branch `factory/<run id>` is updated after each finished feature. |
 | 13 | **Build check, Pull request, CI checks, Merge, Deploy** | At the end. The build check runs when at least one feature is done or partial and `build_check` is on. The pull request needs a push. Merge and deploy run only if you asked for them. |
 
-Stages 5 to 12 repeat for each feature. After the last feature, failed or partial features get one retry if budget remains.
+Stages 5 to 12 repeat for each feature. A feature that needs a failed one is `skipped`: the run page and the report give the reason. After the last feature, failed or partial features get one retry if budget remains, and a skipped feature runs then if what it needs was built.
 
 The `station` line in `status.md` shows where the run is: `understand` (stack, Analyst, Manager), `plan`, `test`, `build` (the Coder), `verify`, `review` or `done`.
 

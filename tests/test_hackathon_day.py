@@ -323,6 +323,18 @@ def test_trail_rewrites_its_readme_section(tmp_path):
     assert git(paths.repo, "status", "--porcelain").strip() == ""
 
 
+def test_trail_says_which_features_were_skipped_and_why(tmp_path):
+    paths, state, log, prompts = _run_repo(tmp_path)
+    state.features += [FeatureState(id="f2", title="Filters", status="failed", summary="red"),
+                       FeatureState(id="f3", title="Saved filters", status="skipped", depends_on=["f2"],
+                                    summary="needs f2, which failed")]
+    trail.write_trail(paths.repo, paths.run_dir, state, log.read(), "partial", "p", prompts)
+    md = (paths.repo / "FACTORY.md").read_text(encoding="utf-8")
+    assert "- f3 Saved filters: skipped, nothing was built (needs f2, which failed)." in md
+    assert "- f3 Saved filters was skipped: needs f2, which failed" in md
+    assert "Saved filters" not in (paths.repo / "README.md").read_text(encoding="utf-8")
+
+
 def test_services_held_by_the_operator_and_a_broken_seed_do_not_stop_the_run(tmp_path):
     """Run 20261212-113937: compose collided on a port the operator's own containers held, migrate worked, and the
     seed script was missing from the repo."""

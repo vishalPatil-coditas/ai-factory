@@ -135,6 +135,9 @@ def _tested_lines(state, events: list[dict]) -> list[str]:
     if profile is not None:
         lines.append(f"- Test command ({profile.name}): `{readable_cmd(profile.test_cmd)}`")
     for f in state.features:
+        if f.status == "skipped":
+            lines.append(f"- {f.id} {_line(f.title, 120)}: skipped, nothing was built ({_line(f.summary, 200)}).")
+            continue
         review = {True: "approved", False: "not approved", None: "not reviewed"}[f.reviewer_approved]
         lines.append(f"- {f.id} {_line(f.title, 120)}: {f.status}; new tests {f.new_passed} of {f.new_total} passing; "
                      f"hold-out {f.holdout_passed} of {f.holdout_total}; Reviewer {review}.")
@@ -187,6 +190,8 @@ def _stuck_lines(state, events: list[dict]) -> list[str]:
     for f in state.features:
         if f.status in ("failed", "partial"):
             lines.append(f"- {f.id} {_line(f.title, 120)} ended {f.status}: {_line(f.summary, 240)}")
+        elif f.status == "skipped":
+            lines.append(f"- {f.id} {_line(f.title, 120)} was skipped: {_line(f.summary, 240)}")
     for e in events:
         kind = e.get("kind")
         if kind == "stuck":

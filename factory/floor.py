@@ -214,6 +214,9 @@ def done_event(final: dict, verdict: str, status: dict) -> dict:
     parts = [f"verdict {verdict}"]
     if status.get("task_total") is not None:
         parts.append(f"{status.get('features_done') or 0}/{status['task_total']} features done")
+    skipped = sum(f.get("status") == "skipped" for f in status.get("features") or [])
+    if skipped:
+        parts.append(f"{skipped} skipped")
     tests = final.get("tests")
     if tests:
         parts.append(f"{tests['passed']}/{tests['passed'] + tests['failed']} tests passing")

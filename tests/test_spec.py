@@ -71,6 +71,13 @@ def test_dependency_map_names_what_each_unit_needs():
     assert "- f1 needs nothing first" in text and "- f2 needs f1" in text
 
 
+def test_dependency_map_says_that_a_failure_skips_the_units_that_need_it():
+    text = section(render_spec("r1", plan(), ANSWERS, {}, ""), "Dependency map")
+    assert "If a unit fails, the units that need it are skipped, not built." in text
+    alone = plan(features=[{"id": "f1", "title": "Cart", "description": "d", "acceptance_criteria": ["c"]}])
+    assert "skipped" not in render_spec("r1", alone, ANSWERS, {}, "")
+
+
 def test_removed_tests_are_listed_for_the_person_to_see():
     impact = {"impact": {"kind": "modifies", "reason": "the discount changes"}, "retired": ["tests.test_a::test_old"]}
     text = section(render_spec("r1", plan(), ANSWERS, impact, ""), "Decisions and assumptions")

@@ -20,7 +20,7 @@ Operating it on the day: read [docs/BUILD-GUIDE.md](docs/BUILD-GUIDE.md), sectio
    - Hold-out tests run once the visible tests are green; the coder only gets the names of the ones that fail.
    - A **secrets scan** runs before every commit. A hit reverts the change. An optional **security gate** (semgrep on the added lines, pip-audit / npm audit on added dependencies) sends high-severity findings back to the Coder; missing tools are skipped and logged.
    - **Reviewer**: checks the diff against `checklists/standards.md` and `rules/`. It can reject at most twice per feature (`reviewer_max_rejections`), then green work ships with the open points in the report.
-6. A feature that fails is reset to its last green commit and the next one continues. Failed or partial features get one retry at the end if budget remains.
+6. A feature that fails is reset to its last green commit and the next one continues. A feature that needs a failed one is skipped, with the reason in the report, and costs no model call. Failed or partial features get one retry at the end if budget remains; when that builds what a skipped feature needs, the skipped one runs too.
 7. A **status report** (`status.md`, the shape on slide 20 of the organisers' deck) is rewritten every `status_interval_s` (default 180 s). Everything in it is computed from the run, never typed.
 
 The Verifier, the secrets scan and the Reviewer are gates. The other steps (reporter, push, delivery, status export, browser check) are best-effort: if one fails, the failure is logged and the verdict does not change. Two end-of-run checks do change it: a failed build check turns `full_green` into `partial`, and a change to the original repo makes the verdict `error`.

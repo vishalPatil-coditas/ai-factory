@@ -52,14 +52,16 @@ def _last_index(events: list[dict], kind: str) -> int:
 
 
 def _features(events: list[dict]) -> list[dict]:
-    """`[{id, title, status}]`: pending from the Manager, running from feature_start, final from feature_end."""
+    """`[{id, title, status}]`: pending from the Manager, running from feature_start, final from feature_end. A feature
+    that needs others also has `needs` (their ids), and one that was skipped for them has the `reason`."""
     features: dict[str, dict] = {}
     for e in events:
         kind = e.get("kind")
         if kind == "manager":
             features.clear()  # a second plan (changes asked for at the approval step) replaces the first
             for f in e.get("features") or []:
-                features.setdefault(f["id"], {"id": f["id"], "title": f.get("title", ""), "status": "pending"})
+                features.setdefault(f["id"], {"id": f["id"], "title": f.get("title", ""), "status": "pending",
+                                              **({"needs": f["needs"]} if f.get("needs") else {})})
         elif kind == "feature_start":
             f = features.setdefault(e["id"], {"id": e["id"], "title": e.get("title", ""), "status": "pending"})
             f["title"] = e.get("title") or f["title"]
@@ -67,6 +69,12 @@ def _features(events: list[dict]) -> list[dict]:
         elif kind == "feature_end":
             f = features.setdefault(e["id"], {"id": e["id"], "title": "", "status": "pending"})
             f["status"] = e.get("status") or f["status"]
+        elif kind == "feature_skipped":
+            f = features.setdefault(e["id"], {"id": e["id"], "title": e.get("title", ""), "status": "pending"})
+            f["status"], f["reason"] = "skipped", e.get("summary") or ""
+        elif kind == "feature_unblocked" and e.get("id") in features:
+            features[e["id"]]["status"] = "pending"
+            features[e["id"]].pop("reason", None)
     return list(features.values())
 
 
@@ -128,7 +136,9 @@ def _stuck_on(events: list[dict], now_ts: float, questions: list[dict], run_end:
         return "rate limited by the model provider"
     failed = next((e for e in reversed(events) if e.get("kind") == "feature_end" and e.get("status") == "failed"), None)
     if failed and failed["ts"] >= now_ts - FAILED_FEATURE_WINDOW_S:
-        return f"feature {failed.get('id')} failed: {_one_line(failed.get('summary') or 'no summary')}"
+        skipped = [f["id"] for f in _features(events) if f["status"] == "skipped"]
+        return (f"feature {failed.get('id')} failed: {_one_line(failed.get('summary') or 'no summary')}"
+                + (f"; {', '.join(skipped)} skipped" if skipped else ""))
     if run_end and run_end.get("error"):
         return f"error: {_one_line(run_end['error'])}"
     return "nothing"

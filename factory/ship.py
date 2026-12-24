@@ -243,7 +243,8 @@ def review_body(features: list, build: Any, events: list[dict]) -> str:
     for f in features:
         mine = [e for e in events if e.get("feature") == f.id]
         reviewer = {True: "approved", False: "not approved", None: "n/a"}[f.reviewer_approved]
-        lines += [f"### {f.id}: {_one(f.title, 120)}", "", f"- Status: {f.status}", f"- Reviewer: {reviewer}"]
+        lines += [f"### {f.id}: {_one(f.title, 120)}", "", f"- Status: {f.status}"
+                  + (f" ({_one(f.summary, 200)})" if f.status == "skipped" else ""), f"- Reviewer: {reviewer}"]
         reviews = [e for e in mine if e.get("kind") in ("review", "review_capped")]
         changes = (reviews[-1].get("required_changes") or []) if reviews else []
         if changes:

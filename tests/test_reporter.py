@@ -267,6 +267,26 @@ def test_task_line_during_feature():
     assert "task:      2 of 3 · two\n" in render_status_md(status, TEMPLATE, "t", "10:00")
 
 
+def test_a_skipped_feature_shows_its_reason_until_it_is_built():
+    plan = ev("manager", "manager", 1, features=[{"id": "f1", "title": "one"},
+                                                 {"id": "f2", "title": "two", "needs": ["f1"]}], questions=0)
+    events = [ev("run_start", run_id="r1"), plan,
+              ev("feature_start", dt=3, index=1, total=2, id="f1", title="one"),
+              ev("feature_end", dt=4, id="f1", status="failed", summary="tests still failing"),
+              ev("feature_skipped", dt=5, id="f2", title="two", needs=["f1"], summary="needs f1, which failed")]
+    status = build_status(events, NOW)
+    assert status["features"][1] == {"id": "f2", "title": "two", "status": "skipped", "needs": ["f1"],
+                                     "reason": "needs f1, which failed"}
+    assert status["stuck_on"] == "feature f1 failed: tests still failing; f2 skipped"
+    assert status["station"] != "done" and status["features_done"] == 0
+
+    unblocked = [*events, ev("feature_end", dt=6, id="f1", status="done"), ev("feature_unblocked", dt=7, id="f2")]
+    assert build_status(unblocked, NOW)["features"][1] == {"id": "f2", "title": "two", "status": "pending",
+                                                           "needs": ["f1"]}
+    built = [*unblocked, ev("feature_start", dt=8, index=2, total=2, id="f2", title="two")]
+    assert build_status(built, NOW)["features"][1]["status"] == "running"
+
+
 def test_task_line_and_station_after_run_end():
     events = [ev("run_start", run_id="r1"), manager(),
               ev("feature_end", dt=4, id="f1", status="done", new_passed=1, new_total=1,

@@ -152,6 +152,13 @@ def test_done_message_sums_up_the_run():
     assert d["message"] == "verdict full_green, 7/7 features done, 44/44 tests passing"
 
 
+def test_done_message_counts_skipped_features():
+    features = [{"id": "f1", "status": "failed"}, {"id": "f2", "status": "skipped"}, {"id": "f3", "status": "done"}]
+    d = done_event({"type": "heartbeat", "stage": "Green commit"}, "partial",
+                   {"features_done": 1, "task_total": 3, "features": features})
+    assert d["message"] == "verdict partial, 1/3 features done, 1 skipped"
+
+
 # ---- sending ----
 
 def test_an_unreachable_server_never_raises():

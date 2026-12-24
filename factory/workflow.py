@@ -228,6 +228,9 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
             if e.get("title"):
                 f["title"] = _trim(e["title"], 120)
             f["status"] = "running" if e["kind"] == "feature_start" else (e.get("status") or f["status"])
+        elif e.get("kind") in ("feature_skipped", "feature_unblocked") and e.get("id"):  # it needs one that failed
+            f = features.setdefault(str(e["id"]), {"id": str(e["id"]), "title": _trim(e.get("title") or "", 120)})
+            f["status"] = "skipped" if e["kind"] == "feature_skipped" else "pending"
     started = [fid for fid, e in zip(feats, events) if e.get("kind") == "feature_start" and fid]
     current_feature = None
     if started and not any(e.get("kind") == "feature_end" and e.get("id") == started[-1] for e in events):

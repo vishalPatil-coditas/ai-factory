@@ -170,6 +170,18 @@ def test_a_failed_feature_fails_the_stage_that_held_the_work():
     assert g["groups"][0]["status"] == "failed"
 
 
+def test_a_skipped_feature_is_listed_as_skipped_and_runs_no_stage():
+    log = feature(start_run(Log()), "F1", "Tags", end="failed")
+    log("orchestrator", "feature_skipped", id="F2", title="Search", needs=["F1"], summary="needs F1, which failed")
+    g = build_workflow(log.events, None, active=True, now=NOW)
+    assert [(f["id"], f["status"]) for f in g["features"]] == [("F1", "failed"), ("F2", "skipped")]
+    assert g["feature"] == "F1"  # the loop on screen stays the last one that ran
+    picked = build_workflow(log.events, None, active=True, now=NOW, feature="F2")
+    assert {n["status"] for n in picked["nodes"] if n["group"] == "feature"} == {"idle"}
+    log("orchestrator", "feature_unblocked", id="F2")
+    assert build_workflow(log.events, None, active=True, now=NOW)["features"][1]["status"] == "pending"
+
+
 def test_failed_ci_checks_and_optional_steps_after_the_run():
     log = feature(start_run(Log()), "F1", "Tags")
     log("orchestrator", "delivery", branch="factory/r1", ok=True, sha="abc")
