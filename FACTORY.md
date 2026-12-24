@@ -2,7 +2,7 @@
 
 This repo is a software factory. You give it a problem statement and a git repo. It splits the problem into features, builds each one test-first with a team of agents, and delivers the work as commits on a branch `factory/<run id>`. The pipeline is plain Python in a fixed order: no model decides what runs next, and no model decides pass or fail.
 
-This page covers the factory itself. Each run also commits its own `FACTORY.md` and `factory-logs/<run id>/` into the repo it delivers to, with that run's tests, decisions and stalls, built from its event log ([factory/trail.py](factory/trail.py)). How to run it: [INSTRUCTION.md](INSTRUCTION.md). Inside detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
+This page covers the factory itself. Each run also commits its own `FACTORY.md` and `factory-logs/<run id>/` into the repo it delivers to, with that run's tests, decisions and stalls, built from its event log ([factory/trail.py](factory/trail.py)), and its plan as `docs/specs/<run id>.spec.md`. How to run it: [INSTRUCTION.md](INSTRUCTION.md). Inside detail: [docs/ARCHITECTURE.md](docs/ARCHITECTURE.md).
 
 ## 1. How the factory works
 
@@ -30,7 +30,7 @@ Each gate is in the code. A gate that finds a problem reverts to the last green 
 - **The test runner alone decides green.** The Verifier reads the JUnit XML. A crash, a timeout, a missing or unreadable report, a suite that fails to load, or zero tests is never green.
 - **The baseline is protected.** Every test that passed before the run must still pass. A regression is reverted.
 - **Hold-out tests.** These are written together with the visible tests but kept outside the repo while the Coder works. They run once the visible tests are green, and the Coder hears only the names of the ones that fail.
-- **Protected files.** Tests, test config and added skip markers are off limits to the Coder. A change to any of them is reverted.
+- **Protected files.** Tests, test config, saved plans (`*.spec.md`) and added skip markers are off limits to the Coder. A change to any of them is reverted.
 - **Lint and build** run in the loop when the repo has them. A check that already failed on the original code is dropped at the start, so it cannot fail every loop. A failed build at the end turns `full_green` into `partial`. TypeScript compile errors are fixed inside the Coder's session.
 - **Secrets scan** of every added line before each commit, using built-in patterns plus `gitleaks` if it is installed. A hit is never waived.
 - **Security gate.** `semgrep` runs on added lines, and `pip-audit` or `npm audit` on added dependencies, when those tools are installed. A repeat hit is waived but blocks an automatic merge.
@@ -53,6 +53,7 @@ Each gate is in the code. A gate that finds a problem reverts to the last green 
 - **Questions are bounded.** Only blocking questions wait, for at most 120 seconds. After that the Manager's assumption is used and the report says so.
 - **A person decides to ship.** Push, merge and deploy are off by default. Merge needs a full-green verdict, an approving Reviewer, no failed build, and no waived secrets, standards or security hits.
 - **A person can approve the plan before anything is built.** With `approval = "required"` the run posts its plan as `spec.md` and waits. No answer is never a yes: the run stops as `needs_input` and can be resumed. An approval counts only for the exact plan that was read.
+- **The plan is saved in the repo it changes.** Run folders stay on one machine, so the next run could not see why something was built. The plan is now the first commit of a run, the end of the run adds the result, and the next Manager reads the newest ones. It keeps the request's own words, so check it before using a public repo.
 - **No edits after Start.** People may watch, answer questions, approve or send back the plan, stop, resume and send change requests, nothing else.
 
 ## 4. Where it got stuck, and what we did

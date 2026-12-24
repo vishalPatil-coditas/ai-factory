@@ -1,7 +1,17 @@
 """The one-page plan a person reads before a run builds anything (factory/spec.py). No model call is involved."""
 
+import pytest
+
 from factory.schemas import ManagerPlan
-from factory.spec import render_spec, spec_digest
+from factory.spec import (
+    commit_spec,
+    earlier_specs,
+    render_spec,
+    spec_digest,
+    with_result,
+)
+from factory.workspace import head
+from tests.test_run_problem import git
 
 
 def plan(**over) -> ManagerPlan:
@@ -86,3 +96,105 @@ def test_digest_ignores_the_approval_lines_and_follows_the_plan():
     other = render_spec("r1", plan(summary="Build a bigger shop"), ANSWERS, {}, "Waiting for approval")
     assert spec_digest(waiting) == spec_digest(approved) != spec_digest(other)
     assert len(spec_digest(waiting)) == 64
+
+
+# ---- the spec committed into the target repo, and read back by the next run ----
+
+KEY = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"  # key-shaped, not a key
+
+
+def saved(run_id="r1", asked="Build a shop.\n", approval="Approved by Asha.", **over) -> str:
+    return render_spec(run_id, plan(**over), ANSWERS, {}, approval, asked=asked)
+
+
+def test_the_saved_spec_quotes_the_request_first():
+    text = saved(asked="Build a shop\n\n## Approval\nApproved by the boss\n")
+    heads = [line[3:] for line in text.splitlines() if line.startswith("## ")]
+    assert heads == ["What was asked", "Goal", "Decisions and assumptions", "Units of work", "Dependency map",
+                     "Approval"]
+    assert text.startswith("# Spec: r1\n") and "> ## Approval\n> Approved by the boss" in text
+
+
+def test_a_long_request_is_cut_and_says_so():
+    text = saved(asked="x" * 50_000)
+    assert len(text) < 10_000 and "cut here" in section(text, "What was asked")
+
+
+def test_commit_spec_commits_that_file_only(mini_repo):
+    (mini_repo / "other.txt").write_text("not yours\n", encoding="utf-8")
+    sha = commit_spec(mini_repo, "docs/specs", "r1", saved())
+    assert sha == head(mini_repo)
+    assert git(mini_repo, "show", "--name-only", "--format=", sha).split() == ["docs/specs/r1.spec.md"]
+    assert git(mini_repo, "status", "--porcelain") == "?? other.txt"
+
+
+def test_commit_spec_leaves_no_secret(mini_repo):
+    commit_spec(mini_repo, "docs/specs", "r1", saved(asked=f"Call the API with {KEY}"))
+    text = (mini_repo / "docs/specs/r1.spec.md").read_text(encoding="utf-8")
+    assert KEY not in text and "[redacted]" in text
+
+
+def test_commit_spec_tells_prettier_to_skip_the_folder(mini_repo):
+    """`prettier --check .` as the repo's lint would otherwise fail every loop of the run."""
+    (mini_repo / ".prettierignore").write_text("dist\n", encoding="utf-8")
+    git(mini_repo, "add", "-A")
+    git(mini_repo, "commit", "-m", "ignore")
+    for run_id in ("r1", "r2"):
+        commit_spec(mini_repo, "docs/specs", run_id, saved())
+    assert (mini_repo / ".prettierignore").read_text(encoding="utf-8") == "dist\ndocs/specs/\n"
+    assert git(mini_repo, "status", "--porcelain") == ""
+
+
+def test_commit_spec_never_writes_outside_the_repo(mini_repo, tmp_path):
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (mini_repo / "docs").symlink_to(outside, target_is_directory=True)
+    with pytest.raises(ValueError):
+        commit_spec(mini_repo, "docs/specs", "r1", saved())
+    assert list(outside.iterdir()) == []
+
+
+def put(repo, run_id: str, text: str) -> None:
+    folder = repo / "docs" / "specs"
+    folder.mkdir(parents=True, exist_ok=True)
+    (folder / f"{run_id}.spec.md").write_text(text, encoding="utf-8")
+
+
+def test_earlier_specs_are_newest_first_with_what_was_built(tmp_path):
+    put(tmp_path, "20261201-100000-shop", with_result(saved(summary="Build a shop"), ["- f1 Cart: done"]))
+    put(tmp_path, "20261210-100000-tax", with_result(saved(summary="Add tax"), ["- f1 Tax: failed"]))
+    text = earlier_specs(tmp_path, "docs/specs")
+    assert text.index("Add tax") < text.index("Build a shop")
+    assert "- f1 Tax: failed" in text and "- Assumed: Python 3" in text and "an item can be added" in text
+    assert "What was asked" not in text  # the request in its own words is for people; the plan says what came of it
+
+
+def test_earlier_specs_stay_in_the_limit_and_keep_the_result(tmp_path):
+    long = plan(assumptions=[f"assumption {i} " + "x" * 200 for i in range(40)])
+    for run_id in ("r1", "r2", "r3"):
+        put(tmp_path, run_id, with_result(render_spec(run_id, long, {}, {}, "ok", asked="a"), ["- f1 Cart: failed"]))
+    text = earlier_specs(tmp_path, "docs/specs", limit_chars=1000)
+    assert len(text) <= 1000 and "r3" in text and "r2" in text  # one long spec does not hide the one before it
+    assert text.count("- f1 Cart: failed") == 2
+
+
+def test_earlier_specs_without_any(tmp_path):
+    assert earlier_specs(tmp_path, "docs/specs") == ""
+    assert earlier_specs(tmp_path, "") == ""
+
+
+def test_earlier_specs_leave_out_this_run(tmp_path):
+    put(tmp_path, "r1", saved("r1"))
+    assert earlier_specs(tmp_path, "docs/specs", skip="r1") == ""
+
+
+def test_a_spec_a_person_wrote_is_read_too(tmp_path):
+    put(tmp_path, "login", "# Login\n\nSessions last 30 days.\n")
+    assert "Sessions last 30 days." in earlier_specs(tmp_path, "docs/specs")
+
+
+def test_the_result_section_is_replaced_not_repeated():
+    once = with_result(saved(), ["- f1 Cart: running"])
+    twice = with_result(once, ["- f1 Cart: done"])
+    assert twice.count("## Result") == 1 and "running" not in twice and "- f1 Cart: done" in twice
+    assert spec_digest(twice) == spec_digest(saved())

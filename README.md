@@ -11,6 +11,7 @@ Operating it on the day: read [docs/BUILD-GUIDE.md](docs/BUILD-GUIDE.md), sectio
 3. **Analyst.** Reads the file tree, a symbol index and the rules files, and writes `CONTEXT.md`.
 4. **Manager.** Splits the problem into 1 to `max_features` ordered features (3 in `factory.toml`). Besides the Analyst's context it gets excerpts of the source the problem names (`factory/code_sources.py`: names such as `viewMode` for "view mode", found with `git grep`; logged as `manager_inputs`) and only the title and "Applies when" line of each house standard, and it is told to plan the smallest change. It may ask up to 5 questions; you answer them on the screen. Only `blocking` questions pause the run, for at most `question_timeout_s` (default 120 s); the others use the Manager's stated assumption straight away. A blocking question left unanswered also falls back to its assumption.
    - **Plan approval** (off by default, ticked on the New run page): the run writes the plan to `spec.md` in the run folder and waits up to `approval_timeout_s` (30 minutes) for a person to approve it or ask for changes. Nothing is built before that. Asking for changes makes the Manager plan again, for at most `approval_max_rounds` plans. If nobody decides, the run stops as `needs_input`; approve the plan, then resume it. Plans of change requests sent later are approved the same way.
+   - **The spec in the repo** (`spec_dir`, on by default): the plan is committed as `docs/specs/<run id>.spec.md` before the first feature, with the request quoted on top. The next run's Manager reads the newest ones. See [The spec of each run](#the-spec-of-each-run).
 5. **Per feature**, in order, each on top of the last green commit:
    - **Planner**: a plan of up to 6 tasks.
    - **Test writer**: tests the coder can see, plus a **hold-out** file of edge-case tests the coder never sees. Both are checked to fail for the right reason before any code is written.
@@ -147,6 +148,14 @@ Three places, so that any way the organisers collect the code finds it:
 2. **A local branch `factory/<run id>`** in the pristine repo (the clone in `workspace/`, or the local path you gave). It is updated after each finished feature. The branch you have checked out and its files are never touched. Check it out with `git -C <repo> checkout factory/<run id>`.
 3. **Pushed** to branch `factory/<run id>` on the original URL, only if the repo was given as a URL and you passed `--push` or ticked the push box. With a local path, `--push` or the box pushes nothing. A failed push is logged and shown, never fatal.
 
+### The spec of each run
+
+`docs/specs/<run id>.spec.md` travels with the code: what was asked, the goal, decisions and assumptions, units of work with their criteria, the dependency map and who approved the plan. It is committed on its own, before any test or code. With `trail = true` the end of the run adds the change requests it took and a Result section with the status of each unit. The Manager of a later run gets up to 4,000 characters of the newest specs as earlier decisions; where they disagree with the code, the code wins.
+
+- **It holds the request in the words it was written in.** Secrets are redacted, client names and details are not. Check that before you use a public repo, or set `spec_dir = ""`. The trail (`factory-logs/`) also holds the problem text and has its own switch, `trail`.
+- The Coder cannot change `*.spec.md` files, in any stack.
+- A spec that cannot be saved never stops a run: when the repo ignores the folder, or its lint rejects the file, the run goes on without it and the report says why. A `.prettierignore` in the repo gets a line for the folder.
+
 **Delivery after the push** (needs the [GitHub CLI](https://cli.github.com) signed in with `gh auth login`, scopes `repo` and `workflow`). At the end of a run the factory builds the code once (the build check: `npm run build` or `tsc --noEmit`, `compileall` for Python, Gradle or Maven without tests; a failed build turns `full_green` into `partial`). When the repo is a GitHub URL and the push worked, it then opens a pull request from `factory/<run id>` with the run report as its body (a draft unless the verdict is `full_green` and the build did not fail), updates that pull request on a resume, and posts the factory's review (reviewer verdict, required changes, standards hits, build result) as a comment. **Merging is off by default.** With `--merge` it waits for the repo's checks and squash-merges only if the verdict is `full_green`, the Reviewer approved every feature, the build did not fail, and no secrets or waived standards hit was recorded; it never uses `--admin` or `--auto`, and a repo that requires a human approval is left for a person. With `--deploy` it then runs the repo's deploy workflow (`deploy_workflow` in `factory.toml`, else any active workflow with "deploy" in its name) and waits for it. Every step is shown in the report's *Delivery* section and on the run page; a failed step is logged, never fatal.
 
 The runs folder is `../factory-runs` next to this repo (override with the environment variable `FACTORY_RUNS_ROOT`). A run folder holds:
@@ -198,6 +207,7 @@ Agents never call a provider directly; they use four aliases through the proxy. 
 | `approval` | `off` | `required` = wait for a person to approve the plan before anything is built |
 | `approval_timeout_s` | 1800 | How long to wait for that; then the run stops and can be resumed |
 | `approval_max_rounds` | 3 | Plans shown for one problem before the run stops |
+| `spec_dir` | `docs/specs` | Folder in the target repo for each run's plan; it holds the request's own words. Empty = off |
 | `push` | false | Push `factory/<run id>` to the repo URL |
 | `build_check` | true | Build the finished code once at the end (a failed build turns `full_green` into `partial`) |
 | `pr` / `pr_review` | true / true | With push: open a pull request / post the factory's review comment on it |

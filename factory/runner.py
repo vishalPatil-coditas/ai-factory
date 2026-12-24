@@ -38,7 +38,10 @@ from factory.reporter import (
 from factory.questions import ANSWERS_FILE, QUESTIONS_FILE, read_answers
 from factory.schemas import Feature, ManagerPlan, Question
 from factory.ship import ShipInput, github_repo
-from factory.spec import render_spec
+from factory.spec import (
+    EARLIER_HEADING, NOT_APPROVED, approved_text, commit_spec, earlier_specs, render_spec, spec_file,
+)
+from factory.stacks import SPEC_SUFFIX
 from factory.state import FeatureState, RunState, load_state, save_state
 from factory.status_push import push_status
 from factory.supersede import INITIAL, ImpactInput
@@ -294,6 +297,7 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
     try:
         try:
             if (resumed or _prepare(s)) and _approval_gate(s):
+                _save_spec(s)
                 _run_features(s)
                 verdict = _verdict(s.state.features)
             else:
@@ -458,6 +462,40 @@ def _replan(s: _Session) -> bool:
     return _plan(s, problem, test_ids)
 
 
+def _save_spec(s: _Session) -> None:
+    """Commit the plan into the repo before the first feature (settings.spec_dir). It becomes the last green commit, so
+    a resume keeps it. The run goes on without it when the repo ignores the folder or its own lint rejects the file."""
+    repo, state, plan = s.paths.repo, s.state, s.plan
+    if not s.settings.spec_dir or plan is None:
+        return
+    name = f"{s.settings.spec_dir}/{state.run_id}{SPEC_SUFFIX}"
+    before = head(repo)
+    try:
+        if spec_file(repo, s.settings.spec_dir, state.run_id).exists():  # a resumed run
+            return
+        answers, answered = _read_answers_used(s.paths)
+        approved = _decisions(s, INITIAL, "approve")
+        text = render_spec(state.run_id, plan, {"answers": answers, "answered": answered},
+                           _read_record(s.paths.run_dir / "impact.json"),
+                           f"{approved_text(approved[-1])}." if approved else NOT_APPROVED, asked=s.problem)
+        sha = commit_spec(repo, s.settings.spec_dir, state.run_id, text)
+        lint = s.settings.lint_cmd or (state.profile.lint_cmd if state.profile else [])
+        if lint and not run_lint(repo, lint)[0]:  # it passed on the original code: every loop would fail it now
+            raise FactoryError("the repo's lint rejects the file")
+    except Exception as exc:
+        s.log.log(AGENT, "spec_saved", ok=False, path=name, error=redact_url(f"{type(exc).__name__}: {exc}")[:500])
+        _best_effort(s.log, "spec_reset", _drop_spec, repo, s.settings.spec_dir, state.run_id, before)
+        return
+    state.last_green_sha = sha
+    save_state(s.paths.run_dir, state)
+    s.log.log(AGENT, "spec_saved", ok=True, path=name, sha=sha)
+
+
+def _drop_spec(repo: Path, spec_dir: str, run_id: str, sha: str) -> None:
+    reset_hard(repo, sha)
+    spec_file(repo, spec_dir, run_id).unlink(missing_ok=True)  # a reset leaves a file the repo ignores
+
+
 def _read_record(path: Path) -> dict:
     """What the impact check saved ({"impact", "retired", ...}); {} when it did not run."""
     try:
@@ -465,13 +503,6 @@ def _read_record(path: Path) -> dict:
     except (OSError, ValueError):
         return {}
     return data if isinstance(data, dict) else {}
-
-
-def approved_text(record: dict) -> str:
-    when = datetime.fromtimestamp(record["ts"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
-    rounds = "1 round" if record["round"] == 1 else f"{record['round']} rounds"
-    who = f"{record['by']} (a typed name, not checked)" if record["by"] else "a person who gave no name"
-    return f"Approved by {who} at {when} after {rounds}"
 
 
 def _read_impact(paths: RunPaths) -> dict:
@@ -928,8 +959,11 @@ def _manager_inputs(s: _Session, problem: str) -> tuple[str, str]:
     excerpts = source_excerpts(s.paths.repo, problem, s.state.profile)
     if excerpts:
         context = f"{context.rstrip()}\n\n{excerpts}"
+    earlier = earlier_specs(s.paths.repo, s.settings.spec_dir, skip=s.state.run_id)
+    if earlier:
+        context = f"{context.rstrip()}\n\n{EARLIER_HEADING}\n\n{earlier}\n"
     files = [line[4:] for line in excerpts.splitlines() if line.startswith("--- ")]
-    s.log.log(AGENT, "manager_inputs", source_files=files, source_chars=len(excerpts))
+    s.log.log(AGENT, "manager_inputs", source_files=files, source_chars=len(excerpts), earlier_spec_chars=len(earlier))
     return context, manager_rules(s.rules)
 
 
@@ -1057,7 +1091,7 @@ def _write_trail(s: _Session, verdict: str, browser: dict | None) -> None:
     shots = [Path(p) for p in (browser or {}).get("screenshots") or []]
     try:
         sha = trail.write_trail(s.paths.repo, s.paths.run_dir, s.state, s.log.read(), verdict, s.problem,
-                                PROMPTS_DIR, shots)
+                                PROMPTS_DIR, shots, s.settings.spec_dir)
     except Exception as exc:  # the trail never costs the delivery
         s.log.log(AGENT, "trail", ok=False, error=redact_url(f"{type(exc).__name__}: {exc}")[:500])
         _best_effort(s.log, "trail_reset", reset_hard, s.paths.repo, s.state.last_green_sha or s.state.start_sha)
@@ -1123,7 +1157,7 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
     lines += [f"Final commit: {outcome.final_sha or 'n/a'}"]
     if not for_pr:
         lines.append(f"Run copy: {paths.repo}")
-    lines += [human_input_line(status["human_input"]), _approval_line(paths, state), ""]
+    lines += [human_input_line(status["human_input"]), _approval_line(paths, state), *_spec_line(events), ""]
     end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
     if end and end.get("error"):
         lines += [f"ERROR: {end['error']}", ""]
@@ -1222,6 +1256,13 @@ def _approval_line(paths: RunPaths, state: RunState) -> str:
     if (approval.read_request(paths.run_dir) or {}).get("state") == "open":
         return "Plan: waiting for approval, nothing was built (see spec.md); approve it, then resume the run"
     return "Plan: not approved by a person (the approval step was off)"
+
+
+def _spec_line(events: list[dict]) -> list[str]:
+    saved = next((e for e in reversed(events) if e.get("kind") == "spec_saved"), None)
+    if saved is None:
+        return []
+    return [f"Spec: {saved['path']}" if saved.get("ok") else f"Spec: NOT saved in the repo ({saved.get('error')})"]
 
 
 def _approvals_section(state: RunState) -> list[str]:

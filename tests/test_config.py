@@ -138,3 +138,15 @@ def test_unknown_key_in_factory_toml_fails_loudly(tmp_path):
     (tmp_path / "factory.toml").write_text("fix_loop_capp = 3\n")  # typo
     with pytest.raises(ValidationError, match="fix_loop_capp"):
         load_settings(tmp_path / "factory.toml")
+
+
+@pytest.mark.parametrize("folder", ["/srv/specs", "../specs", "docs/../../specs", ".git/specs", "C:/specs", "~/specs"])
+def test_spec_dir_has_to_be_a_folder_inside_the_repo(folder):
+    with pytest.raises(ValidationError, match="folder inside the repo"):
+        Settings(runs_root="runs", spec_dir=folder)
+
+
+def test_spec_dir_is_kept_in_one_form():
+    assert Settings(runs_root="runs").spec_dir == "docs/specs"
+    assert Settings(runs_root="runs", spec_dir="notes\\specs/").spec_dir == "notes/specs"
+    assert Settings(runs_root="runs", spec_dir="").spec_dir == ""

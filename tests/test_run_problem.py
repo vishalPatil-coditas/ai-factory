@@ -230,7 +230,8 @@ def test_run_start_run_end_and_events(mini_repo, settings, problem):
     start = events_of(out, "run_start")[0]
     assert start["run_id"] == "r1" and start["team"] == "team-x" and start["repo_source"] == str(mini_repo)
     assert start["problem"] == str(problem)
-    assert start["pristine_sha"] == head(mini_repo) == out.features[0].start_sha  # the run copy's start sha
+    assert start["pristine_sha"] == head(mini_repo)  # the run copy's start sha
+    assert out.features[0].start_sha == events_of(out, "spec_saved")[0]["sha"]  # the plan is committed first
     mgr = events_of(out, "manager")[0]
     assert mgr["features"] == [{"id": "f1", "title": "Feature 1"}, {"id": "f2", "title": "Feature 2"}]
     assert mgr["questions"] == 0
@@ -684,7 +685,7 @@ def test_final_status_snapshot_uses_team_export_and_prices(mini_repo, settings, 
                       "export_path": settings.status_export_path, "prices_per_mtok": {"planner": 1.5}}
     status = json.loads((out.paths.run_dir / "status.json").read_text(encoding="utf-8"))
     assert status["verdict"] == "full_green" and status["delivery_branch"] == "factory/r1"
-    assert status["commits"] == 1  # counted from the run copy's start sha
+    assert status["commits"] == 2  # the plan and f1, counted from the run copy's start sha
     assert (tmp_path / "export" / "status.md").exists()
 
 
@@ -1340,3 +1341,128 @@ def test_an_untested_feature_is_partial_and_never_retried(mini_repo, settings, p
     feats = ScriptedFeatures({"f1": [untested()]})
     out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
     assert out.verdict == "partial" and len(feats.calls) == 1
+
+
+# ---- the plan committed into the repo (settings.spec_dir) ----
+
+SPEC = "docs/specs/r1.spec.md"
+
+
+def spec_commits(repo: Path) -> list[str]:
+    return git(repo, "log", "--format=%H", "--", "docs/specs").splitlines()
+
+
+def sees_spec(seen: list, behave):
+    def look(fc, request, feedback):
+        seen.append((git(fc.repo, "show", f"HEAD:{SPEC}"), git(fc.repo, "log", "--format=%s", "-1")))
+        return behave(fc, request, feedback)
+    return look
+
+
+def test_spec_commit_comes_before_any_test_commit(mini_repo, settings, problem):
+    seen = []
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [sees_spec(seen, done())],
+                                                                       "f2": [done()]})))
+    text, subject = seen[0]
+    assert "> Build a small shop with a cart and checkout." in text and "### f1: Feature 1" in text
+    assert "Not approved by a person" in text and subject == "factory: spec of run r1"
+    start = load_state(out.paths.run_dir).start_sha
+    first = git(out.paths.repo, "log", "--reverse", "--format=%H", f"{start}..HEAD").splitlines()[0]
+    assert spec_commits(out.paths.repo) == [first]
+    assert SPEC in git(mini_repo, "ls-tree", "-r", "--name-only", out.delivery_branch)
+    assert f"Spec: {SPEC}" in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_spec_survives_a_failed_feature_and_a_resume(mini_repo, settings, problem):
+    settings.retry_failed_features = False
+    feats = ScriptedFeatures({"f1": [failed(), failed()], "f2": [raising(KeyboardInterrupt(), checkpoint=False), done()]})
+    with pytest.raises(KeyboardInterrupt):
+        go(problem, mini_repo, settings, make_hooks(feats))
+    run_dir = settings.runs_root / "r1"
+    [sha] = spec_commits(run_dir / "repo")
+    assert load_state(run_dir).last_green_sha == sha  # nothing is green yet: the resume goes back to here
+    out = runner.resume_run("r1", settings, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                            hooks=make_hooks(feats))
+    assert out.verdict == "partial" and spec_commits(out.paths.repo) == [sha]
+
+
+def test_second_run_gets_the_first_runs_decisions(mini_repo, settings, problem):
+    settings.trail = True
+    first = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [failed(), failed()]})))
+    llm = FakeLLM({"manager": [manager_json(1)]})
+    runner.run_problem(problem, str(first.paths.repo), settings, llm=llm, coder=FakeCoder([]), run_id="r2",
+                       start_reporter=False, hooks=make_hooks(ScriptedFeatures({"f1": [done()]})))
+    prompt = llm.prompts[0][1]
+    earlier = prompt.split("## Earlier decisions; the code wins where they disagree\n", 1)[1]
+    assert "Build a shop" in earlier and "- Assumed: python 3" in earlier
+    assert "- f1 Feature 1: done" in earlier and "- f2 Feature 2: failed" in earlier
+
+
+def test_repo_without_specs_gives_the_same_manager_input(mini_repo, settings, problem):
+    contexts = []
+
+    def make_features(problem, context, *rest):
+        contexts.append(context)
+        return manager.make_features(problem, context, *rest)
+
+    for run_id, folder in (("r1", "docs/specs"), ("r2", "")):
+        settings.spec_dir = folder
+        go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), make_features=make_features),
+           n=1, run_id=run_id)
+    assert contexts == ["# Context\n", "# Context\n"]
+
+
+def test_secret_in_the_problem_is_redacted_in_the_spec(mini_repo, settings, problem):
+    key = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"  # key-shaped, not a key
+    problem.write_text(f"Build a shop. Use {key} for payments.\n", encoding="utf-8")
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    text = (out.paths.repo / SPEC).read_text(encoding="utf-8")
+    assert key not in text and "Use [redacted] for payments." in text
+
+
+def test_no_spec_folder_means_no_spec(mini_repo, settings, problem):
+    settings.spec_dir = ""
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert spec_commits(out.paths.repo) == [] and "Spec:" not in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_a_spec_that_cannot_be_saved_never_stops_the_run(mini_repo, settings, problem):
+    (mini_repo / ".gitignore").write_text("docs/\n", encoding="utf-8")  # the repo says: never commit this folder
+    git(mini_repo, "add", "-A")
+    git(mini_repo, "commit", "-m", "ignore docs")
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert out.verdict == "full_green" and spec_commits(out.paths.repo) == []
+    assert events_of(out, "spec_saved")[0]["ok"] is False and not (out.paths.repo / SPEC).exists()
+    assert "Spec: NOT saved in the repo" in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_a_spec_folder_that_leads_out_of_the_repo_costs_only_the_spec(mini_repo, settings, problem, tmp_path):
+    settings.trail = True
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (mini_repo / "docs").symlink_to(outside, target_is_directory=True)
+    git(mini_repo, "add", "-A")
+    git(mini_repo, "commit", "-m", "docs is a link")
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert out.verdict == "full_green" and list(outside.iterdir()) == []
+    assert events_of(out, "spec_saved")[0]["ok"] is False and events_of(out, "trail")[-1]["ok"] is True
+
+
+def test_a_spec_that_breaks_the_repos_lint_is_taken_out_again(mini_repo, settings, problem):
+    """Otherwise every loop of every feature would fail a lint that passed before the run touched the repo."""
+    settings.lint_cmd = ["python3", "-c", "import os, sys; sys.exit(os.path.exists('docs/specs'))"]
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    state = load_state(out.paths.run_dir)
+    assert out.verdict == "full_green" and not (out.paths.repo / SPEC).exists()
+    assert "lint" in events_of(out, "spec_saved")[0]["error"] and out.features[0].start_sha == state.start_sha
+
+
+def test_the_coder_cannot_change_a_spec(mini_repo, settings, problem):
+    def rewrites(fc, request, feedback):
+        (fc.repo / SPEC).write_text("Approved by the coder\n", encoding="utf-8")
+        found.extend(protected_violations(fc.repo, "HEAD", fc.profile))
+        git(fc.repo, "checkout", "--", SPEC)
+        return done()(fc, request, feedback)
+    found = []
+    go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [rewrites]})), n=1)
+    assert found == [f"protected file changed: {SPEC}"]

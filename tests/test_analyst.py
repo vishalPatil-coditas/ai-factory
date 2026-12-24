@@ -249,3 +249,14 @@ def test_rules_get_the_sunset_package_name_the_repo_uses(mini_repo, tmp_path):
     _commit(mini_repo, "sunset")
     out = collect_rules(mini_repo, rules)
     assert 'from "@acme/sunset-ui"' in out and "{{SUNSET_PACKAGE}}" not in out
+
+
+def test_a_saved_spec_is_not_a_rules_file(mini_repo):
+    """A run id ends with the problem file's name, so a spec can match `docs/**/*standard*`."""
+    folder = mini_repo / "docs" / "specs"
+    folder.mkdir(parents=True)
+    (folder / "20261224-100000-coding-standards.spec.md").write_text("# Spec\nold plan\n", encoding="utf-8")
+    (folder / "coding-standards.md").write_text("use tabs\n", encoding="utf-8")
+    subprocess.run(["git", "add", "-A"], cwd=mini_repo, check=True)
+    rules = collect_rules(mini_repo, None)
+    assert "use tabs" in rules and "old plan" not in rules

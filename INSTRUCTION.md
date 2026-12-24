@@ -185,6 +185,10 @@ At the end of a run that built something (and before each mid-run push), the fac
 
 To switch the trail off, set `trail = false` in `factory.toml`. The code is in `factory/trail.py`.
 
+The run's plan is saved separately, as **`docs/specs/<run id>.spec.md`**, in a commit of its own before the first feature. The trail adds the change requests and the result to it at the end. The next run on the same repo reads the newest specs, so start it from a branch that has them. Set `spec_dir` in `factory.toml` to another folder, or to `""` to switch it off.
+
+Both hold the problem statement in its own words. Secrets are redacted, client names and details are not: check the text before you use a public repo.
+
 Exit codes of `run` and `resume`: 0 for `full_green` or `partial`, 2 for `no_progress`, 1 for anything else, 130 after Ctrl+C.
 
 ## 7. Settings you are likely to change

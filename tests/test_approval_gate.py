@@ -174,7 +174,9 @@ def test_replanning_puts_removed_tests_back_first(mini_repo, gated, problem):  #
     assert out.verdict == "full_green" and seen == [False, True]
     assert "test_add_negative" in person.specs[0].split("## Units of work")[0]
     state = load_state(out.paths.run_dir)
-    assert state.superseded == [] and out.features[0].start_sha == state.start_sha
+    assert state.superseded == []
+    changed = git(out.paths.repo, "diff", "--name-only", state.start_sha, out.features[0].start_sha)
+    assert changed.split() == ["docs/specs/r1.spec.md"]  # the saved plan, and no removed test
 
 
 def test_answers_to_the_first_plan_do_not_answer_the_second(mini_repo, gated, problem):  # noqa: F811
@@ -297,3 +299,29 @@ def test_change_requests_run_as_today_with_the_gate_off(mini_repo, settings, pro
     person = Person()
     out = run(problem, mini_repo, settings, feats, manager=[manager_json(1), change_json("Coupons")], person=person)
     assert out.verdict == "full_green" and person.specs == [] and len(out.features) == 2
+
+
+# ---- the approved plan in the repo ----
+
+def test_the_committed_spec_names_who_approved(mini_repo, gated, problem):  # noqa: F811
+    out = run(problem, mini_repo, gated, two_done(), person=Person(("change", "Smaller."), APPROVE),
+              manager=[manager_json(2), manager_json(2)])
+    text = (out.paths.repo / "docs/specs/r1.spec.md").read_text(encoding="utf-8")
+    assert "Approved by Asha (a typed name, not checked)" in text and "after 2 rounds" in text
+
+
+def test_a_run_that_stops_at_the_gate_leaves_no_spec(mini_repo, gated, problem):  # noqa: F811
+    out = run(problem, mini_repo, gated, two_done())
+    assert head(out.paths.repo) == load_state(out.paths.run_dir).start_sha
+    assert not (out.paths.repo / "docs").exists() and not (mini_repo / "docs").exists()
+
+
+def test_the_final_spec_shows_work_that_a_change_request_added(mini_repo, gated, problem):  # noqa: F811
+    gated.trail = True
+    feats = ScriptedFeatures({"f1": [sends("Add coupons.")], "f2": [done()]})
+    out = run(problem, mini_repo, gated, feats, manager=[manager_json(1), change_json("Coupons")],
+              person=Person(APPROVE, APPROVE))
+    text = (out.paths.repo / "docs/specs/r1.spec.md").read_text(encoding="utf-8")
+    added = text.split("## Added while the run was going\n", 1)[1]
+    assert "### f2: Coupons" in added and "> Add coupons." in added and "Approved by Asha" in added
+    assert "- f1 Feature 1: done" in added.split("## Result\n", 1)[1]
