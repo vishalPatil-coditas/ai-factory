@@ -52,7 +52,7 @@ MAX_LINKS = 5
 STAGE_LABEL = {s["id"]: s["label"] for s in STAGES if not s.get("side")}  # the trail is a side output, not a step
 FIRST_STAGE = next(iter(STAGE_LABEL.values()))
 _QUIET_KINDS = QUIET_KINDS  # our own log lines: not progress, and they must not wake us
-_INTERVENTION_KINDS = ("questions_done", "change_request", "run_resume")
+_INTERVENTION_KINDS = ("questions_done", "change_request", "run_resume", "approval_done")
 
 Opener = Callable[..., Any]  # urllib.request.urlopen(request, timeout=...)
 
@@ -112,7 +112,7 @@ def floor_status(status: dict) -> str:
         return "blocked"
     if verdict is not None:
         return "done"
-    if status.get("questions"):
+    if status.get("questions") or status.get("approval"):
         return "waiting_on_human"
     if str(status.get("stuck_on") or "").startswith("error"):
         return "blocked"
@@ -124,10 +124,10 @@ def _one_line(text: object, limit: int) -> str:
 
 
 def interventions(events: list[dict]) -> int:
-    """Running total of times a person answered, resumed or asked for a change."""
+    """Running total of times a person answered, resumed, decided on a plan or asked for a change."""
     human = human_input(events)
     changes = sum(1 for e in events if e.get("kind") == "change_request")
-    return len(human["answered"]) + human["resumes"] + changes
+    return len(human["answered"]) + human["resumes"] + human.get("decisions", 0) + changes
 
 
 def usage(events: list[dict], prices: dict[str, float] | None = None) -> dict:
@@ -214,6 +214,9 @@ def done_event(final: dict, verdict: str, status: dict) -> dict:
     parts = [f"verdict {verdict}"]
     if status.get("task_total") is not None:
         parts.append(f"{status.get('features_done') or 0}/{status['task_total']} features done")
+    skipped = sum(f.get("status") == "skipped" for f in status.get("features") or [])
+    if skipped:
+        parts.append(f"{skipped} skipped")
     tests = final.get("tests")
     if tests:
         parts.append(f"{tests['passed']}/{tests['passed'] + tests['failed']} tests passing")
@@ -229,6 +232,8 @@ def intervention_event(e: dict, total: int) -> dict:
         message = f"answered {len(e.get('answered') or [])} question(s)"
     elif kind == "run_resume":
         message = "a person resumed the run"
+    elif kind == "approval_done":
+        message = "a person " + ("approved the plan" if e.get("action") == "approve" else "asked for changes to the plan")
     else:
         message = "a person sent a change request"
     return {"type": "human_intervention", "message": message, "human_interventions": total}
@@ -311,7 +316,9 @@ class FloorReporter:
         kind = e.get("kind")
         if kind in _QUIET_KINDS:
             return
-        if kind in _INTERVENTION_KINDS and (kind != "questions_done" or e.get("answered")):
+        nobody = (kind == "questions_done" and not e.get("answered")) or \
+            (kind == "approval_done" and e.get("action") == "none")  # a wait that ran out
+        if kind in _INTERVENTION_KINDS and not nobody:
             self._queue.append({"_intervention": e})
         elif kind in ("pr", "deploy"):
             artifact = artifact_event(e)

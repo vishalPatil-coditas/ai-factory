@@ -36,7 +36,8 @@ STAGES: list[dict] = [
     {"id": "manager", "label": "Manager", "sub": "splits into features", "group": None, "slot": (0, 3),
      "kinds": ("manager", "questions_posted", "questions_wait", "questions_done", "questions_skipped",
                "change_request", "change_request_failed", "change_request_planned", "change_impact",
-               "change_impact_failed"), "agents": ("manager", "change_impact")},
+               "change_impact_failed", "approval_requested", "approval_wait", "approval_done", "approval_skipped",
+               "approval_stop", "size_stop"), "agents": ("manager", "change_impact")},
     {"id": "planner", "label": "Planner", "sub": "writes the plan", "group": "feature", "slot": (1, 0),
      "kinds": ("feature_start",), "agents": ("planner",)},
     {"id": "test_writer", "label": "Test Writer", "sub": "visible + hold-out", "group": "feature", "slot": (1, 1),
@@ -45,13 +46,14 @@ STAGES: list[dict] = [
     {"id": "coder", "label": "Coder", "sub": "Aider, guarded edits", "group": "feature", "slot": (1, 2),
      "kinds": ("destructive_blocked",), "agents": ("coder",)},
     {"id": "verifier", "label": "Verifier", "sub": "runs full suite", "group": "feature", "slot": (1, 3),
-     "kinds": ("verify", "revert"), "agents": ("verifier",)},
+     "kinds": ("verify", "revert", "flaky_tests"), "agents": ("verifier",)},
     {"id": "holdout", "label": "Hold-out check", "sub": "Coder never sees", "group": "feature", "slot": (2, 3),
      "kinds": ("holdout_check",), "agents": ()},
     {"id": "scans_review", "label": "Scans + review", "sub": "3 scans, then review", "group": "feature",
      "slot": (2, 2),
      "kinds": ("secrets_found", "standards_found", "standards_waived", "security_found", "security_waived",
-               "security_advisory", "review", "review_capped", "review_uncited_dropped"), "agents": ("reviewer",)},
+               "security_advisory", "review", "review_capped", "review_uncited_dropped",
+               "review_partial"), "agents": ("reviewer",)},
     {"id": "commit", "label": "Green commit", "sub": "checkpoint saved", "group": "feature", "slot": (2, 1),
      "kinds": ("checkpoint", "feature_end"), "agents": ()},
     {"id": "delivery", "label": "Delivery", "sub": "branch in your repo", "group": None, "slot": (3, 1),
@@ -101,7 +103,7 @@ EDGES: list[tuple[str, str, str, str | None]] = [
 
 # Agents that only orchestrate: their events are placed by kind, and an unplaced one is not a new stage.
 INFRA_AGENTS = ("orchestrator", "runner", "ship", "reporter")
-_PREFIX_STAGE = (("tests_", "test_writer"), ("questions_", "manager"), ("change_", "manager"),
+_PREFIX_STAGE = (("tests_", "test_writer"), ("questions_", "manager"), ("approval_", "manager"), ("change_", "manager"),
                  ("pristine_", "intake"), ("pr_", "pr"))
 FEATURE_KINDS = ("feature_start", "feature_end", "feature_error")
 SERVICE_STAGES = {"github": ("delivery", "build_check", "pr", "ci_checks", "merge", "deploy"),
@@ -227,6 +229,9 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
             if e.get("title"):
                 f["title"] = _trim(e["title"], 120)
             f["status"] = "running" if e["kind"] == "feature_start" else (e.get("status") or f["status"])
+        elif e.get("kind") in ("feature_skipped", "feature_unblocked") and e.get("id"):  # it needs one that failed
+            f = features.setdefault(str(e["id"]), {"id": str(e["id"]), "title": _trim(e.get("title") or "", 120)})
+            f["status"] = "skipped" if e["kind"] == "feature_skipped" else "pending"
     started = [fid for fid, e in zip(feats, events) if e.get("kind") == "feature_start" and fid]
     current_feature = None
     if started and not any(e.get("kind") == "feature_end" and e.get("id") == started[-1] for e in events):
@@ -259,11 +264,12 @@ def build_workflow(events: list[dict], status: dict | None, *, active: bool, now
     current = stages[last_idx] if (running_run and last_idx is not None) else None
     if current and not in_scope(last_idx, current):
         current = None  # the run is busy in another feature than the one on screen
-    questions_open = False
+    questions_open = False  # the Manager's questions, or its plan at the approval step
     for e in events:
-        if e.get("kind") == "questions_wait":
+        if e.get("kind") in ("questions_wait", "approval_wait"):
             questions_open = True
-        elif e.get("kind") in ("questions_done", "questions_skipped", "run_end", "run_start", "run_resume"):
+        elif e.get("kind") in ("questions_done", "questions_skipped", "approval_done", "run_end", "run_start",
+                               "run_resume"):
             questions_open = False
 
     # failures: the stage that owned the work when a feature or the run failed
@@ -499,6 +505,14 @@ def _specialise(nid, mine, inputs, outputs, metrics, status, delivery, guards, f
         asked = last("questions_posted")
         if asked:
             inputs["questions"] = _trim(asked.get("ids"))
+        shown = last("approval_requested")
+        if shown:
+            done = last("approval_done") or {}
+            state = {"approve": f"approved by {done.get('by') or 'a person'}", "change": "changes asked for",
+                     "none": "nobody decided"}.get(done.get("action"), "waiting")
+            if done.get("digest") != shown.get("digest") or (done.get("ts") or 0) < (shown.get("ts") or 0):
+                state = "waiting"
+            inputs["approval"] = _trim(f"round {shown.get('round')}, {state}")
     elif nid == "planner" and selected:
         f = features.get(selected, {})
         inputs.update({"feature": selected, "title": f.get("title")})

@@ -267,6 +267,26 @@ def test_task_line_during_feature():
     assert "task:      2 of 3 · two\n" in render_status_md(status, TEMPLATE, "t", "10:00")
 
 
+def test_a_skipped_feature_shows_its_reason_until_it_is_built():
+    plan = ev("manager", "manager", 1, features=[{"id": "f1", "title": "one"},
+                                                 {"id": "f2", "title": "two", "needs": ["f1"]}], questions=0)
+    events = [ev("run_start", run_id="r1"), plan,
+              ev("feature_start", dt=3, index=1, total=2, id="f1", title="one"),
+              ev("feature_end", dt=4, id="f1", status="failed", summary="tests still failing"),
+              ev("feature_skipped", dt=5, id="f2", title="two", needs=["f1"], summary="needs f1, which failed")]
+    status = build_status(events, NOW)
+    assert status["features"][1] == {"id": "f2", "title": "two", "status": "skipped", "needs": ["f1"],
+                                     "reason": "needs f1, which failed"}
+    assert status["stuck_on"] == "feature f1 failed: tests still failing; f2 skipped"
+    assert status["station"] != "done" and status["features_done"] == 0
+
+    unblocked = [*events, ev("feature_end", dt=6, id="f1", status="done"), ev("feature_unblocked", dt=7, id="f2")]
+    assert build_status(unblocked, NOW)["features"][1] == {"id": "f2", "title": "two", "status": "pending",
+                                                           "needs": ["f1"]}
+    built = [*unblocked, ev("feature_start", dt=8, index=2, total=2, id="f2", title="two")]
+    assert build_status(built, NOW)["features"][1]["status"] == "running"
+
+
 def test_task_line_and_station_after_run_end():
     events = [ev("run_start", run_id="r1"), manager(),
               ev("feature_end", dt=4, id="f1", status="done", new_passed=1, new_total=1,
@@ -609,3 +629,47 @@ def test_status_snapshot_carries_guardrails_and_usage():
     status = build_status([{"kind": "run_start", "ts": 0, "agent": "orchestrator"}], NOW)
     assert status["guardrails"]["destructive"]["blocked"] == 0
     assert status["usage_by_agent"] == {}
+
+
+# ---- the approval step ----
+
+def _asked(round_no=1, dt=1.0):
+    return [ev("approval_requested", "manager", dt, digest="d1", round=round_no),
+            ev("approval_wait", "manager", dt, digest="d1", timeout_s=1800, deadline_ts=NOW.timestamp() + 600)]
+
+
+def test_an_open_approval_shows_in_the_status_and_on_the_floor():
+    from factory.floor import floor_status
+    status = build_status([ev("run_start", run_id="r"), *_asked()], NOW)
+    assert status["approval"] == {"digest": "d1", "round": 1, "deadline_ts": NOW.timestamp() + 600}
+    assert status["stuck_on"] == "waiting for approval of the plan, 10m left"
+    assert floor_status(status) == "waiting_on_human"
+
+
+@pytest.mark.parametrize("after", [
+    ev("approval_done", "manager", 2.0, digest="d1", action="approve", by="Asha", note=""),
+    ev("run_end", "orchestrator", 2.0, verdict="needs_input"),
+    ev("run_resume", "orchestrator", 2.0),
+])
+def test_a_closed_approval_is_not_waiting(after):
+    from factory.floor import floor_status
+    status = build_status([ev("run_start", run_id="r"), *_asked(), after], NOW)
+    assert status["approval"] is None and "approval" not in status["stuck_on"]
+    assert floor_status(status) != "waiting_on_human"
+
+
+def test_human_input_counts_decisions_on_plans():
+    from factory.reporter import human_input_line
+    events = [ev("run_start", run_id="r"), *_asked(),
+              ev("approval_done", "manager", 2.0, digest="d1", action="change", by="", note="smaller"), *_asked(2, 3.0),
+              ev("approval_done", "manager", 4.0, digest="d2", action="approve", by="Asha", note=""),
+              ev("approval_done", "manager", 5.0, digest="d3", action="none", by="", note="")]
+    info = build_status(events, NOW)["human_input"]
+    assert human_input_line(info) == "Human input: 2 decisions on plans"
+
+
+def test_a_new_plan_replaces_the_feature_list():
+    events = [ev("run_start", run_id="r"),
+              ev("manager", features=[{"id": "f1", "title": "Cart"}, {"id": "f2", "title": "Checkout"}]),
+              ev("manager", dt=1.0, features=[{"id": "f1", "title": "Small cart"}])]
+    assert build_status(events, NOW)["features"] == [{"id": "f1", "title": "Small cart", "status": "pending"}]

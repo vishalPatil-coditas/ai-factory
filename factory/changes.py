@@ -88,6 +88,20 @@ def change_problem(problem: str, change: str, features: list[tuple[str, str, str
     return "\n".join(lines) + "\n"
 
 
+def replan_problem(problem: str, plan: ManagerPlan, answers: dict[str, str], notes: list[str]) -> str:
+    """The Manager's input for a new plan after a person asked for changes. Their words come first: a long problem
+    is cut at its end. Answers go in as text, because the new plan's questions reuse the ids of the old ones."""
+    lines = ["## Changes a person asked for in your earlier plan (they win over the problem statement)", ""]
+    for note in notes:
+        lines += [note.strip(), ""]
+    lines += ["## Your earlier plan (nothing of it is built; plan the whole problem again)", "", plan.summary]
+    lines += [f"- {f.id}: {f.title}: {'; '.join(f.acceptance_criteria)}" for f in plan.features]
+    answered = [f"- {q.question} {answers[q.id]}" for q in plan.questions if answers.get(q.id)]
+    if answered:
+        lines += ["", "## Questions a person already answered (do not ask them again)", *answered]
+    return "\n".join([*lines, "", "## Problem statement", "", problem.strip()]) + "\n"
+
+
 def list_changes(run_dir: Path) -> list[dict]:
     """Every request with its state (`waiting`, `planned` or `failed`) and first line, oldest first; for the screen."""
     folder = run_dir / CHANGES_DIR

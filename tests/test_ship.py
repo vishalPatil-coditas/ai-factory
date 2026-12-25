@@ -315,6 +315,11 @@ def test_review_body_lists_features_changes_standards_and_build():
 
 
 
+def test_review_body_gives_the_reason_for_a_skip():
+    skipped = FeatureState(id="f2", title="Checkout", status="skipped", summary="needs f1, which failed")
+    assert "- Status: skipped (needs f1, which failed)" in ship.review_body([skipped], None, [])
+
+
 def test_review_body_lists_the_reviewer_points_the_gate_dropped():
     events = [
         {"kind": "review_uncited_dropped", "feature": "f1", "dropped": ["add more comments"], "kept": []},

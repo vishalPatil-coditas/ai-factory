@@ -192,7 +192,7 @@ def feature_gates(fs, events: list[dict]) -> dict[str, str]:
     }
 
 
-def _same(text: str) -> str:
+def same_text(text: str) -> str:
     return " ".join(re.sub(r"[`'\".,;:]", " ", text).lower().split())
 
 
@@ -200,13 +200,32 @@ def criteria_for(spec: Feature | None, plan: dict) -> list[str]:
     """The plan's criteria in their order (the AC numbers the tests carry), then any Manager criterion the plan
     dropped, marked as such; the same criterion worded twice (backticks, end punctuation) is listed once."""
     planned = [c for c in plan.get("acceptance_criteria") or [] if isinstance(c, str)]
-    seen = {_same(c) for c in planned}
+    seen = {same_text(c) for c in planned}
     dropped = []
     for c in (spec.acceptance_criteria if spec else []):
-        if _same(c) not in seen:
-            seen.add(_same(c))
+        if same_text(c) not in seen:
+            seen.add(same_text(c))
             dropped.append(c if not planned else f"{c} (not in the plan)")
     return planned + dropped
+
+
+def event_warnings(feature_id: str, events: list[dict]) -> list[str]:
+    """Report lines for what a green feature does not show by itself: a criterion the plan left out, a review that
+    did not see the whole change, and tests that failed once and then passed."""
+    mine = [e for e in events if e.get("feature") == feature_id]
+    lines = []
+    missing = next((e.get("missing_criteria") or [] for e in reversed(mine) if e.get("kind") == "plan"), [])
+    if missing:
+        lines.append(f"WARNING: {feature_id}: the plan left out {len(missing)} acceptance criterion(s) without a "
+                     f"reason, so no test may check them: {'; '.join(missing)}")
+    cut = next((e.get("files") or [] for e in reversed(mine) if e.get("kind") == "review_partial"), [])
+    if cut:
+        lines.append(f"WARNING: {feature_id}: the change was too long for the reviewer, who did not see all of: "
+                     f"{', '.join(cut)}")
+    flaky = sorted({t for e in mine if e.get("kind") == "flaky_tests" for t in e.get("tests") or []})
+    if flaky:
+        lines.append(f"{feature_id}: failed once and passed when run again (flaky): {', '.join(flaky)}")
+    return lines
 
 
 def build_ledger(run_dir: Path, state, events: list[dict]) -> list[FeatureLedger]:

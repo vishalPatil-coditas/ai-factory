@@ -9,7 +9,7 @@ You give the factory two things: a **problem statement** (a markdown file or pas
 - [uv](https://docs.astral.sh/uv/) and git. Python 3.12 is installed by uv in the next step.
 - The toolchain of the language you will build in (for example Node for TypeScript, a JDK and Maven for Java). The factory installs the project's dependencies, not the language.
 - API keys for the models. The factory never calls a provider directly. Every agent asks the LiteLLM proxy for one of four aliases: `planner`, `reviewer`, `cheap`, `coder`. `litellm.yaml` maps each alias to a real model. Edit that file to use other models, but keep the four alias names.
-- `.env` holds the keys. Copy `.env.example` to `.env` and fill it in. The shipped `litellm.yaml` reads `AIFWD_API_BASE` and `AIFWD_API_KEY` (the model endpoint) and `OPENROUTER_API_KEY` (the fallback). `uv run factory proxy` refuses to start if `AIFWD_API_BASE` or `AIFWD_API_KEY` is empty, and warns if `OPENROUTER_API_KEY` is. If you use other providers, edit `litellm.yaml` and start LiteLLM by hand with your keys exported (see section 8).
+- `.env` holds the keys. Copy `.env.example` to `.env` and fill it in. The shipped `litellm.yaml` reads `OPENROUTER_API_KEY` (every model) and `AIFWD_API_BASE` and `AIFWD_API_KEY` (the last fallback). `uv run factory proxy` refuses to start if `OPENROUTER_API_KEY` is empty, and warns if one of the other two is. If you use other providers, edit `litellm.yaml` and start LiteLLM by hand with your keys exported (see section 8).
 - Optional: the [GitHub CLI](https://cli.github.com), signed in with `gh auth login` (scopes `repo` and `workflow`). It is needed only to open a pull request, merge or deploy.
 - Optional: `semgrep`, `pip-audit` and `gitleaks`. If a scan tool is missing, the factory skips it and logs that.
 
@@ -41,7 +41,7 @@ Start the proxy in its own terminal and leave it running:
 uv run factory proxy
 ```
 
-It listens on `127.0.0.1:4000`. A run checks the proxy first and fails fast if it is not up.
+It listens on `127.0.0.1:4100`. A run checks the proxy first and fails fast if it is not up.
 
 ## 3. Start a job
 
@@ -108,7 +108,7 @@ The order is the same every time.
 | 12 | **Delivery** | The branch `factory/<run id>` is updated after each finished feature. |
 | 13 | **Build check, Pull request, CI checks, Merge, Deploy** | At the end. The build check runs when at least one feature is done or partial and `build_check` is on. The pull request needs a push. Merge and deploy run only if you asked for them. |
 
-Stages 5 to 12 repeat for each feature. After the last feature, failed or partial features get one retry if budget remains.
+Stages 5 to 12 repeat for each feature. A feature that needs a failed one is `skipped`: the run page and the report give the reason. After the last feature, failed or partial features get one retry if budget remains, and a skipped feature runs then if what it needs was built.
 
 The `station` line in `status.md` shows where the run is: `understand` (stack, Analyst, Manager), `plan`, `test`, `build` (the Coder), `verify`, `review` or `done`.
 
@@ -185,6 +185,10 @@ At the end of a run that built something (and before each mid-run push), the fac
 
 To switch the trail off, set `trail = false` in `factory.toml`. The code is in `factory/trail.py`.
 
+The run's plan is saved separately, as **`docs/specs/<run id>.spec.md`**, in a commit of its own before the first feature. The trail adds the change requests and the result to it at the end. The next run on the same repo reads the newest specs, so start it from a branch that has them. Set `spec_dir` in `factory.toml` to another folder, or to `""` to switch it off.
+
+Both hold the problem statement in its own words. Secrets are redacted, client names and details are not: check the text before you use a public repo.
+
 Exit codes of `run` and `resume`: 0 for `full_green` or `partial`, 2 for `no_progress`, 1 for anything else, 130 after Ctrl+C.
 
 ## 7. Settings you are likely to change
@@ -211,8 +215,8 @@ Settings live in `factory.toml`. An unknown key is an error. The rest are in [RE
 
 | What you see | Do this |
 |---|---|
-| The proxy is not reachable | Start `uv run factory proxy` and leave it running. Check it with `curl http://127.0.0.1:4000/health/liveliness`. |
-| `factory proxy` says `AIFWD_API_KEY` or `AIFWD_API_BASE` `is missing` | Fill it in `.env`, or start LiteLLM by hand with your keys exported: `set -a; source .env; set +a; litellm --config litellm.yaml --host 127.0.0.1 --port 4000`. |
+| The proxy is not reachable | Start `uv run factory proxy` and leave it running. Check it with `curl http://127.0.0.1:4100/health/liveliness`. |
+| `factory proxy` says `OPENROUTER_API_KEY is missing` | Fill it in `.env`, or start LiteLLM by hand with your keys exported: `set -a; source .env; set +a; litellm --config litellm.yaml --host 127.0.0.1 --port 4100`. |
 | `stuck on: waiting for answers` | Answer on the run page and press **Send answers**, or wait for the timeout. |
 | The screen asks for a test command, or the run ends `stack_unknown` | Give a command that runs the tests and writes JUnit XML, with `{junit}` where the path goes. With questions off, start a new run with `--stack` and/or `--test-cmd`. |
 | Wrong stack detected | Start a new run with `--stack <profile>`. |

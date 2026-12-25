@@ -15,7 +15,8 @@ STATE_FILE = "state.json"
 class FeatureState(BaseModel):
     id: str
     title: str
-    status: Literal["pending", "running", "done", "partial", "failed", "satisfied"] = "pending"
+    status: Literal["pending", "running", "done", "partial", "failed", "satisfied", "skipped"] = "pending"
+    depends_on: list[str] = []  # the features this one needs; it is `skipped` when one of them was not built
     attempts: int = 0
     start_sha: str | None = None
     end_sha: str | None = None
@@ -45,9 +46,13 @@ class RunState(BaseModel):
     pr_url: str = ""
     features: list[FeatureState] = []
     verdict: str | None = None
+    size: str = "standard"  # the size the run started with, whether a flag or factory.toml chose it
     overrides: dict[str, Any] = {}  # CLI flags (--push, --coder, ...) re-applied by `factory resume`
     # tests retired because a change replaced the behaviour they check: {name, tests, sha, feature, reason}
     superseded: list[dict[str, Any]] = []
+    # every decision a person made on a plan: {name ("problem" or cr-...), action, digest, round, by, note, ts}
+    approvals: list[dict[str, Any]] = []
+    replan_note: str = ""  # changes asked for that no plan includes yet: a resumed run plans again first
 
 
 def load_state(run_dir: Path) -> RunState:

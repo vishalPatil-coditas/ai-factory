@@ -44,6 +44,13 @@ class Settings(BaseModel):
     checklist: Path = Path("checklists/standards.md")
     question_timeout_s: int = 120
     ask_questions: bool = True
+    # "required": the plan waits for a person before anything is built (factory/approval.py); nobody deciding in time
+    # stops the run as needs_input, and `factory resume` shows the plan again
+    approval: Literal["off", "required"] = "off"
+    # how much planning and time a run gets (factory/sizes.py); a size other than "standard" goes over the settings here
+    size: Literal["fix", "standard", "large"] = "standard"
+    approval_timeout_s: int = 1800
+    approval_max_rounds: int = 3  # plans shown per start or resume, the first one included
     status_export_path: Path | None = None
     team_name: str = "promptstorm"
     reviewer_max_rejections: int = 2  # at 1 the review points never reached the Coder (runs of 11 Dec)
@@ -76,6 +83,9 @@ class Settings(BaseModel):
     browser_max_pages: int = 5  # the home page plus the app's own links, clicked one by one
     # the run's trail committed into the repo: factory-logs/<run id>/, FACTORY.md, README section (factory/trail.py)
     trail: bool = True
+    # folder in the target repo for each run's plan, committed as <run id>.spec.md before the first feature and shown to
+    # the Manager of the next runs (factory/spec.py). It holds the problem's own words. Empty = off
+    spec_dir: str = "docs/specs"
     # new GitHub issues of the repo become change requests (factory/issues.py); off: the run never reads issues
     issues: bool = False
     issues_watch_s: int = 0  # after the last feature, keep looking for new issues this long (0: do not wait)
@@ -120,6 +130,14 @@ class Settings(BaseModel):
     tickets_wait_checks: bool = False  # without merge, still wait for the PR's checks so a failure is ticketed
     # pull request description (factory/ledger.py)
     pr_summary: bool = True  # one `cheap` call for a "What changed and why" paragraph; false = the fixed text
+
+    @field_validator("spec_dir")
+    @classmethod
+    def _inside_the_repo(cls, folder: str) -> str:
+        parts = [p for p in folder.strip().replace("\\", "/").split("/") if p not in ("", ".")]
+        if folder.strip().startswith(("/", "\\", "~")) or ".." in parts or ".git" in parts or ":" in folder:
+            raise ValueError(f"spec_dir must be a folder inside the repo, like docs/specs (got {folder!r})")
+        return "/".join(parts)
 
     @field_validator("status_headers")
     @classmethod

@@ -12,7 +12,7 @@ SCRIPTS = ("app.js", "flow.js")
 
 # Task 13 routes: the literals app.js may use as /api/ prefixes, and the per-run suffixes it may append.
 API_PREFIXES = {"/api/active", "/api/runs", "/api/runs/"}
-RUN_SUFFIXES = {"", "events", "status.md", "report.md", "answers", "change", "stop", "resume", "workflow"}
+RUN_SUFFIXES = {"", "events", "status.md", "report.md", "answers", "change", "stop", "resume", "workflow", "approval"}
 
 
 def read(name: str) -> str:
@@ -92,7 +92,7 @@ def test_new_run_form_fields_and_stack_list():
                  "rust-cargo", "ruby-rspec"):
         assert f'"{name}"' in js, name
     for field in ("problem", "repo", "ref", "stack", "test_cmd", "coder", "push", "merge", "deploy", "team",
-                  "no_questions"):
+                  "no_questions", "approval"):
         assert field in js, field
     assert "Merge when checks pass" in js and "Deploy after merge" in js
 
@@ -200,3 +200,113 @@ def test_workflow_has_light_and_dark_themes():
     css = read("flow.css")
     assert ".wf-card[data-theme=dark]" in css
     assert "prefers-color-scheme: dark" in read("app.js")
+
+
+def run_js(start: str, end: str, expression: str):
+    """Evaluate one expression against the functions of app.js between two markers (skipped without node)."""
+    import json
+    import shutil
+    import subprocess
+
+    node = shutil.which("node")
+    if node is None:
+        pytest.skip("node is not installed")
+    js = read("app.js")
+    source = js[js.index(start):js.index(end)]
+    result = subprocess.run([node, "-e", f"{source}\nconsole.log(JSON.stringify({expression}));"], capture_output=True,
+                            text=True, encoding="utf-8", timeout=60, check=True)
+    return json.loads(result.stdout)
+
+
+def approval_box(size, skip_questions, choice=None):
+    import json
+    return run_js("function approvalBox", "/* What the plan card says",
+                  f"approvalBox({json.dumps(size)}, {json.dumps(skip_questions)}, {json.dumps(choice)})")
+
+
+def test_new_run_asks_for_approval_by_default_and_not_when_questions_are_skipped():
+    assert approval_box("standard", False) == {"checked": True, "disabled": False}
+    assert approval_box("standard", True) == {"checked": False, "disabled": True}
+    js = read("app.js")
+    assert "approval: approval.checked" in js and "approvalBox(size.value, noQuestions.checked, approvalChoice)" in js
+
+
+def test_the_approval_box_follows_the_size_until_a_person_ticks_it():
+    assert approval_box("fix", False)["checked"] is False
+    assert approval_box("large", False)["checked"] is True
+    assert approval_box("fix", False, True)["checked"] is True
+    assert approval_box("large", False, False)["checked"] is False
+
+
+def test_skipping_questions_does_not_switch_the_approval_of_a_large_run_off():
+    """The box stays ticked, so the server refuses the start; only a person unticking it lets the run go without."""
+    assert approval_box("large", True) == {"checked": True, "disabled": False}
+    assert approval_box("large", True, False) == {"checked": False, "disabled": False}
+
+
+def test_the_size_choices_match_the_factory():
+    from factory.sizes import SIZES
+    js = read("app.js")
+    choices = run_js("const SIZES", "const RUN_BUDGET_S", "SIZES")
+    assert list(choices) == list(SIZES) and 'id: "f-size"' in js and "size: size.value" in js
+    for name, hours in (("fix", "1 hour"), ("large", "6 hours")):
+        assert hours in choices[name] and SIZES[name]["run_budget_s"] == int(hours[0]) * 3600
+    assert "one feature" in choices["fix"] and f"{SIZES['large']['max_features']} features" in choices["large"]
+
+
+def test_run_view_sends_the_digest_of_the_plan_that_was_read():
+    js = read("app.js")
+    assert 'runUrl(id, "approval")' in js
+    assert "digest: shownPlan" in js  # the plan on the page, not the newest one the server has
+
+
+def test_plan_text_and_note_survive_polls():
+    """Re-writing the plan every poll would drop a selection in it; the note must outlive a poll too."""
+    js = read("app.js")
+    assert "req.digest !== shownPlan" in js
+    for m in re.finditer(r"planPre\.textContent\s*=|planNote\.value\s*=", js):
+        before = js[max(0, m.start() - 200):m.start()]
+        assert "shownPlan" in before or "res.ok" in before, "the plan and the note only change with the plan or a send"
+
+
+def approval_state(request, running):
+    import json
+    return run_js("function approvalState", "function humanInputText",
+                  f"approvalState({json.dumps(request)}, {json.dumps(running)})")
+
+
+def test_approval_state_says_what_the_person_can_do():
+    opened = {"digest": "a", "round": 1, "state": "open", "decision": None}
+    assert approval_state(None, True) is None
+    waiting = approval_state(opened, True)
+    assert waiting["open"] and waiting["label"] == "waiting"
+    stopped = approval_state(opened, False)
+    assert stopped["open"] and "Resume" in stopped["text"]
+    saved = {**opened, "decision": {"action": "approve", "note": "", "by": ""}}
+    assert not approval_state(saved, True)["open"] and "Resume" not in approval_state(saved, True)["text"]
+    assert not approval_state(saved, False)["open"] and "Resume" in approval_state(saved, False)["text"]
+    for state, label in (("approve", "approved"), ("change", "changes asked for"), ("expired", "not approved")):
+        closed = approval_state({**opened, "state": state}, True)
+        assert not closed["open"] and closed["label"] == label
+
+
+def test_human_input_text_counts_decisions_like_the_report():
+    import json
+
+    from factory.reporter import human_input_line
+    infos = [{"answered": [], "defaulted": 0, "resumes": 0}, {"answered": [], "defaulted": 0, "resumes": 0, "decisions": 1},
+             {"answered": ["q1"], "defaulted": 1, "resumes": 2, "decisions": 2}]
+    got = run_js("function humanInputText", "/* The delivery end", f"{json.dumps(infos)}.map(humanInputText)")
+    assert got == [human_input_line(i) for i in infos]
+
+
+def test_a_skipped_feature_has_its_own_badge():
+    known = re.search(r"FEATURE_STATUSES = \[(.*?)\]", read("app.js")).group(1)
+    assert '"skipped"' in known and ".chip.skipped" in read("app.css")
+
+
+def test_feature_note_says_what_is_needed_and_why_it_was_skipped():
+    features = ('[{needs: ["f1", "f2"]}, {status: "skipped", needs: ["f1"], reason: "needs f1, which failed"}, '
+                '{status: "pending"}, {status: "done", needs: ["f1"]}]')
+    assert run_js("function featureNote", "function humanInputText", f"{features}.map(featureNote)") == [
+        "needs f1, f2", "needs f1, which failed", "", "needs f1"]

@@ -11,6 +11,7 @@ from factory.schemas import Feature, ManagerPlan
 
 MAX_PROBLEM_CHARS = 30_000
 _TRUNCATED = "\n[... problem truncated ...]"
+CRITERIA_HEADING = "## Acceptance criteria"
 CONTRACT_HEADING = "## Fixed contract (use these names exactly)"
 
 
@@ -88,7 +89,7 @@ def make_features(
 def feature_request(feature: Feature, plan: ManagerPlan, answers: dict[str, str]) -> str:
     """Markdown request for one feature, sent to the Planner."""
     lines = [f"# Feature {feature.id}: {feature.title}", "", feature.description, ""]
-    lines += ["## Acceptance criteria", *(f"- {c}" for c in feature.acceptance_criteria), ""]
+    lines += [CRITERIA_HEADING, *(f"- {c}" for c in feature.acceptance_criteria), ""]
     if feature.contract:
         lines += [
             CONTRACT_HEADING,
@@ -107,14 +108,22 @@ def feature_request(feature: Feature, plan: ManagerPlan, answers: dict[str, str]
 
 
 def contract_of(request: str) -> list[str]:
-    """The Fixed contract items `feature_request` wrote into `request`; [] when it has none.
+    """The Fixed contract items `feature_request` wrote into `request`; [] when it has none."""
+    return _items(request, CONTRACT_HEADING)
 
-    Each item starts with "- "; a line without it continues the item above (an item with a line break).
-    """
+
+def criteria_of(request: str) -> list[str]:
+    """The acceptance criteria `feature_request` wrote into `request`; [] when it has none."""
+    return _items(request, CRITERIA_HEADING)
+
+
+def _items(request: str, heading: str) -> list[str]:
+    """The list under `heading`. Each item starts with "- "; a line without it continues the item above (an item
+    with a line break)."""
     items: list[str] = []
     lines = request.splitlines()
     try:
-        start = lines.index(CONTRACT_HEADING) + 1
+        start = lines.index(heading) + 1
     except ValueError:
         return items
     for line in lines[start:]:

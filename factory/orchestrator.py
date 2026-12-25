@@ -22,8 +22,8 @@ from typing import Literal
 from factory import guards
 from factory.agents.analyst import example_test, related_tests
 from factory.agents.manager import contract_of
-from factory.agents.planner import make_plan
-from factory.agents.reviewer import cited_only, review, status_line
+from factory.agents.planner import make_plan, missing_criteria
+from factory.agents.reviewer import cited_only, review, shown_diff, status_line
 from factory.agents.test_writer import (
     HOLDOUT_MARKER,
     plan_sources,
@@ -66,6 +66,7 @@ from factory.verifier import (
     compile_crash_right_reason,
     failed_for_right_reason,
     missing_symbols,
+    new_ignored_sources,
     protected_violations,
     run_build,
     run_lint,
@@ -82,6 +83,7 @@ from factory.workspace import (
     commit_all,
     diff_text,
     head,
+    ignored_files,
     reset_hard,
 )
 
@@ -98,7 +100,7 @@ FEEDBACK_INSTALL_CHARS = 3000
 LOG_TAIL_LOGGED = 2000  # of the Coder's output, in the loop's `coder` event
 # reverts of the Coder's own change: its next call hears what was undone
 _CODER_REVERTS = {"destructive", "protected_violation", "install_failed", "regression", "secrets", "standards",
-                  "security", "provider_error", "build"}
+                  "security", "provider_error", "build", "ignored_files"}
 FEEDBACK_BUILD_CHARS = 2000
 FEEDBACK_LINT_CHARS = 2000
 FEEDBACK_LOGGED = 6000  # of the feedback text, in its `feedback` event
@@ -563,7 +565,8 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
         plans_dir.mkdir(parents=True, exist_ok=True)
         (plans_dir / f"{feature_id}.json").write_text(plan.model_dump_json(indent=2), encoding="utf-8",
                                                       newline="\n")
-        log("plan", summary=plan.summary, tasks=[t.id for t in plan.tasks])
+        log("plan", summary=plan.summary, tasks=[t.id for t in plan.tasks],
+            missing_criteria=missing_criteria(request, plan))
         docs = sunset_docs(repo, plan)
         fc.coder.read_files = [*_without_sunset_docs(fc.coder.read_files), *docs]
         fc.coder.test_files = []  # this feature's visible tests are added once they are committed
@@ -845,6 +848,7 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 log("feedback", loop=loop, to="coder", gates=[f.gate for f in findings], repeat=repeat,
                     earlier=repeats.earlier, text=coder_feedback[:FEEDBACK_LOGGED])
             revert_note = ""
+            ignored_before = ignored_files(repo)
             for task_index, task in enumerate(plan.tasks):
                 if task_index and over_budget(loop, "between_tasks"):
                     budget_hit = True
@@ -855,6 +859,9 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 if res.provider_error:  # the next task would hit the same wall
                     provider_error = res.provider_error
                     break
+            # neither the reset to a checkpoint nor a commit touches these, so they go now, whatever happened above
+            ignored = new_ignored_sources(repo, ignored_before, profile)
+            _remove(repo, ignored)
             if budget_hit:  # half-applied work is discarded by the reset to the last checkpoint below
                 break
 
@@ -888,6 +895,15 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                 log("revert", loop=loop, reason="protected_violation", violations=violations, to_sha=checkpoint_sha)
                 continue
 
+            if ignored:  # the tests would pass here and the delivered branch would miss these files
+                restore(checkpoint_sha, "ignored_files")
+                findings, findings_fresh = [Finding(
+                    "ignored", "you created source files that git ignores", where=ignored,
+                    rule="a file that .gitignore matches is never committed, so the delivered code would not have it: "
+                         "create it at a path that git does not ignore")], True
+                log("revert", loop=loop, reason="ignored_files", files=ignored, to_sha=checkpoint_sha)
+                continue
+
             manifests = _manifests(_changed(repo, checkpoint_sha, profile), profile)
             if manifests:
                 env_dirty = True
@@ -912,6 +928,16 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
 
             old_ok = not r.crashed and baseline.passed - retired_ids <= r.passed
             broken = sorted(baseline.passed - retired_ids - r.passed)
+            if broken and not r.crashed and lint_ok and now_new >= new_total > 0:
+                # the change is complete but for tests that passed before: run once more before it is thrown away
+                again = tests(f"loop-{loop}-again")
+                if (not again.crashed and baseline.passed - retired_ids <= again.passed
+                        and new_passed(again) >= now_new):
+                    log("flaky_tests", loop=loop, tests=broken)
+                    r, now_new, old_ok, broken = again, new_passed(again), True, []
+                    log("verify", loop=loop, passed=len(r.passed), failed=len(r.failed), crashed=r.crashed,
+                        lint_ok=lint_ok, new_passed=now_new, new_total=new_total, failed_ids=sorted(r.failed)[:30],
+                        after="flaky_tests")
             if (not old_ok and not reassessed and settings.supersede_in_loop and not r.crashed and lint_ok
                     and new_total > 0 and now_new >= new_total and 0 < len(broken) <= settings.supersede_max_tests):
                 # every new test passes and only old tests fail: does the change replace what they check?
@@ -1035,8 +1061,12 @@ def run_feature(fc: FeatureContext, request: str, feature_id: str, index: int, t
                                                              "the tests themselves stay hidden")], True
                     continue
 
+            whole_diff = diff_text(repo, start_sha)
+            cut = shown_diff(whole_diff)[1]
+            if cut:
+                log("review_partial", loop=loop, files=cut[:50])
             try:
-                result = review(diff_text(repo, start_sha), checklist + waiver_note, plan, llm, settings.json_retries,
+                result = review(whole_diff, checklist + waiver_note, plan, llm, settings.json_retries,
                                 tests=status_line(new_total, holdout_total if holdout else 0, len(known_failing)))
             except Exception as exc:  # a provider outage must not void a verified-green feature
                 log("review_unavailable", loop=loop, error=f"{type(exc).__name__}: {exc}"[:500])

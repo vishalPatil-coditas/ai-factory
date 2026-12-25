@@ -480,3 +480,12 @@ def test_build_commands_order_profile_then_repo_then_stack(tmp_path):
     own = py.model_copy(update={"build_cmds": [["{python}", "build.py"], []]})
     assert stacks.build_commands(own, tmp_path, python="/py") == [["/py", "build.py"]]  # the profile's
     assert stacks.build_commands(get_profile("go"), tmp_path.parent / "nothing-here") == []
+
+
+def test_a_saved_spec_is_protected_but_is_not_a_test_file():
+    """`*.spec.*` is a test glob of the JavaScript profiles; the run's saved plan (docs/specs/<run id>.spec.md) is not
+    a test, and no profile lets the Coder rewrite it."""
+    for name in ("python-pytest", "pnpm-vitest"):
+        assert is_protected_path(BUILTIN[name], "docs/specs/r1.spec.md")
+        assert not is_test_path(BUILTIN[name], "docs/specs/r1.spec.md")
+    assert is_test_path(BUILTIN["pnpm-vitest"], "src/cart.spec.ts")

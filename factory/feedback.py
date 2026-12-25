@@ -25,6 +25,7 @@ _TITLES = {
     "earlier_attempt": "An earlier attempt at this feature",
     "destructive": "Blocked operation",
     "protected": "Protected files",
+    "ignored": "Files git ignores",
     "install": "Installing dependencies",
     "tests": "Tests",
     "regression": "Tests that passed before",

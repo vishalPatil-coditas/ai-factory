@@ -152,6 +152,13 @@ def test_done_message_sums_up_the_run():
     assert d["message"] == "verdict full_green, 7/7 features done, 44/44 tests passing"
 
 
+def test_done_message_counts_skipped_features():
+    features = [{"id": "f1", "status": "failed"}, {"id": "f2", "status": "skipped"}, {"id": "f3", "status": "done"}]
+    d = done_event({"type": "heartbeat", "stage": "Green commit"}, "partial",
+                   {"features_done": 1, "task_total": 3, "features": features})
+    assert d["message"] == "verdict partial, 1/3 features done, 1 skipped"
+
+
 # ---- sending ----
 
 def test_an_unreachable_server_never_raises():
@@ -264,3 +271,12 @@ def test_a_dead_floor_never_changes_the_verdict(mini_repo, settings, problem, mo
     out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
     assert out.verdict == "full_green"
     assert any(e.get("ok") is False for e in events_of(out, "floor_push"))
+
+
+def test_a_decision_on_a_plan_is_a_human_intervention_and_a_timeout_is_not():
+    decided = {"ts": 1, "agent": "manager", "kind": "approval_done", "action": "approve", "by": "Asha", "note": ""}
+    timed_out = {**decided, "action": "none", "by": ""}
+    assert floor.interventions([decided, timed_out]) == 1
+    assert floor.intervention_event(decided, 1)["message"] == "a person approved the plan"
+    assert floor.intervention_event({**decided, "action": "change"}, 1)["message"] == \
+        "a person asked for changes to the plan"

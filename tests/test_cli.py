@@ -58,36 +58,49 @@ def test_cmd_proxy_passes_both_keys(monkeypatch, tmp_path):
 
 
 def test_cmd_proxy_binds_loopback_on_configured_port(monkeypatch, tmp_path):
-    captured = _proxy_setup(monkeypatch, tmp_path, "AIFWD_API_BASE=https://models.example/v1\nAIFWD_API_KEY=tok_one\n")
+    captured = _proxy_setup(monkeypatch, tmp_path, "OPENROUTER_API_KEY=sk-or-two\n")
     assert cli.main(["proxy"]) == 0
     cmd = captured["cmd"]
     assert cmd[cmd.index("--host") + 1] == "127.0.0.1"
     assert cmd[cmd.index("--port") + 1] == "4555"
 
 
-def test_cmd_proxy_missing_aifwd_key(monkeypatch, tmp_path, capsys):
-    captured = _proxy_setup(monkeypatch, tmp_path, "OTHER=tok_two\n")
-    assert cli.main(["proxy"]) == 1
-    err = capsys.readouterr().err
-    assert "AIFWD_API_KEY" in err and "tok_two" not in err
-    assert "cmd" not in captured
-
-
-def test_cmd_proxy_missing_aifwd_base(monkeypatch, tmp_path, capsys):
-    captured = _proxy_setup(monkeypatch, tmp_path, "AIFWD_API_KEY=tok_one\n")
-    assert cli.main(["proxy"]) == 1
-    err = capsys.readouterr().err
-    assert "AIFWD_API_BASE" in err and "tok_one" not in err
-    assert "cmd" not in captured
-
-
-def test_cmd_proxy_missing_openrouter_key_warns(monkeypatch, tmp_path, capsys):
+def test_cmd_proxy_refuses_without_the_key_every_main_model_needs(monkeypatch, tmp_path, capsys):
     captured = _proxy_setup(monkeypatch, tmp_path, "AIFWD_API_BASE=https://models.example/v1\nAIFWD_API_KEY=tok_one\n")
-    monkeypatch.delenv("OPENROUTER_API_KEY", raising=False)
-    assert cli.main(["proxy"]) == 0
+    assert cli.main(["proxy"]) == 1
     err = capsys.readouterr().err
     assert "OPENROUTER_API_KEY" in err and "tok_one" not in err
-    assert "OPENROUTER_API_KEY" not in captured["env"]
+    assert "cmd" not in captured
+
+
+@pytest.mark.parametrize("extra", ["", "AIFWD_API_KEY=tok_one\n", "AIFWD_API_BASE=https://models.example/v1\n"])
+def test_cmd_proxy_warns_without_the_last_fallback_and_sends_it_nowhere(monkeypatch, tmp_path, capsys, extra):
+    monkeypatch.setenv("AIFWD_API_KEY", "from-shell")
+    captured = _proxy_setup(monkeypatch, tmp_path, "OPENROUTER_API_KEY=sk-or-two\n" + extra)
+    assert cli.main(["proxy"]) == 0
+    err = capsys.readouterr().err
+    assert "warning" in err and "AIFWD_API" in err and "tok_one" not in err and "sk-or-two" not in err
+    # without a base URL LiteLLM would send an openai/ model to OpenAI: a closed local port fails at once instead
+    assert captured["env"]["AIFWD_API_BASE"] == "http://127.0.0.1:9/v1"
+    assert captured["env"]["AIFWD_API_KEY"] == "not-set"
+
+
+def test_the_example_env_sends_no_run_data_to_the_event_screen():
+    from factory.cli import ROOT, parse_env_file
+
+    assert parse_env_file(ROOT / ".env.example").get("FACTORY_FLOOR_URL", "") == ""
+
+
+def test_the_docs_name_the_port_the_proxy_uses():
+    from urllib.parse import urlparse
+
+    from factory.cli import ROOT
+    from factory.config import load_settings
+
+    port = urlparse(load_settings(ROOT / "factory.toml").proxy_url).port
+    for name in ("README.md", "INSTRUCTION.md"):
+        text = (ROOT / name).read_text(encoding="utf-8")
+        assert f"127.0.0.1:{port}" in text and "127.0.0.1:4000" not in text and "--port 4000" not in text, name
 
 
 def _outcome(tmp_path, verdict, branch="factory/r1"):

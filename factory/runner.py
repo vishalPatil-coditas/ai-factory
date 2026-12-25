@@ -16,9 +16,9 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Literal, get_args
 
-from factory import trail
+from factory import approval, trail
 from factory.agents.manager import feature_request, manager_rules
-from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber
+from factory.changes import change_problem, next_number, pending_changes, planned_changes, renumber, replan_problem
 from factory.code_sources import source_excerpts
 from factory.coders import get_coder
 from factory.coders.base import CoderAdapter
@@ -29,14 +29,20 @@ from factory.floor import start_floor
 from factory.guards import scrub_process_env
 from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, push_target, redact_url, resolve_repo
-from factory.ledger import ledger_sections, pr_body
+from factory.ledger import event_warnings, ledger_sections, pr_body
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.orchestrator import UNTESTED, FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
 from factory.reporter import (
     _duration, _test_quality_lines, build_status, delivery_info, delivery_lines, human_input_line, write_status,
 )
+from factory.questions import ANSWERS_FILE, QUESTIONS_FILE, read_answers
 from factory.schemas import Feature, ManagerPlan, Question
 from factory.ship import ShipInput, github_repo
+from factory.sizes import apply_size, feature_limit, too_big
+from factory.spec import (
+    EARLIER_HEADING, NOT_APPROVED, approved_text, commit_spec, earlier_specs, render_spec, spec_file,
+)
+from factory.stacks import SPEC_SUFFIX
 from factory.state import FeatureState, RunState, load_state, save_state
 from factory.status_push import push_status
 from factory.supersede import INITIAL, ImpactInput
@@ -54,12 +60,16 @@ PROMPTS_DIR = Path(__file__).resolve().parent.parent / "prompts"
 
 Verdict = Literal["full_green", "partial", "no_progress", "stack_unknown", "error", "already_satisfied", "needs_input"]
 VERDICTS = get_args(Verdict)
-OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "team_name", "push_target")  # settable per run from the CLI
+OVERRIDE_KEYS = ("coder", "stack", "test_cmd", "push", "merge", "deploy", "ask_questions", "approval", "team_name",
+                 "push_target", "size")  # settable per run from the CLI
+BASELINE_IDS_FILE = "baseline-ids.json"  # only with the approval step: a new plan is checked against these tests
 ANSWERS_USED_FILE = "answers-used.json"  # what the feature requests were built with, and which were assumed
 
 
 def apply_overrides(settings: Settings, overrides: dict[str, Any]) -> None:
-    """Apply per-run settings overrides (this run only; factory.toml is untouched). Unknown keys are ignored."""
+    """Apply per-run settings overrides (this run only; factory.toml is untouched). Unknown keys are ignored.
+    The size goes first: it beats factory.toml, and a flag given for one of its settings beats the size."""
+    apply_size(settings, overrides.get("size", settings.size))
     for key in OVERRIDE_KEYS:
         if key in overrides:
             setattr(settings, key, overrides[key])
@@ -73,6 +83,7 @@ class RunOutcome:
     features: list[FeatureState]
     paths: RunPaths
     delivery_branch: str
+    note: str = ""  # why the run stopped, when a person has to start it differently
 
 
 def _no_build_check(repo: Path, profile: Any, settings: Settings) -> BuildResult:
@@ -111,6 +122,8 @@ class RunHooks:
     find_builds: Callable[..., Any] = _no_build_search
     ship: Callable[[ShipInput], Any] = _no_ship  # the GitHub steps (PR, review, checks, merge, deploy)
     assess_change: Callable[[ImpactInput], Any] = _no_assess  # additive or modifying; retires superseded tests
+    # (run_dir, digest, timeout_s, log) -> Decision; the default is the real one, so no fake approves by accident
+    wait_for_decision: Callable[..., approval.Decision] = approval.wait_for_decision
 
 
 def _default_hooks() -> RunHooks:
@@ -160,6 +173,7 @@ class _Session:
     delivered_sha: str = ""
     pushed_sha: str = ""
     resumed_with_feedback: set[str] = field(default_factory=set)
+    stop_note: str = ""  # the outcome's note
     stop_verdict: str = ""  # set when setup ends the run on purpose (a problem that does not match the code)
     issues_since: float = 0.0  # GitHub issues opened from this time on are new (the run's first start)
     # feature id -> (feature, the plan it came from, the answers for that plan); change requests add to it
@@ -200,7 +214,7 @@ def run_problem(
     start_sha = head(paths.repo)
     state = RunState(
         run_id=run_id, problem_path=str(problem_path), repo_source=redact_url(repo_source), pristine=str(pristine.path),
-        url=pristine.url, ref=ref, start_sha=start_sha, last_green_sha=start_sha,
+        url=pristine.url, ref=ref, start_sha=start_sha, last_green_sha=start_sha, size=settings.size,
         overrides={k: v for k, v in (overrides or {}).items() if k in OVERRIDE_KEYS},
     )
     log.log(AGENT, "run_start", run_id=run_id, problem=str(problem_path), repo_source=redact_url(repo_source),
@@ -227,8 +241,9 @@ def resume_run(
     paths = run_paths(run_dir)
     state = load_state(run_dir)
     if not state.features or not paths.features.exists():
-        raise FactoryError(f"run {run_id} stopped before the Manager split the problem; start a new run instead")
-    apply_overrides(settings, state.overrides)  # --push, --coder, ... given when the run started
+        raise FactoryError(f"run {run_id} stopped before it had features to build; start a new run instead")
+    # --push, --coder, ... given when the run started, and its size: factory.toml may name another one by now
+    apply_overrides(settings, {"size": state.size, **state.overrides})
     budget_s = _budget_s(settings)
     if llm is None or coder is None:
         preflight(settings)
@@ -287,7 +302,8 @@ def _drive(s: _Session, start_reporter: bool, resumed: bool) -> RunOutcome:
     reporter = _best_effort(log, "start", _start_reporter, settings, paths.run_dir) if start_reporter else None
     try:
         try:
-            if resumed or _prepare(s):
+            if (resumed or _prepare(s)) and _approval_gate(s):
+                _save_spec(s)
                 _run_features(s)
                 verdict = _verdict(s.state.features)
             else:
@@ -337,10 +353,26 @@ def _prepare(s: _Session) -> bool:
     s.rules = hooks.collect_rules(paths.repo, rules_dir)
     write_atomic(paths.rules, s.rules)
 
-    plan = hooks.make_features(s.problem, *_manager_inputs(s, s.problem), s.llm, settings.json_retries,
-                               settings.max_features)
-    if settings.supersede_initial and baseline.passed:  # does the problem change what the repo's own tests check?
-        plan = _assess_impact(s, INITIAL, s.problem, plan, paths.run_dir / "impact.json", test_ids=baseline.ids)
+    test_ids = baseline.ids if baseline.passed else set()
+    if settings.approval == "required":
+        write_atomic(paths.run_dir / BASELINE_IDS_FILE, json.dumps(sorted(test_ids)))
+    return _plan(s, s.problem, test_ids)
+
+
+def _plan(s: _Session, problem: str, test_ids: set[str]) -> bool:
+    """The Manager's plan, the impact check and the questions; False when the run has to stop for a person.
+    `problem` is what the Manager reads: the problem statement, or that and the changes asked for in its last plan."""
+    settings, hooks, log, paths, state = s.settings, s.hooks, s.log, s.paths, s.state
+    plan = hooks.make_features(problem, *_manager_inputs(s, problem), s.llm, settings.json_retries,
+                               feature_limit(settings))
+    s.stop_note = too_big(settings, plan)
+    if s.stop_note:  # before the impact check, which may already remove tests
+        s.stop_verdict = "needs_input"
+        log.log(AGENT, "size_stop", size=settings.size, features=len(plan.features), limit=settings.max_features,
+                suggest="standard", reason=s.stop_note[:500])
+        return False
+    if settings.supersede_initial and test_ids:  # does the problem change what the repo's own tests check?
+        plan = _assess_impact(s, INITIAL, s.problem, plan, paths.run_dir / "impact.json", test_ids=test_ids)
         correction = _premise_check(s)
         if correction is None:
             return False
@@ -348,13 +380,143 @@ def _prepare(s: _Session) -> bool:
             plan = plan.model_copy(update={"assumptions": [*plan.assumptions, correction]})
     s.plan = plan
     write_atomic(paths.features, plan.model_dump_json(indent=2))
-    log.log(AGENT, "manager", features=[{"id": f.id, "title": f.title} for f in plan.features],
-            questions=len(plan.questions))
+    log.log(AGENT, "manager", questions=len(plan.questions),
+            features=[{"id": f.id, "title": f.title, **({"needs": f.depends_on} if f.depends_on else {})}
+                      for f in plan.features])
 
     s.answers = _ask_questions(s, plan)
-    state.features = [FeatureState(id=f.id, title=f.title) for f in plan.features]
+    state.features = [FeatureState(id=f.id, title=f.title, depends_on=f.depends_on) for f in plan.features]
+    state.replan_note = ""
     save_state(paths.run_dir, state)
     return True
+
+
+# ---- the approval step (settings.approval = "required") ----
+
+def _decisions(s: _Session, name: str, action: str) -> list[dict]:
+    return [r for r in s.state.approvals if r.get("name") == name and r.get("action") == action]
+
+
+def _approval_gate(s: _Session) -> bool:
+    """True when the features may be built. A person approves the plan, or asks for changes and gets a new one; with
+    neither in time the run stops as `needs_input`, with every feature pending, and a resume asks again."""
+    if s.settings.approval != "required" or _decisions(s, INITIAL, "approve"):
+        return True
+    if any(f.attempts for f in s.state.features):  # built with the step off: a new plan would throw that work away
+        s.log.log(AGENT, "approval_skipped", reason="this run started building before the approval step was turned on")
+        return True
+    s.stop_verdict = "needs_input"
+    for _ in range(max(1, s.settings.approval_max_rounds)):
+        if s.state.replan_note and not _replan(s):
+            return False
+        assert s.plan is not None
+        answers, answered = _read_answers_used(s.paths)
+        decision = _ask_approval(s, INITIAL, s.state.run_id, s.plan, {"answers": answers, "answered": answered},
+                                 _read_record(s.paths.run_dir / "impact.json"))
+        if decision.action == "approve":
+            s.stop_verdict = ""
+            return True
+        if decision.action == "none":
+            s.log.log(AGENT, "approval_stop", reason="nobody decided on the plan in time")
+            return False
+    s.log.log(AGENT, "approval_stop", reason=f"no plan was approved in {s.settings.approval_max_rounds} rounds")
+    return False
+
+
+def _ask_approval(s: _Session, name: str, title: str, plan: ManagerPlan, answers_used: dict,
+                  impact: dict) -> approval.Decision:
+    """Show one plan and wait. A decision is saved in the run state before the request is closed; the time a person
+    takes does not count against the run's budget."""
+    run_dir, round_no = s.paths.run_dir, len(_decisions(s, name, "change")) + 1
+
+    def page(text: str) -> str:
+        return render_spec(title, plan, answers_used, impact, text, size=s.settings.size)
+
+    digest = approval.post_request(run_dir, page(f"Round {round_no}: waiting for a person to approve this plan or to "
+                                                 "ask for changes. Nothing of it is built yet."), round_no, s.log)
+    asked = _now()
+    decision = s.hooks.wait_for_decision(run_dir, digest, s.settings.approval_timeout_s, s.log)
+    waited = _now() - asked
+    if waited >= 1:
+        s.deadline += waited
+        _log_budget(s.log, s.settings, s.deadline - _now())
+    if decision.action == "none":
+        return decision
+    record = {"name": name, "action": decision.action, "digest": digest, "round": round_no, "by": decision.by,
+              "note": decision.note, "ts": time.time()}
+    s.state.approvals.append(record)
+    if name == INITIAL and decision.action == "change":
+        s.state.replan_note = decision.note
+    save_state(run_dir, s.state)
+    if decision.action == "approve":
+        write_atomic(run_dir / approval.SPEC_FILE, page(f"{approved_text(record)}."))
+    approval.close_request(run_dir, decision.action)
+    return decision
+
+
+def _replan(s: _Session) -> bool:
+    """Back to the original code (the impact check may have removed tests for the old plan), then plan again with the
+    requested changes. The note stays in the state until the new plan is saved, so a failure here is resumable."""
+    paths, state = s.paths, s.state
+    assert s.plan is not None
+    problem = replan_problem(s.problem, s.plan, s.answers, [r["note"] for r in _decisions(s, INITIAL, "change")])
+    reset_hard(paths.repo, state.start_sha)
+    state.last_green_sha, state.superseded = state.start_sha, []
+    save_state(paths.run_dir, state)
+    (paths.run_dir / "impact.json").unlink(missing_ok=True)
+    # the new plan numbers its questions q1, q2, ... again: old answers must not answer them
+    kept = {k: v for k, v in read_answers(paths.run_dir).items() if k == "premise"}
+    write_atomic(paths.run_dir / ANSWERS_FILE, json.dumps(kept))
+    write_atomic(paths.run_dir / QUESTIONS_FILE, "[]")
+    try:
+        test_ids = set(json.loads((paths.run_dir / BASELINE_IDS_FILE).read_text(encoding="utf-8")))
+    except (OSError, ValueError, TypeError):
+        test_ids = set()  # started with the step off: no impact check for the new plan
+    return _plan(s, problem, test_ids)
+
+
+def _save_spec(s: _Session) -> None:
+    """Commit the plan into the repo before the first feature (settings.spec_dir). It becomes the last green commit, so
+    a resume keeps it. The run goes on without it when the repo ignores the folder or its own lint rejects the file."""
+    repo, state, plan = s.paths.repo, s.state, s.plan
+    if not s.settings.spec_dir or plan is None:
+        return
+    name = f"{s.settings.spec_dir}/{state.run_id}{SPEC_SUFFIX}"
+    before = head(repo)
+    try:
+        if spec_file(repo, s.settings.spec_dir, state.run_id).exists():  # a resumed run
+            return
+        answers, answered = _read_answers_used(s.paths)
+        approved = _decisions(s, INITIAL, "approve")
+        text = render_spec(state.run_id, plan, {"answers": answers, "answered": answered},
+                           _read_record(s.paths.run_dir / "impact.json"),
+                           f"{approved_text(approved[-1])}." if approved else NOT_APPROVED,
+                           asked=s.problem, size=s.settings.size)
+        sha = commit_spec(repo, s.settings.spec_dir, state.run_id, text)
+        lint = s.settings.lint_cmd or (state.profile.lint_cmd if state.profile else [])
+        if lint and not run_lint(repo, lint)[0]:  # it passed on the original code: every loop would fail it now
+            raise FactoryError("the repo's lint rejects the file")
+    except Exception as exc:
+        s.log.log(AGENT, "spec_saved", ok=False, path=name, error=redact_url(f"{type(exc).__name__}: {exc}")[:500])
+        _best_effort(s.log, "spec_reset", _drop_spec, repo, s.settings.spec_dir, state.run_id, before)
+        return
+    state.last_green_sha = sha
+    save_state(s.paths.run_dir, state)
+    s.log.log(AGENT, "spec_saved", ok=True, path=name, sha=sha)
+
+
+def _drop_spec(repo: Path, spec_dir: str, run_id: str, sha: str) -> None:
+    reset_hard(repo, sha)
+    spec_file(repo, spec_dir, run_id).unlink(missing_ok=True)  # a reset leaves a file the repo ignores
+
+
+def _read_record(path: Path) -> dict:
+    """What the impact check saved ({"impact", "retired", ...}); {} when it did not run."""
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return {}
+    return data if isinstance(data, dict) else {}
 
 
 def _read_impact(paths: RunPaths) -> dict:
@@ -449,6 +611,18 @@ def _read_answers_used(paths: RunPaths) -> tuple[dict[str, str], list[str]]:
         return {}, []
 
 
+def blocked_by(feature: Feature, states: list[FeatureState]) -> list[str]:
+    """The ids of the features `feature` needs that failed or were skipped. A `partial` one does not block: its working
+    part is in the tree."""
+    stopped = {f.id for f in states if f.status in ("failed", "skipped")}
+    return [i for i in feature.depends_on if i in stopped]
+
+
+def _skip_reason(needs: list[str], states: list[FeatureState]) -> str:
+    status = {f.id: f.status for f in states}
+    return "needs " + ", and ".join(f"{i}, which {'failed' if status[i] == 'failed' else 'was skipped'}" for i in needs)
+
+
 def _run_features(s: _Session) -> None:
     settings, log, state, plan = s.settings, s.log, s.state, s.plan
     assert plan is not None and state.profile is not None
@@ -470,6 +644,9 @@ def _run_features(s: _Session) -> None:
         feature, from_plan, answers = s.feature_plans[fs.id]
         request = feature_request(feature, from_plan, answers)
         _best_effort(log, "request", _save_request, s.paths.run_dir, fs.id, request)
+        half = [f.id for f in state.features if f.id in feature.depends_on and f.status == "partial"]
+        if half:
+            log.log(AGENT, "dependency_partial", id=fs.id, needs=half)
         total = len(state.features)
         log.log(AGENT, "feature_start", index=index, total=total, id=fs.id, title=fs.title)
         before = fs.status
@@ -509,6 +686,25 @@ def _run_features(s: _Session) -> None:
         if fs.status in ("done", "partial"):
             _deliver(s)
 
+    def blocked(fs: FeatureState) -> bool:
+        """Checked before every attempt: True when a feature this one needs was not built, so it costs no attempt and
+        no model call. A skipped feature whose way is free again goes back to `pending`."""
+        needs = blocked_by(s.feature_plans[fs.id][0], state.features)
+        if not needs:
+            if fs.status == "skipped":
+                fs.status, fs.summary = "pending", ""
+                log.log(AGENT, "feature_unblocked", id=fs.id)
+                save_state(s.paths.run_dir, state)
+            return False
+        reason = _skip_reason(needs, state.features)
+        if fs.status in ("failed", "partial"):  # an earlier attempt's own result (and its work in the tree) stays
+            log.log(AGENT, "retry_blocked", id=fs.id, needs=needs, reason=reason)
+        elif (fs.status, fs.summary) != ("skipped", reason):
+            fs.status, fs.summary = "skipped", reason
+            log.log(AGENT, "feature_skipped", id=fs.id, title=fs.title, needs=needs, summary=reason)
+            save_state(s.paths.run_dir, state)
+        return True
+
     def out_of_budget(where: str) -> bool:
         if _now() < s.deadline:
             return False
@@ -528,6 +724,8 @@ def _run_features(s: _Session) -> None:
             break
         index, fs = todo[0]
         tried.add(fs.id)
+        if blocked(fs):
+            continue
         if out_of_budget(f"before {fs.id}"):
             break
         feedback = fs.summary or None  # only set when a resumed run meets a feature that already had an attempt
@@ -537,13 +735,18 @@ def _run_features(s: _Session) -> None:
 
     if settings.retry_failed_features:
         for index, fs in enumerate(state.features, 1):
-            if fs.status not in ("failed", "partial") or fs.id in s.resumed_with_feedback:
+            if fs.status not in ("failed", "partial", "skipped") or fs.id in s.resumed_with_feedback:
                 continue
             if fs.summary.startswith(UNTESTED):  # the Test Writer already failed on it: a retry repeats that
+                continue
+            if blocked(fs):  # a skipped feature runs here, for the first time, when a retry built what it needs
                 continue
             if out_of_budget(f"retry of {fs.id}"):
                 break
             attempt(index, fs, fs.summary or None)
+    for fs in state.features:  # the budget may have ended before a skipped feature was looked at again
+        if fs.status == "skipped":
+            blocked(fs)
 
     # a resumed run may have crashed between a feature's state save and its delivery
     _deliver(s)
@@ -598,27 +801,63 @@ def _take_changes(s: _Session) -> int:
             continue  # being written: the next look picks it up
         first_line = (text.strip().splitlines() or [""])[0][:200]
         s.log.log(AGENT, "change_request", name=name, chars=len(text), first_line=first_line)
-        known = [(f.id, f.title, f.status) for f in s.state.features]
-        try:
-            problem = change_problem(s.problem, text, known)
-            plan = s.hooks.make_features(problem, *_manager_inputs(s, problem), s.llm, s.settings.json_retries,
-                                         s.settings.max_features)
-            plan = renumber(plan, next_number([f.id for f in s.state.features]), [f.id for f in s.state.features])
-        except Exception as exc:
-            error = redact_url(f"{type(exc).__name__}: {exc}")[:500]
+        plan, error = _plan_change(s, path, name, text)
+        if plan is None:
             _best_effort(s.log, "change", write_atomic, path.with_suffix(".error"), error + "\n")
             s.log.log(AGENT, "change_request_failed", name=name, error=error)
             continue
-        plan = _assess_impact(s, name, text, plan, path.with_suffix(".impact.json"))
         write_atomic(path.with_suffix(".plan.json"), plan.model_dump_json(indent=2))
         s.feature_plans.update({f.id: (f, plan, {}) for f in plan.features})
-        s.state.features.extend(FeatureState(id=f.id, title=f.title) for f in plan.features)
+        s.state.features.extend(FeatureState(id=f.id, title=f.title, depends_on=f.depends_on) for f in plan.features)
         save_state(s.paths.run_dir, s.state)
         s.log.log(AGENT, "change_request_planned", name=name, summary=plan.summary[:300],
                   features=[{"id": f.id, "title": f.title} for f in plan.features],
                   assumed=[q.default_assumption for q in plan.questions][:5])
         added += len(plan.features)
     return added
+
+
+def _plan_change(s: _Session, path: Path, name: str, text: str) -> tuple[ManagerPlan | None, str]:
+    """(the change's plan, "") or (None, why it is not built). With the approval step on, a person sees the plan first;
+    without an approval everything the impact check did for it is undone and the run goes on."""
+    marker, gated = path.with_suffix(".impact.json"), s.settings.approval == "required"
+    ids = [f.id for f in s.state.features]
+    known = [(f.id, f.title, f.status) for f in s.state.features]
+    for _ in range(max(1, s.settings.approval_max_rounds) if gated else 1):
+        notes = [r["note"] for r in _decisions(s, name, "change")]
+        wanted = "\n\n".join([text.strip(), *(f"A person read a plan for this change request and asked for: {n}"
+                                             for n in notes)])
+        try:
+            problem = change_problem(s.problem, wanted, known)
+            plan = s.hooks.make_features(problem, *_manager_inputs(s, problem), s.llm, s.settings.json_retries,
+                                         feature_limit(s.settings))
+            plan = renumber(plan, next_number(ids), ids)
+        except Exception as exc:
+            return None, redact_url(f"{type(exc).__name__}: {exc}")[:500]
+        if too_big(s.settings, plan):  # the run itself goes on; only this request is not built
+            return None, too_big(s.settings, plan)[:500]
+        plan = _assess_impact(s, name, text, plan, marker)
+        if not gated:
+            return plan, ""
+        decision = _ask_approval(s, name, f"{s.state.run_id}, change request {name}", plan, {}, _read_record(marker))
+        if decision.action == "approve":
+            return plan, ""
+        _undo_impact(s, name, marker)
+        if decision.action == "none":
+            approval.close_request(s.paths.run_dir, "expired")
+            return None, "nobody approved its plan in time, so it was not built; send it again to get a new plan"
+    return None, f"no plan was approved in {s.settings.approval_max_rounds} rounds, so it was not built"
+
+
+def _undo_impact(s: _Session, name: str, marker: Path) -> None:
+    """Put the tests back that the impact check removed for a change nobody approved."""
+    removed = [x for x in s.state.superseded if x.get("name") == name]
+    if removed:
+        reset_hard(s.paths.repo, removed[0]["before"])
+        s.state.last_green_sha = removed[0]["before"]
+        s.state.superseded = [x for x in s.state.superseded if x.get("name") != name]
+        save_state(s.paths.run_dir, s.state)
+    marker.unlink(missing_ok=True)
 
 
 def _built_criteria(s: _Session) -> list[tuple[str, str, list[str]]]:
@@ -667,7 +906,8 @@ def _assess_impact(s: _Session, name: str, text: str, plan: ManagerPlan, marker:
         return plan
     if out.sha and not any(x.get("sha") == out.sha for x in s.state.superseded):
         s.state.last_green_sha = out.sha
-        s.state.superseded.append({"name": name, "tests": out.retired, "sha": out.sha, "feature": out.feature})
+        s.state.superseded.append({"name": name, "tests": out.retired, "sha": out.sha, "feature": out.feature,
+                                   "before": before})
         save_state(s.paths.run_dir, s.state)
     return out.plan
 
@@ -758,7 +998,8 @@ def _conclude(s: _Session, verdict: Verdict) -> RunOutcome:
     s.state.verdict = verdict
     save_state(s.paths.run_dir, s.state)
     s.log.log(AGENT, "run_end", **_end_fields(s, verdict))
-    outcome = RunOutcome(s.state.run_id, verdict, _final_sha(s), s.state.features, s.paths, s.state.delivery_branch)
+    outcome = RunOutcome(s.state.run_id, verdict, _final_sha(s), s.state.features, s.paths, s.state.delivery_branch,
+                         s.stop_note)
     _best_effort(s.log, "report", lambda: write_report(s.paths, outcome, s.state, s.log.read()))
     return outcome
 
@@ -776,8 +1017,11 @@ def _manager_inputs(s: _Session, problem: str) -> tuple[str, str]:
     excerpts = source_excerpts(s.paths.repo, problem, s.state.profile)
     if excerpts:
         context = f"{context.rstrip()}\n\n{excerpts}"
+    earlier = earlier_specs(s.paths.repo, s.settings.spec_dir, skip=s.state.run_id)
+    if earlier:
+        context = f"{context.rstrip()}\n\n{EARLIER_HEADING}\n\n{earlier}\n"
     files = [line[4:] for line in excerpts.splitlines() if line.startswith("--- ")]
-    s.log.log(AGENT, "manager_inputs", source_files=files, source_chars=len(excerpts))
+    s.log.log(AGENT, "manager_inputs", source_files=files, source_chars=len(excerpts), earlier_spec_chars=len(earlier))
     return context, manager_rules(s.rules)
 
 
@@ -905,7 +1149,7 @@ def _write_trail(s: _Session, verdict: str, browser: dict | None) -> None:
     shots = [Path(p) for p in (browser or {}).get("screenshots") or []]
     try:
         sha = trail.write_trail(s.paths.repo, s.paths.run_dir, s.state, s.log.read(), verdict, s.problem,
-                                PROMPTS_DIR, shots)
+                                PROMPTS_DIR, shots, s.settings.spec_dir)
     except Exception as exc:  # the trail never costs the delivery
         s.log.log(AGENT, "trail", ok=False, error=redact_url(f"{type(exc).__name__}: {exc}")[:500])
         _best_effort(s.log, "trail_reset", reset_hard, s.paths.repo, s.state.last_green_sha or s.state.start_sha)
@@ -971,7 +1215,10 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
     lines += [f"Final commit: {outcome.final_sha or 'n/a'}"]
     if not for_pr:
         lines.append(f"Run copy: {paths.repo}")
-    lines += [human_input_line(status["human_input"]), ""]
+    lines += [human_input_line(status["human_input"]), f"Size: {state.size}", _approval_line(paths, state),
+              *_spec_line(events), ""]
+    if outcome.note:
+        lines += [outcome.note, ""]
     end = next((e for e in reversed(events) if e.get("kind") == "run_end"), None)
     if end and end.get("error"):
         lines += [f"ERROR: {end['error']}", ""]
@@ -995,7 +1242,8 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
         lines += ["| id | title | status | attempts | new tests | hold-out | reviewer |",
                   "|---|---|---|---|---|---|---|"]
         for f in state.features:
-            lines.append(f"| {f.id} | {_cell(f.title)} | {f.status} | {f.attempts} | {f.new_passed}/{f.new_total} | "
+            title = f.title + (f" (needs {', '.join(f.depends_on)})" if f.depends_on else "")
+            lines.append(f"| {f.id} | {_cell(title)} | {f.status} | {f.attempts} | {f.new_passed}/{f.new_total} | "
                          f"{f.holdout_passed}/{f.holdout_total} | {_reviewer(f)} |")
     else:
         lines.append("None.")
@@ -1006,12 +1254,13 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
             warnings.append(f"WARNING: {f.id} is done but has no new tests, so green proves nothing about it")
         if f.status == "done" and f.reviewer_approved is not True:
             warnings.append(f"WARNING: {f.id} is green but the reviewer did not approve")
-        if f.status in ("failed", "partial") and f.summary:
+        if f.status in ("failed", "partial", "skipped") and f.summary:
             warnings.append(f"{f.id} {f.status}: {f.summary}")
         if f.dropped_tests:
             warnings.append(f"{f.id}: Unfinished tests removed from the delivered branch (they still failed; "
                             f"new tests {f.new_passed}/{f.new_total} passed before the removal): "
                             f"files {', '.join(f.dropped_tests)}; failing tests {', '.join(f.dropped_test_names[:50])}")
+        warnings += event_warnings(f.id, events)
         plan = _plan_summary(paths, f.id)
         if plan:
             warnings.append(f"Plan {f.id}: {plan}")
@@ -1021,6 +1270,7 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
 
     lines += _questions_section(paths)
     lines += _changes_section(events)
+    lines += _approvals_section(state)
     lines += _superseded_section(events)
     known = (baseline or {}).get("known_failing") or []
     lines += ["## Known-failing baseline tests", "", *([f"- {t}" for t in known] or ["None."]), ""]
@@ -1057,6 +1307,35 @@ def _questions_section(paths: RunPaths) -> list[str]:
         else:
             lines.append(f"- {q.id}: {q.question} assumed: {answers.get(q.id, q.default_assumption)}")
     return [*lines, *([] if plan.questions else ["None."]), ""]
+
+
+def _approval_line(paths: RunPaths, state: RunState) -> str:
+    approved = [r for r in state.approvals if r.get("name") == INITIAL and r.get("action") == "approve"]
+    if approved:
+        text = approved_text(approved[-1])
+        return f"Plan: {text[0].lower()}{text[1:]}"
+    if state.replan_note:
+        return "Plan: changes were asked for and are not planned yet; resume the run to get the new plan"
+    if (approval.read_request(paths.run_dir) or {}).get("state") == "open":
+        return "Plan: waiting for approval, nothing was built (see spec.md); approve it, then resume the run"
+    return "Plan: not approved by a person (the approval step was off)"
+
+
+def _spec_line(events: list[dict]) -> list[str]:
+    saved = next((e for e in reversed(events) if e.get("kind") == "spec_saved"), None)
+    if saved is None:
+        return []
+    return [f"Spec: {saved['path']}" if saved.get("ok") else f"Spec: NOT saved in the repo ({saved.get('error')})"]
+
+
+def _approvals_section(state: RunState) -> list[str]:
+    """Every decision on a plan, change requests included (empty when the approval step never asked)."""
+    lines = []
+    for r in state.approvals:
+        when = datetime.fromtimestamp(r["ts"], timezone.utc).strftime("%Y-%m-%d %H:%M UTC")
+        what = "approved" if r["action"] == "approve" else f"changes asked for: {_cell(r['note'])[:300]}"
+        lines.append(f"- {when} {r['name']}, round {r['round']}, {r['by'] or 'no name given'}: {what}")
+    return ["## Approvals", "", "The names were typed in; nothing checks them.", "", *lines, ""] if lines else []
 
 
 def _changes_section(events: list[dict]) -> list[str]:

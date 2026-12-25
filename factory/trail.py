@@ -12,6 +12,9 @@ Judges read the factory's work from the repo itself ("no trail, no proof"). At t
 - `README.md`: a "Changes by the factory" section between markers, rebuilt from every run's `readme-section.md`
   under factory-logs/, so earlier runs' entries stay.
 
+- the run's spec (`spec_dir`, factory/spec.py), when there is one: change requests taken during the run and what became
+  of each unit, so the next run knows what was built and not only what was planned.
+
 Markdown is plain (`-` lists, no tables) so a Prettier check on the repo does not trip on it; a `.prettierignore`
 that exists gets `factory-logs/`. Everything is committed in one commit by the factory's git identity.
 """
@@ -21,8 +24,16 @@ import re
 import shutil
 from pathlib import Path
 
+from factory.changes import planned_changes
 from factory.reporter import human_input
 from factory.secrets import redact
+from factory.spec import (
+    NOT_APPROVED,
+    added_section,
+    approved_text,
+    spec_file,
+    with_result,
+)
 from factory.workspace import _git, head
 
 LOGS_DIR = "factory-logs"
@@ -124,6 +135,9 @@ def _tested_lines(state, events: list[dict]) -> list[str]:
     if profile is not None:
         lines.append(f"- Test command ({profile.name}): `{readable_cmd(profile.test_cmd)}`")
     for f in state.features:
+        if f.status == "skipped":
+            lines.append(f"- {f.id} {_line(f.title, 120)}: skipped, nothing was built ({_line(f.summary, 200)}).")
+            continue
         review = {True: "approved", False: "not approved", None: "not reviewed"}[f.reviewer_approved]
         lines.append(f"- {f.id} {_line(f.title, 120)}: {f.status}; new tests {f.new_passed} of {f.new_total} passing; "
                      f"hold-out {f.holdout_passed} of {f.holdout_total}; Reviewer {review}.")
@@ -176,6 +190,8 @@ def _stuck_lines(state, events: list[dict]) -> list[str]:
     for f in state.features:
         if f.status in ("failed", "partial"):
             lines.append(f"- {f.id} {_line(f.title, 120)} ended {f.status}: {_line(f.summary, 240)}")
+        elif f.status == "skipped":
+            lines.append(f"- {f.id} {_line(f.title, 120)} was skipped: {_line(f.summary, 240)}")
     for e in events:
         kind = e.get("kind")
         if kind == "stuck":
@@ -255,8 +271,31 @@ def _prettier_ignore(repo: Path) -> str | None:
     return ".prettierignore"
 
 
+def finish_spec(repo: Path, spec_dir: str, run_dir: Path, state, verdict: str) -> str | None:
+    """Add the change requests and the result to this run's spec. The file written, or None when there is no spec."""
+    try:
+        path = spec_file(repo, spec_dir, state.run_id) if spec_dir else None
+    except ValueError:  # the folder leads out of the repo: nothing was saved, and the rest of the trail still is
+        return None
+    if path is None or not path.is_file():
+        return None
+    changes = []
+    for name, plan in planned_changes(run_dir):
+        asked = run_dir / "changes" / f"{name}.md"
+        record = next((r for r in state.approvals if r.get("name") == name and r.get("action") == "approve"), None)
+        changes.append((asked.read_text(encoding="utf-8", errors="replace") if asked.is_file() else plan.summary, plan,
+                        f"{approved_text(record)}." if record else NOT_APPROVED))
+    result = [f"Verdict: {verdict}", ""]
+    for f in state.features:
+        why = f": {_line(f.summary, 200)}" if f.status not in ("done", "satisfied") and f.summary else ""
+        result.append(f"- {f.id} {_line(f.title, 120)}: {f.status}{why}")
+    text = with_result(path.read_text(encoding="utf-8"), result, added_section(changes))
+    path.write_text(redact(text), encoding="utf-8", newline="\n")
+    return path.relative_to(repo).as_posix()
+
+
 def write_trail(repo: Path, run_dir: Path, state, events: list[dict], verdict: str, problem: str,
-                prompts_dir: Path | None, screenshots: list[Path] | None = None) -> str | None:
+                prompts_dir: Path | None, screenshots: list[Path] | None = None, spec_dir: str = "") -> str | None:
     """Write the trail and commit it. Returns the new commit's sha, or None when nothing changed."""
     repo, run_dir = Path(repo), Path(run_dir)
     logs = repo / LOGS_DIR
@@ -270,7 +309,8 @@ def write_trail(repo: Path, run_dir: Path, state, events: list[dict], verdict: s
     older = sorted(p.name for p in logs.iterdir() if p.is_dir() and p.name != state.run_id)
     (repo / "FACTORY.md").write_text(factory_md(run_dir, state, events, verdict, problem, older),
                                      encoding="utf-8", newline="\n")
-    paths = [LOGS_DIR, "FACTORY.md", *[p for p in (update_readme(repo, logs), _prettier_ignore(repo)) if p]]
+    spec = finish_spec(repo, spec_dir, run_dir, state, verdict)
+    paths = [LOGS_DIR, "FACTORY.md", *[p for p in (update_readme(repo, logs), _prettier_ignore(repo), spec) if p]]
     _git(repo, "add", "-f", "--", *paths)
     if not _git(repo, "status", "--porcelain", "--", *paths).strip():
         return None

@@ -36,6 +36,7 @@ STATION = {"orchestrator": "build", "stack": "understand", "analyst": "understan
 _KIND_STATION = {
     "baseline": "verify", "verify": "verify", "holdout_check": "verify", "checkpoint": "verify", "revert": "verify",
     "review": "review", "review_capped": "review", "review_uncited_dropped": "review",
+    "review_partial": "review", "flaky_tests": "verify",
     "destructive_blocked": "verify",
     "tests_written": "test", "tests_wrong_reason": "test", "tests_type_errors": "test", "tests_revised": "test",
 }
@@ -52,13 +53,16 @@ def _last_index(events: list[dict], kind: str) -> int:
 
 
 def _features(events: list[dict]) -> list[dict]:
-    """`[{id, title, status}]`: pending from the Manager, running from feature_start, final from feature_end."""
+    """`[{id, title, status}]`: pending from the Manager, running from feature_start, final from feature_end. A feature
+    that needs others also has `needs` (their ids), and one that was skipped for them has the `reason`."""
     features: dict[str, dict] = {}
     for e in events:
         kind = e.get("kind")
         if kind == "manager":
+            features.clear()  # a second plan (changes asked for at the approval step) replaces the first
             for f in e.get("features") or []:
-                features.setdefault(f["id"], {"id": f["id"], "title": f.get("title", ""), "status": "pending"})
+                features.setdefault(f["id"], {"id": f["id"], "title": f.get("title", ""), "status": "pending",
+                                              **({"needs": f["needs"]} if f.get("needs") else {})})
         elif kind == "feature_start":
             f = features.setdefault(e["id"], {"id": e["id"], "title": e.get("title", ""), "status": "pending"})
             f["title"] = e.get("title") or f["title"]
@@ -66,6 +70,12 @@ def _features(events: list[dict]) -> list[dict]:
         elif kind == "feature_end":
             f = features.setdefault(e["id"], {"id": e["id"], "title": "", "status": "pending"})
             f["status"] = e.get("status") or f["status"]
+        elif kind == "feature_skipped":
+            f = features.setdefault(e["id"], {"id": e["id"], "title": e.get("title", ""), "status": "pending"})
+            f["status"], f["reason"] = "skipped", e.get("summary") or ""
+        elif kind == "feature_unblocked" and e.get("id") in features:
+            features[e["id"]]["status"] = "pending"
+            features[e["id"]].pop("reason", None)
     return list(features.values())
 
 
@@ -96,27 +106,48 @@ def _open_questions(events: list[dict], run_end_idx: int) -> list[dict]:
     return [{"id": q, "deadline_ts": wait.get("deadline_ts")} for q in wait.get("ids") or []]
 
 
+def _open_approval(events: list[dict], run_end_idx: int) -> dict | None:
+    """The plan a person has to decide on right now; None when the run is not waiting for that."""
+    wait_idx = _last_index(events, "approval_wait")
+    if wait_idx < max(0, run_end_idx, _last_index(events, "approval_done"), _last_index(events, "run_resume")):
+        return None
+    if wait_idx < 0:
+        return None
+    asked = events[_last_index(events, "approval_requested")]
+    return {"digest": events[wait_idx].get("digest"), "round": asked.get("round"),
+            "deadline_ts": events[wait_idx].get("deadline_ts")}
+
+
+def _minutes_left(deadline: object, now_ts: float) -> str:
+    return f", {max(0, math.ceil((deadline - now_ts) / 60))}m left" if isinstance(deadline, (int, float)) else ""
+
+
 def _one_line(text: object, limit: int = 200) -> str:
     return " ".join(str(text).split())[:limit]
 
 
-def _stuck_on(events: list[dict], now_ts: float, questions: list[dict], run_end: dict | None) -> str:
+def _stuck_on(events: list[dict], now_ts: float, questions: list[dict], run_end: dict | None,
+              approval: dict | None = None) -> str:
     if questions:
-        deadline = questions[0].get("deadline_ts")
-        left = f", {max(0, math.ceil((deadline - now_ts) / 60))}m left" if isinstance(deadline, (int, float)) else ""
+        left = _minutes_left(questions[0].get("deadline_ts"), now_ts)
         return f"waiting for answers ({', '.join(q['id'] for q in questions)}){left}"
+    if approval:
+        return f"waiting for approval of the plan{_minutes_left(approval.get('deadline_ts'), now_ts)}"
     if any(is_rate_limited(str(e.get("error") or "")) and e["ts"] >= now_ts - RATE_LIMIT_WINDOW_S for e in events):
         return "rate limited by the model provider"
     failed = next((e for e in reversed(events) if e.get("kind") == "feature_end" and e.get("status") == "failed"), None)
     if failed and failed["ts"] >= now_ts - FAILED_FEATURE_WINDOW_S:
-        return f"feature {failed.get('id')} failed: {_one_line(failed.get('summary') or 'no summary')}"
+        skipped = [f["id"] for f in _features(events) if f["status"] == "skipped"]
+        return (f"feature {failed.get('id')} failed: {_one_line(failed.get('summary') or 'no summary')}"
+                + (f"; {', '.join(skipped)} skipped" if skipped else ""))
     if run_end and run_end.get("error"):
         return f"error: {_one_line(run_end['error'])}"
     return "nothing"
 
 
 def human_input(events: list[dict]) -> dict:
-    """What people did during the run: answered questions, resumes, and questions left to their default."""
+    """What people did during the run: answered questions, resumes, decisions on plans, and questions left to their
+    default. `decisions` is there only when a run had the approval step."""
     answered: list[str] = []
     defaulted = 0
     for e in events:
@@ -126,7 +157,9 @@ def human_input(events: list[dict]) -> dict:
         elif e.get("kind") == "questions_skipped":
             defaulted += len(e.get("ids") or [])
     resumes = sum(1 for e in events if e.get("kind") == "run_resume")
-    return {"answered": answered, "defaulted": defaulted, "resumes": resumes}
+    decisions = sum(1 for e in events if e.get("kind") == "approval_done" and e.get("action") in ("approve", "change"))
+    return {"answered": answered, "defaulted": defaulted, "resumes": resumes,
+            **({"decisions": decisions} if decisions else {})}
 
 
 def _plural(n: int, word: str) -> str:
@@ -140,6 +173,8 @@ def human_input_line(info: dict) -> str:
         done.append(f"{_plural(len(answered), 'question')} answered ({', '.join(answered)})")
     if resumes:
         done.append(_plural(resumes, "resume"))
+    if decisions := info.get("decisions", 0):
+        done.append(f"{_plural(decisions, 'decision')} on plans")
     text = ", ".join(done) if done else ("none" if not defaulted else "no answers or resumes")
     if defaulted:
         text += f"; {_plural(defaulted, 'question')} used {'its' if defaulted == 1 else 'their'} default assumption"
@@ -304,6 +339,7 @@ def build_status(events: list[dict], now: datetime, commits: int | None = None,
         task_total = run_end.get("features_total")
     passed, total = _last_test_run(events)
     questions = _open_questions(events, run_end_idx)
+    approval = _open_approval(events, run_end_idx)
     budget = next((e for e in reversed(events) if e.get("kind") == "budget"), None)  # the latest start or resume
     return {
         "run_id": run_start.get("run_id") if run_start else None,
@@ -326,9 +362,10 @@ def build_status(events: list[dict], now: datetime, commits: int | None = None,
         "tests_total": total,
         "commits": commits,
         "cost_usd": round(cost, 4),
-        "stuck_on": _stuck_on(events, now.timestamp(), questions, run_end),
+        "stuck_on": _stuck_on(events, now.timestamp(), questions, run_end, approval),
         "features": features,
         "questions": questions,
+        "approval": approval,
         "delivery_branch": run_end.get("delivery_branch") if run_end else None,
         "human_input": human_input(events),
         "delivery": delivery_info(events),

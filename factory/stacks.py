@@ -669,8 +669,13 @@ def _in_test_dir(parts: tuple[str, ...], test_dir: str) -> bool:
     return any(_glob_match("/".join(parts[:end]), rule) for end in range(1, len(parts) + 1))
 
 
+SPEC_SUFFIX = ".spec.md"  # a run's plan saved in the repo (factory/spec.py)
+
+
 def is_test_path(profile: StackProfile, path: str) -> bool:
     posix = _posix(path)
+    if posix.name.endswith(SPEC_SUFFIX):  # `*.spec.*` is a test glob of the JavaScript profiles
+        return False
     if any(_in_test_dir(posix.parts[:-1], test_dir) for test_dir in profile.test_dirs):
         return True
     return any(_glob_match(posix.name, g) or _glob_match(posix.as_posix(), g) for g in profile.test_globs)
@@ -693,8 +698,9 @@ def is_dependency_file(name: str) -> bool:
 
 
 def is_protected_path(profile: StackProfile, path: str) -> bool:
-    """A test file, or runner config the Coder must not touch."""
-    return is_test_path(profile, path) or _any_match(_posix(path).name, profile.protected_files)
+    """A test file, a saved plan, or runner config: files the Coder must not touch."""
+    name = _posix(path).name
+    return name.endswith(SPEC_SUFFIX) or is_test_path(profile, path) or _any_match(name, profile.protected_files)
 
 
 def is_artifact(profile: StackProfile, path: str) -> bool:

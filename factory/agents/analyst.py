@@ -13,6 +13,7 @@ from factory import prompts
 from factory.llm import LLMClient
 from factory.standards import find_sunset_package
 from factory.stacks import (
+    SPEC_SUFFIX,
     StackProfile,
     count_test_decls,
     is_dependency_file,
@@ -217,7 +218,7 @@ def collect_rules(repo: Path, rules_dir: Path | None) -> str:
     for pattern in RULES_PATTERNS:
         regex = _glob_regex(pattern)
         for rel in files:
-            if rel in seen or not regex.match(rel):
+            if rel in seen or not regex.match(rel) or rel.endswith(SPEC_SUFFIX):  # an old plan is not a rule
                 continue
             seen.add(rel)
             text = _read_text(Path(repo) / rel)

@@ -22,11 +22,13 @@ from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from pathlib import Path
 from urllib.parse import parse_qs, unquote, urlsplit
 
+from factory.approval import StaleDecision, read_request, save_decision
 from factory.changes import list_changes, submit_change
 from factory.coders.base import child_env
 from factory.config import Settings
 from factory.events import RunLog
 from factory.fsutil import write_atomic
+from factory.sizes import SIZES
 from factory.stacks import BUILTIN
 from factory.workflow import build_workflow
 
@@ -71,6 +73,8 @@ class StartRequest:
     no_questions: bool = False
     merge: bool = False
     deploy: bool = False
+    approval: bool | None = None  # None: what the size or factory.toml says
+    size: str | None = None  # None: what factory.toml says
 
 
 def _one_line(name: str, value, limit: int, *, required: bool = False) -> str | None:
@@ -118,12 +122,20 @@ def validate(req: StartRequest) -> StartRequest:
     for name in ("push", "no_questions", "merge", "deploy"):
         if not isinstance(getattr(req, name), bool):
             raise ValueError(f"{name} must be true or false")
+    if req.approval is not None and not isinstance(req.approval, bool):
+        raise ValueError("approval must be true or false")
+    if req.size is not None and (not isinstance(req.size, str) or req.size not in SIZES):
+        raise ValueError(f"size must be one of: {', '.join(SIZES)}")
+    by_size = SIZES[req.size or "standard"].get("approval") == "required"
+    if req.no_questions and (by_size if req.approval is None else req.approval):
+        raise ValueError("approval needs a person, and no_questions says nobody is there; switch one of them off"
+                         + (" (a large run has approval on unless you switch it off)" if req.size == "large" else ""))
     if req.merge and not req.push:
         raise ValueError("merge needs push")
     if req.deploy and not req.merge:
         raise ValueError("deploy needs merge")
     return StartRequest(req.problem, repo, ref, req.stack, test_cmd, req.coder, req.push, team, req.no_questions,
-                        req.merge, req.deploy)
+                        req.merge, req.deploy, req.approval, req.size)
 
 
 def _slug(text: str, limit: int = 30) -> str:
@@ -304,6 +316,10 @@ class JobManager:
                 argv.append("--deploy")
             if req.no_questions:
                 argv.append("--no-questions")
+            if req.approval is not None:
+                argv += ["--approval", "required" if req.approval else "off"]
+            if req.size is not None:
+                argv += ["--size", req.size]
             self._launch(run_id, argv, "wb")
             return run_id
 
@@ -532,6 +548,7 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
                     status["questions"] = _read_json(run_dir / "questions.json", status.get("questions", []))
                     status["answers"] = _read_json(run_dir / "answers.json", {})
                     status["changes"] = list_changes(run_dir)
+                    status["approval"] = read_request(run_dir)  # the plan's text too, which status.json leaves out
                     # the reporter rewrites status.json only every status_interval_s, so the page counts elapsed
                     # time on from when the snapshot was written, not from when it fetched it
                     try:
@@ -552,6 +569,9 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
             elif method == "POST" and len(rest) == 1:
                 if rest[0] == "answers":
                     self._answers(run_dir)
+                    return
+                if rest[0] == "approval":
+                    self._approval(run_id, run_dir)
                     return
                 if rest[0] == "change":
                     self._change(run_id, run_dir)
@@ -607,6 +627,20 @@ def make_server(settings: Settings, host: str = "127.0.0.1", port: int = 8765,
                 raise _HttpError(400, str(exc)) from None
             current = manager.active()
             self._json({"name": name, "running": bool(current and current["run_id"] == run_id)}, 201)
+
+        def _approval(self, run_id: str, run_dir: Path) -> None:
+            data = self._body()
+            if not {"digest", "action"} <= set(data) <= {"digest", "action", "note", "by"} or \
+                    not all(isinstance(v, str) for v in data.values()):
+                raise _HttpError(400, 'send {"digest": "...", "action": "approve" or "change", "note": "", "by": ""}')
+            try:
+                save_decision(run_dir, **data)
+            except StaleDecision as exc:
+                raise _HttpError(409, str(exc)) from None
+            except ValueError as exc:
+                raise _HttpError(400, str(exc)) from None
+            current = manager.active()
+            self._json({"running": bool(current and current["run_id"] == run_id)})
 
         def _answers(self, run_dir: Path) -> None:
             data = self._body()

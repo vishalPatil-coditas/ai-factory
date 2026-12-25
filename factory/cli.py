@@ -12,12 +12,14 @@ import tempfile
 from pathlib import Path
 from urllib.parse import urlparse
 
+from factory.approval import SPEC_FILE, read_request
 from factory.coders.base import child_env
 from factory.config import load_settings
 from factory.envfile import parse_env_file
 from factory.errors import FactoryError
 from factory.intake import is_url, redact_url
 from factory.runner import apply_overrides, resume_run, run_problem
+from factory.sizes import SIZES
 from factory.stack_setup import install
 from factory.stacks import BUILTIN, render_cmd
 from factory.verifier import run_tests
@@ -130,29 +132,24 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     env_file = ROOT / ".env"
     if not env_file.exists():
         print(
-            f"{env_file} not found. Copy .env.example to .env and set AIFWD_API_BASE, AIFWD_API_KEY and OPENROUTER_API_KEY.",
+            f"{env_file} not found. Copy .env.example to .env and set OPENROUTER_API_KEY (and AIFWD_API_BASE and AIFWD_API_KEY for the last fallback).",
             file=sys.stderr,
         )
         return 1
     values = parse_env_file(env_file)
-    aifwd_key = values.get("AIFWD_API_KEY")
-    if not aifwd_key:
-        print("AIFWD_API_KEY is missing or empty in .env", file=sys.stderr)
+    openrouter_key = values.get("OPENROUTER_API_KEY")  # every alias in litellm.yaml runs on it
+    if not openrouter_key:
+        print("OPENROUTER_API_KEY is missing or empty in .env; every model in litellm.yaml needs it", file=sys.stderr)
         return 1
-    aifwd_base = values.get("AIFWD_API_BASE")  # the model endpoint's URL; .env.example has the value
-    if not aifwd_base:
-        print("AIFWD_API_BASE is missing or empty in .env (copy it from .env.example)", file=sys.stderr)
-        return 1
+    aifwd_key, aifwd_base = values.get("AIFWD_API_KEY"), values.get("AIFWD_API_BASE")
+    if not (aifwd_key and aifwd_base):
+        print("warning: AIFWD_API_KEY or AIFWD_API_BASE is missing or empty in .env; the last fallback model is off",
+              file=sys.stderr)
+        # with no base URL LiteLLM would send that fallback's requests to OpenAI: a closed local port refuses them
+        aifwd_key, aifwd_base = "not-set", "http://127.0.0.1:9/v1"
     # UTF-8 mode: the litellm startup banner has non-cp1252 characters (crashes on Windows when output is redirected).
-    env = {**os.environ, "AIFWD_API_KEY": aifwd_key, "AIFWD_API_BASE": aifwd_base, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
-    openrouter_key = values.get("OPENROUTER_API_KEY")
-    if openrouter_key:
-        env["OPENROUTER_API_KEY"] = openrouter_key
-    else:
-        print(
-            "warning: OPENROUTER_API_KEY is missing or empty in .env; the OpenRouter Muse fallback will fail",
-            file=sys.stderr,
-        )
+    env = {**os.environ, "OPENROUTER_API_KEY": openrouter_key, "AIFWD_API_KEY": aifwd_key,
+           "AIFWD_API_BASE": aifwd_base, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     try:
         return subprocess.run(
             [litellm, "--config", str(ROOT / "litellm.yaml"), "--host", "127.0.0.1", "--port", str(port)],
@@ -188,7 +185,15 @@ def _print_outcome(outcome) -> int:
     if outcome.verdict == "already_satisfied":
         print("note: already_satisfied: the code already does what the problem asks; nothing was changed")
         return 0
-    if outcome.verdict == "needs_input":
+    note = getattr(outcome, "note", "")
+    if outcome.verdict == "needs_input" and note:
+        print(f"warning: needs_input: nothing was built. {note}", file=sys.stderr)
+    elif outcome.verdict == "needs_input" and (read_request(outcome.paths.run_dir) or {}).get("state") == "open":
+        run_id = outcome.paths.run_dir.name
+        print(f"warning: needs_input: nobody approved the plan in time, so nothing was built. Read "
+              f"{outcome.paths.run_dir / SPEC_FILE}, then `factory approve {run_id}` (or add `--change FILE`) and "
+              f"`factory resume {run_id}`", file=sys.stderr)
+    elif outcome.verdict == "needs_input":
         print("warning: needs_input: the run stopped for an answer it did not get (the problem does not match the "
               "code, or the database did not start); see the report",
               file=sys.stderr)
@@ -228,9 +233,18 @@ def cmd_run(args: argparse.Namespace) -> int:
         overrides["deploy"] = True
     if args.no_questions:
         overrides["ask_questions"] = False
+    if args.approval:
+        overrides["approval"] = args.approval
+    if args.size:
+        overrides["size"] = args.size
     if args.team:
         overrides["team_name"] = args.team
     apply_overrides(settings, overrides)
+    if settings.approval == "required" and not settings.ask_questions:
+        print("error: --approval waits for a person and --no-questions says nobody is there; use one of them "
+              "(approval = \"required\" in factory.toml and --size large count too: add --approval off)",
+              file=sys.stderr)
+        return 2
     if settings.merge and settings.push_target == "main":
         print("error: --merge is for the PR flow; with push_target = main the run pushes to main itself",
               file=sys.stderr)
@@ -267,6 +281,26 @@ def cmd_change(args: argparse.Namespace) -> int:
         print(f"change not queued: {exc}", file=sys.stderr)
         return 1
     print(f"queued {name}: the run plans it as soon as its current feature ends (a stopped run: on Resume)")
+    return 0
+
+
+def cmd_approve(args: argparse.Namespace) -> int:
+    from factory.approval import save_decision
+
+    settings = load_settings(ROOT / "factory.toml")
+    run_dir = settings.runs_root / args.run_id
+    if not (run_dir / "state.json").exists():
+        print(f"no run {args.run_id!r} in {settings.runs_root}", file=sys.stderr)
+        return 1
+    request = read_request(run_dir) or {}
+    try:
+        note = Path(args.change).read_text(encoding="utf-8") if args.change else ""
+        save_decision(run_dir, request.get("digest", ""), "change" if args.change else "approve", note, args.by or "")
+    except (OSError, ValueError) as exc:
+        print(f"decision not saved: {exc}", file=sys.stderr)
+        return 1
+    print(f"{'changes asked for on' if args.change else 'approved'} plan {request['round']} of {args.run_id} "
+          f"({run_dir / SPEC_FILE}); a stopped run goes on with `factory resume {args.run_id}`")
     return 0
 
 
@@ -343,6 +377,11 @@ def _main(argv: list[str] | None) -> int:
     run.add_argument("--deploy", action="store_true",
                      help="run the repo's deploy workflow after the merge; needs --merge")
     run.add_argument("--no-questions", action="store_true", help="do not wait for answers; use the assumptions")
+    run.add_argument("--approval", nargs="?", const="required", choices=["required", "off"],
+                     help="show the plan and wait for a person before building (overrides approval in factory.toml)")
+    run.add_argument("--size", choices=list(SIZES),
+                     help="how much planning and time: fix (one feature, 1 h, no approval), standard (what "
+                          "factory.toml says) or large (up to 8 features, 6 h, a person approves the plan)")
     run.add_argument("--run-id", help="name of the run folder (default: timestamp and problem file name)")
     run.add_argument("--team", help="team name for the status report")
     run.set_defaults(func=cmd_run)
@@ -353,6 +392,11 @@ def _main(argv: list[str] | None) -> int:
     ch.add_argument("run_id")
     ch.add_argument("file", help="the change request as a text or markdown file")
     ch.set_defaults(func=cmd_change)
+    ap = sub.add_parser("approve", help="approve the plan a run is waiting with, or ask for changes to it")
+    ap.add_argument("run_id")
+    ap.add_argument("--change", metavar="FILE", help="do not approve: ask for the changes in this text file")
+    ap.add_argument("--by", metavar="NAME", help="your name for the report (written down, not checked)")
+    ap.set_defaults(func=cmd_approve)
     ev = sub.add_parser("eval", help="run the eval requests and score them with the hidden tests")
     ev.add_argument("--only", nargs="+", metavar="STEM", help="run only these request stems, e.g. 01-pluck")
     ev.set_defaults(func=cmd_eval)

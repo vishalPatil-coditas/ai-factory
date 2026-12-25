@@ -12,13 +12,14 @@ import pytest
 from factory import questions as questions_mod
 from factory import runner
 from factory.agents import manager
+from factory.changes import submit_change
 from factory.config import Settings
 from factory.errors import FactoryError
 from factory.events import RunLog
 from factory.intake import Pristine
-from factory.schemas import Question
+from factory.schemas import Feature, Question
 from factory.stacks import BUILTIN, StackProfile
-from factory.state import load_state
+from factory.state import FeatureState, load_state, save_state
 from factory.verifier import TestResult, protected_violations
 from factory.workspace import commit_all, head, reset_hard, snapshot
 from tests.fakes import FakeCoder, FakeLLM
@@ -230,7 +231,8 @@ def test_run_start_run_end_and_events(mini_repo, settings, problem):
     start = events_of(out, "run_start")[0]
     assert start["run_id"] == "r1" and start["team"] == "team-x" and start["repo_source"] == str(mini_repo)
     assert start["problem"] == str(problem)
-    assert start["pristine_sha"] == head(mini_repo) == out.features[0].start_sha  # the run copy's start sha
+    assert start["pristine_sha"] == head(mini_repo)  # the run copy's start sha
+    assert out.features[0].start_sha == events_of(out, "spec_saved")[0]["sha"]  # the plan is committed first
     mgr = events_of(out, "manager")[0]
     assert mgr["features"] == [{"id": "f1", "title": "Feature 1"}, {"id": "f2", "title": "Feature 2"}]
     assert mgr["questions"] == 0
@@ -352,6 +354,200 @@ def test_retry_pass_is_once_and_can_be_disabled(mini_repo, settings, problem):
     feats = ScriptedFeatures({"f1": [failed()]})
     go(problem, mini_repo, settings, make_hooks(feats), n=1, run_id="r2")
     assert len(feats.calls) == 1
+
+
+# ---- features that need another one ----
+
+def plan_needing(needs: dict[str, list[str]], n: int) -> str:
+    """The Manager's plan with n features, where `needs` gives the earlier ones a feature depends on."""
+    plan = json.loads(manager_json(n))
+    for f in plan["features"]:
+        f["depends_on"] = needs.get(f["id"], [])
+    return json.dumps(plan)
+
+
+def partly(summary: str = "one test still fails"):
+    def behave(fc, request, feedback):
+        out = done()(fc, request, feedback)
+        out.status, out.summary = "partial", summary
+        return out
+    return behave
+
+
+def ids(feats) -> list[str]:
+    return [c["id"] for c in feats.calls]
+
+
+def resume(settings, feats, run_id="r1"):
+    return runner.resume_run(run_id, settings, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                             hooks=make_hooks(feats))
+
+
+def test_blocked_by_names_what_failed_or_was_skipped():
+    feature = Feature(id="f6", title="t", description="d", acceptance_criteria=["c"],
+                      depends_on=["f1", "f2", "f3", "f4", "f5"])
+    states = [FeatureState(id=f"f{i}", title="t", status=status)
+              for i, status in enumerate(["failed", "done", "partial", "skipped", "satisfied"], 1)]
+    assert runner.blocked_by(feature, states) == ["f1", "f4"]
+    assert runner.blocked_by(feature, []) == []
+
+
+def test_dependent_feature_is_skipped_when_its_dependency_fails(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [failed(), failed()], "f2": []})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"]}, 2)])
+    assert ids(feats) == ["f1", "f1"]  # f2 is never built, not even in the retry pass
+    f2 = out.features[1]
+    assert (f2.status, f2.attempts, f2.summary) == ("skipped", 0, "needs f1, which failed")
+    assert f2.depends_on == ["f1"] and out.verdict == "no_progress"
+    [event] = events_of(out, "feature_skipped")  # said once, although the retry pass looked again
+    assert (event["id"], event["title"], event["needs"]) == ("f2", "Feature 2", ["f1"])
+    assert event["summary"] == "needs f1, which failed"
+    assert not [e for e in events_of(out) if e["kind"] in ("feature_start", "feature_end") and e["id"] == "f2"]
+    assert not (out.paths.run_dir / "requests" / "f2.md").exists()
+
+
+def test_skip_passes_down_a_chain(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [failed(), failed()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"], "f3": ["f2"]}, 3)])
+    assert [f.status for f in out.features] == ["failed", "skipped", "skipped"] and ids(feats) == ["f1", "f1"]
+    assert out.features[2].summary == "needs f2, which was skipped"
+
+
+def test_a_skip_names_every_feature_that_stands_in_the_way(mini_repo, settings, problem):
+    settings.retry_failed_features = False
+    feats = ScriptedFeatures({"f1": [failed()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats),
+             replies=[plan_needing({"f2": ["f1"], "f3": ["f1", "f2"]}, 3)])
+    assert out.features[2].summary == "needs f1, which failed, and f2, which was skipped"
+
+
+def test_independent_feature_still_runs(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [failed(), failed()], "f3": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"]}, 3)])
+    assert ids(feats) == ["f1", "f3", "f1"]
+    assert [f.status for f in out.features] == ["failed", "skipped", "done"]
+    assert out.verdict == "partial"  # never full_green while a feature was skipped
+
+
+def test_skipped_feature_runs_after_a_successful_retry(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [failed(), done()], "f2": [done()], "f3": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"], "f3": ["f2"]}, 3)])
+    assert ids(feats) == ["f1", "f1", "f2", "f3"]
+    assert [c["feedback"] for c in feats.calls] == [None, "tests still failing", None, None]  # a skip is no feedback
+    assert [(f.status, f.attempts, f.summary) for f in out.features[1:]] == [("done", 1, ""), ("done", 1, "")]
+    assert out.verdict == "full_green"
+    assert [e["id"] for e in events_of(out, "feature_unblocked")] == ["f2", "f3"]
+
+
+def test_skipped_feature_stays_skipped_without_the_retry_pass(mini_repo, settings, problem):
+    settings.retry_failed_features = False
+    feats = ScriptedFeatures({"f1": [failed()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"]}, 2)])
+    assert ids(feats) == ["f1"] and out.features[1].status == "skipped"
+
+
+def test_a_partly_done_dependency_does_not_block(mini_repo, settings, problem):
+    settings.retry_failed_features = False
+    feats = ScriptedFeatures({"f1": [partly()], "f2": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"]}, 2)])
+    assert ids(feats) == ["f1", "f2"] and [f.status for f in out.features] == ["partial", "done"]
+    [event] = events_of(out, "dependency_partial")
+    assert (event["id"], event["needs"]) == ("f2", ["f1"])
+
+
+def test_resume_tries_a_skipped_feature_again_once_its_dependency_is_done(mini_repo, settings, problem):
+    settings.retry_failed_features = False
+    plan = plan_needing({"f2": ["f1"], "f3": ["f2"]}, 3)
+    go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [failed()]})), replies=[plan])
+
+    feats = ScriptedFeatures({"f1": [failed("still red")]})
+    out = resume(settings, feats)
+    assert ids(feats) == ["f1"] and [f.status for f in out.features] == ["failed", "skipped", "skipped"]
+
+    settings.retry_failed_features = True
+    feats = ScriptedFeatures({"f1": [done()], "f2": [failed("f2 broke"), done()], "f3": [done()]})
+    out = resume(settings, feats)
+    # f2 is new to this run: no feedback on its first try, and it still gets its retry; f3 follows it
+    assert [(c["id"], c["feedback"]) for c in feats.calls] == [("f1", "still red"), ("f2", None), ("f2", "f2 broke"),
+                                                               ("f3", None)]
+    assert out.verdict == "full_green"
+
+
+def test_a_feature_whose_dependency_was_never_tried_stays_pending(mini_repo, settings, problem, monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(runner, "_now", lambda: clock["t"])
+    settings.run_budget_s = 100
+
+    def slow(behave):
+        def run(fc, request, feedback):
+            clock["t"] += 150
+            return behave(fc, request, feedback)
+        return run
+
+    feats = ScriptedFeatures({"f1": [slow(done())]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f3": ["f2"]}, 3)])
+    assert [f.status for f in out.features] == ["done", "pending", "pending"]
+
+    # the budget is gone after f1 failed: f2 can say why it was not built, f3 was simply not reached
+    clock["t"] = 0.0
+    feats = ScriptedFeatures({"f1": [slow(failed())]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"]}, 3)], run_id="r2")
+    assert [f.status for f in out.features] == ["failed", "skipped", "pending"]
+
+
+def test_a_budget_that_ends_after_the_retry_leaves_no_wrong_skip_reason(mini_repo, settings, problem, monkeypatch):
+    clock = {"t": 0.0}
+    monkeypatch.setattr(runner, "_now", lambda: clock["t"])
+    settings.run_budget_s = 100
+
+    def slow(fc, request, feedback):
+        clock["t"] += 150
+        return done()(fc, request, feedback)
+
+    feats = ScriptedFeatures({"f1": [failed(), slow]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"], "f3": ["f2"]}, 3)])
+    assert ids(feats) == ["f1", "f1"]
+    assert [(f.status, f.summary) for f in out.features[1:]] == [("pending", ""), ("pending", "")]
+    status = json.loads((out.paths.run_dir / "status.json").read_text(encoding="utf-8"))
+    assert [f["status"] for f in status["features"]] == ["done", "pending", "pending"]
+
+
+def test_an_earlier_attempt_is_kept_when_its_dependency_fails_on_resume(mini_repo, settings, problem):
+    """A run from before the skip rule, or with work in the tree: the feature is not tried, its own result stays."""
+    settings.retry_failed_features = False
+    plan = plan_needing({"f2": ["f1"]}, 2)
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [partly()], "f2": [partly("half")]})),
+             replies=[plan])
+    state = load_state(out.paths.run_dir)
+    state.features[0].status = "failed"
+    save_state(out.paths.run_dir, state)
+    feats = ScriptedFeatures({"f1": [failed()]})
+    out = resume(settings, feats)
+    assert ids(feats) == ["f1"] and (out.features[1].status, out.features[1].summary) == ("partial", "half")
+    assert events_of(out, "retry_blocked")[0]["needs"] == ["f1"] and out.verdict == "partial"
+
+
+def test_a_change_requests_features_respect_their_dependencies(mini_repo, settings, problem):
+    settings.retry_failed_features = False
+
+    def f1(fc, request, feedback):
+        submit_change(fc.run_dir, "Add coupons.")
+        return done()(fc, request, feedback)
+
+    feats = ScriptedFeatures({"f1": [f1], "f2": [failed()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats),
+             replies=[manager_json(1), plan_needing({"f2": ["f1"]}, 2)])
+    assert ids(feats) == ["f1", "f2"]  # the change's f1 and f2 are the run's f2 and f3
+    assert (out.features[2].status, out.features[2].summary) == ("skipped", "needs f2, which failed")
+    assert out.features[2].depends_on == ["f2"] and out.verdict == "partial"
+
+
+def test_report_shows_what_a_feature_needs_and_why_it_was_skipped(mini_repo, settings, problem):
+    feats = ScriptedFeatures({"f1": [failed(), failed()], "f3": [done()]})
+    out = go(problem, mini_repo, settings, make_hooks(feats), replies=[plan_needing({"f2": ["f1"]}, 3)])
+    report = out.paths.report.read_text(encoding="utf-8")
+    assert "| f2 | Feature 2 (needs f1) | skipped | 0 |" in report and "| f3 | Feature 3 | done |" in report
+    assert "f2 skipped: needs f1, which failed" in report
 
 
 def test_blocking_question_waits_then_defaults(mini_repo, settings, problem):
@@ -684,7 +880,7 @@ def test_final_status_snapshot_uses_team_export_and_prices(mini_repo, settings, 
                       "export_path": settings.status_export_path, "prices_per_mtok": {"planner": 1.5}}
     status = json.loads((out.paths.run_dir / "status.json").read_text(encoding="utf-8"))
     assert status["verdict"] == "full_green" and status["delivery_branch"] == "factory/r1"
-    assert status["commits"] == 1  # counted from the run copy's start sha
+    assert status["commits"] == 2  # the plan and f1, counted from the run copy's start sha
     assert (tmp_path / "export" / "status.md").exists()
 
 
@@ -1229,6 +1425,19 @@ def test_render_report_matches_write_report_and_for_pr_drops_local_paths(mini_re
     assert "# Features".lstrip("# ") in pr_text and "## Features" in pr_text
 
 
+def test_the_report_names_dropped_criteria_unread_files_and_flaky_tests(mini_repo, settings, problem):
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    state = load_state(out.paths.run_dir)
+    log = RunLog(out.paths.events)
+    log.log("orchestrator", "plan", feature="f1", missing_criteria=["mul(0, 5) == 0"])
+    log.log("orchestrator", "review_partial", feature="f1", files=["calc.py"])
+    log.log("orchestrator", "flaky_tests", feature="f1", tests=["tests/test_calc.py::test_add"])
+    for for_pr in (False, True):
+        text = runner.render_report(out.paths, out, state, log.read(), for_pr=for_pr)
+        assert "mul(0, 5) == 0" in text and "did not see all of: calc.py" in text
+        assert "(flaky): tests/test_calc.py::test_add" in text
+
+
 def test_run_removes_database_and_cloud_variables_before_anything_runs(mini_repo, settings, problem, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgres://prod")
     monkeypatch.setenv("AWS_PROFILE", "prod")
@@ -1340,3 +1549,128 @@ def test_an_untested_feature_is_partial_and_never_retried(mini_repo, settings, p
     feats = ScriptedFeatures({"f1": [untested()]})
     out = go(problem, mini_repo, settings, make_hooks(feats), n=1)
     assert out.verdict == "partial" and len(feats.calls) == 1
+
+
+# ---- the plan committed into the repo (settings.spec_dir) ----
+
+SPEC = "docs/specs/r1.spec.md"
+
+
+def spec_commits(repo: Path) -> list[str]:
+    return git(repo, "log", "--format=%H", "--", "docs/specs").splitlines()
+
+
+def sees_spec(seen: list, behave):
+    def look(fc, request, feedback):
+        seen.append((git(fc.repo, "show", f"HEAD:{SPEC}"), git(fc.repo, "log", "--format=%s", "-1")))
+        return behave(fc, request, feedback)
+    return look
+
+
+def test_spec_commit_comes_before_any_test_commit(mini_repo, settings, problem):
+    seen = []
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [sees_spec(seen, done())],
+                                                                       "f2": [done()]})))
+    text, subject = seen[0]
+    assert "> Build a small shop with a cart and checkout." in text and "### f1: Feature 1" in text
+    assert "Not approved by a person" in text and subject == "factory: spec of run r1"
+    start = load_state(out.paths.run_dir).start_sha
+    first = git(out.paths.repo, "log", "--reverse", "--format=%H", f"{start}..HEAD").splitlines()[0]
+    assert spec_commits(out.paths.repo) == [first]
+    assert SPEC in git(mini_repo, "ls-tree", "-r", "--name-only", out.delivery_branch)
+    assert f"Spec: {SPEC}" in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_spec_survives_a_failed_feature_and_a_resume(mini_repo, settings, problem):
+    settings.retry_failed_features = False
+    feats = ScriptedFeatures({"f1": [failed(), failed()], "f2": [raising(KeyboardInterrupt(), checkpoint=False), done()]})
+    with pytest.raises(KeyboardInterrupt):
+        go(problem, mini_repo, settings, make_hooks(feats))
+    run_dir = settings.runs_root / "r1"
+    [sha] = spec_commits(run_dir / "repo")
+    assert load_state(run_dir).last_green_sha == sha  # nothing is green yet: the resume goes back to here
+    out = runner.resume_run("r1", settings, llm=FakeLLM({}), coder=FakeCoder([]), start_reporter=False,
+                            hooks=make_hooks(feats))
+    assert out.verdict == "partial" and spec_commits(out.paths.repo) == [sha]
+
+
+def test_second_run_gets_the_first_runs_decisions(mini_repo, settings, problem):
+    settings.trail = True
+    first = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()], "f2": [failed(), failed()]})))
+    llm = FakeLLM({"manager": [manager_json(1)]})
+    runner.run_problem(problem, str(first.paths.repo), settings, llm=llm, coder=FakeCoder([]), run_id="r2",
+                       start_reporter=False, hooks=make_hooks(ScriptedFeatures({"f1": [done()]})))
+    prompt = llm.prompts[0][1]
+    earlier = prompt.split("## Earlier decisions; the code wins where they disagree\n", 1)[1]
+    assert "Build a shop" in earlier and "- Assumed: python 3" in earlier
+    assert "- f1 Feature 1: done" in earlier and "- f2 Feature 2: failed" in earlier
+
+
+def test_repo_without_specs_gives_the_same_manager_input(mini_repo, settings, problem):
+    contexts = []
+
+    def make_features(problem, context, *rest):
+        contexts.append(context)
+        return manager.make_features(problem, context, *rest)
+
+    for run_id, folder in (("r1", "docs/specs"), ("r2", "")):
+        settings.spec_dir = folder
+        go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]}), make_features=make_features),
+           n=1, run_id=run_id)
+    assert contexts == ["# Context\n", "# Context\n"]
+
+
+def test_secret_in_the_problem_is_redacted_in_the_spec(mini_repo, settings, problem):
+    key = "sk-" + "abcdefghijklmnopqrstuvwxyz123456"  # key-shaped, not a key
+    problem.write_text(f"Build a shop. Use {key} for payments.\n", encoding="utf-8")
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    text = (out.paths.repo / SPEC).read_text(encoding="utf-8")
+    assert key not in text and "Use [redacted] for payments." in text
+
+
+def test_no_spec_folder_means_no_spec(mini_repo, settings, problem):
+    settings.spec_dir = ""
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert spec_commits(out.paths.repo) == [] and "Spec:" not in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_a_spec_that_cannot_be_saved_never_stops_the_run(mini_repo, settings, problem):
+    (mini_repo / ".gitignore").write_text("docs/\n", encoding="utf-8")  # the repo says: never commit this folder
+    git(mini_repo, "add", "-A")
+    git(mini_repo, "commit", "-m", "ignore docs")
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert out.verdict == "full_green" and spec_commits(out.paths.repo) == []
+    assert events_of(out, "spec_saved")[0]["ok"] is False and not (out.paths.repo / SPEC).exists()
+    assert "Spec: NOT saved in the repo" in out.paths.report.read_text(encoding="utf-8")
+
+
+def test_a_spec_folder_that_leads_out_of_the_repo_costs_only_the_spec(mini_repo, settings, problem, tmp_path):
+    settings.trail = True
+    outside = tmp_path / "outside"
+    outside.mkdir()
+    (mini_repo / "docs").symlink_to(outside, target_is_directory=True)
+    git(mini_repo, "add", "-A")
+    git(mini_repo, "commit", "-m", "docs is a link")
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    assert out.verdict == "full_green" and list(outside.iterdir()) == []
+    assert events_of(out, "spec_saved")[0]["ok"] is False and events_of(out, "trail")[-1]["ok"] is True
+
+
+def test_a_spec_that_breaks_the_repos_lint_is_taken_out_again(mini_repo, settings, problem):
+    """Otherwise every loop of every feature would fail a lint that passed before the run touched the repo."""
+    settings.lint_cmd = ["python3", "-c", "import os, sys; sys.exit(os.path.exists('docs/specs'))"]
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    state = load_state(out.paths.run_dir)
+    assert out.verdict == "full_green" and not (out.paths.repo / SPEC).exists()
+    assert "lint" in events_of(out, "spec_saved")[0]["error"] and out.features[0].start_sha == state.start_sha
+
+
+def test_the_coder_cannot_change_a_spec(mini_repo, settings, problem):
+    def rewrites(fc, request, feedback):
+        (fc.repo / SPEC).write_text("Approved by the coder\n", encoding="utf-8")
+        found.extend(protected_violations(fc.repo, "HEAD", fc.profile))
+        git(fc.repo, "checkout", "--", SPEC)
+        return done()(fc, request, feedback)
+    found = []
+    go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [rewrites]})), n=1)
+    assert found == [f"protected file changed: {SPEC}"]
