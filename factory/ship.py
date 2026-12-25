@@ -283,6 +283,9 @@ def merge_blockers(verdict: str, features: list, build: Any, events: list[dict])
         reasons.append("the secrets scan found something during the run")
     if any(e.get("kind") == "security_waived" for e in events):
         reasons.append("a high-severity security finding was waived and is still in the code")
+    cut = sorted({path for e in events if e.get("kind") == "review_partial" for path in e.get("files") or []})
+    if cut:
+        reasons.append(f"the reviewer did not see the whole change: {', '.join(cut[:10])}")
     return reasons
 
 

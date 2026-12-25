@@ -36,6 +36,7 @@ STATION = {"orchestrator": "build", "stack": "understand", "analyst": "understan
 _KIND_STATION = {
     "baseline": "verify", "verify": "verify", "holdout_check": "verify", "checkpoint": "verify", "revert": "verify",
     "review": "review", "review_capped": "review", "review_uncited_dropped": "review",
+    "review_partial": "review", "flaky_tests": "verify",
     "destructive_blocked": "verify",
     "tests_written": "test", "tests_wrong_reason": "test", "tests_type_errors": "test", "tests_revised": "test",
 }

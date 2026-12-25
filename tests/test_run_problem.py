@@ -1425,6 +1425,19 @@ def test_render_report_matches_write_report_and_for_pr_drops_local_paths(mini_re
     assert "# Features".lstrip("# ") in pr_text and "## Features" in pr_text
 
 
+def test_the_report_names_dropped_criteria_unread_files_and_flaky_tests(mini_repo, settings, problem):
+    out = go(problem, mini_repo, settings, make_hooks(ScriptedFeatures({"f1": [done()]})), n=1)
+    state = load_state(out.paths.run_dir)
+    log = RunLog(out.paths.events)
+    log.log("orchestrator", "plan", feature="f1", missing_criteria=["mul(0, 5) == 0"])
+    log.log("orchestrator", "review_partial", feature="f1", files=["calc.py"])
+    log.log("orchestrator", "flaky_tests", feature="f1", tests=["tests/test_calc.py::test_add"])
+    for for_pr in (False, True):
+        text = runner.render_report(out.paths, out, state, log.read(), for_pr=for_pr)
+        assert "mul(0, 5) == 0" in text and "did not see all of: calc.py" in text
+        assert "(flaky): tests/test_calc.py::test_add" in text
+
+
 def test_run_removes_database_and_cloud_variables_before_anything_runs(mini_repo, settings, problem, monkeypatch):
     monkeypatch.setenv("DATABASE_URL", "postgres://prod")
     monkeypatch.setenv("AWS_PROFILE", "prod")

@@ -34,7 +34,7 @@ from factory.stacks import (
     render_env,
 )
 from factory.typecheck import setup_errors
-from factory.workspace import _git, changed_files, diff_text
+from factory.workspace import _git, changed_files, diff_text, ignored_files
 
 OUTPUT_TAIL_CHARS = 8000
 SUITE_FAILED_PREFIX = "Test suite failed to run::"  # jest-junit's id for a suite that could not load
@@ -559,6 +559,13 @@ def _pytest_config_changed(repo: Path, base: str, path: str) -> bool:
         return _pytest_table(base_text) != _pytest_table(now_text)
     except (tomllib.TOMLDecodeError, UnicodeDecodeError):
         return True  # cannot prove the pytest config is unchanged
+
+
+def new_ignored_sources(repo: Path, before: set[str], profile: StackProfile) -> list[str]:
+    """Source files that git ignores and that were not in `before` (see `ignored_files`): the tests would pass with
+    them, and the delivered branch would not have them."""
+    return sorted(p for p in ignored_files(repo) - before
+                  if Path(p).suffix in profile.source_exts and not is_artifact(profile, p))
 
 
 def protected_violations(repo: Path, base: str, profile: StackProfile) -> list[str]:

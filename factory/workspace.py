@@ -116,6 +116,32 @@ def _untracked(repo: Path) -> list[str]:
     return [p for p in out.split("\0") if p]
 
 
+# never the Coder's source: dependencies and build output (as well as any folder whose name starts with a dot)
+_OUTPUT_DIRS = {"node_modules", "venv", "env", "__pycache__", "build", "dist", "out", "target", "coverage"}
+
+
+def _output_dir(name: str) -> bool:
+    return name in _OUTPUT_DIRS or name.startswith(".")
+
+
+def ignored_files(repo: Path) -> set[str]:
+    """Files in the working tree that git ignores, without dependencies and build output. `git add -A`, the diff and
+    `git clean -fd` all skip them, so they stay on this machine and never reach a commit."""
+    # --directory lists a folder that is ignored as a whole as one entry: node_modules is never walked
+    out = _git(repo, "ls-files", "--others", "--ignored", "--exclude-standard", "--directory", "-z")
+    found: set[str] = set()
+    for entry in filter(None, out.split("\0")):
+        if any(_output_dir(part) for part in Path(entry).parts[: None if entry.endswith("/") else -1]):
+            continue
+        if not entry.endswith("/"):
+            found.add(entry)
+            continue
+        for root, dirs, files in os.walk(repo / entry):
+            dirs[:] = [d for d in dirs if not _output_dir(d)]
+            found.update(Path(root, name).relative_to(repo).as_posix() for name in files)
+    return found
+
+
 def changed_files(repo: Path, base: str) -> list[str]:
     tracked = _git(repo, "diff", "--name-only", "--no-renames", "-z", base).split("\0")
     files = {p for p in tracked if p} | set(_untracked(repo))

@@ -29,7 +29,7 @@ from factory.floor import start_floor
 from factory.guards import scrub_process_env
 from factory.fsutil import write_atomic
 from factory.intake import deliver_branch, delivery_branch, push_branch, push_target, redact_url, resolve_repo
-from factory.ledger import ledger_sections, pr_body
+from factory.ledger import event_warnings, ledger_sections, pr_body
 from factory.llm import LLMClient, ProxyLLM, preflight
 from factory.orchestrator import UNTESTED, FeatureOutcome, _best_effort, _start_reporter, _stop_reporter
 from factory.reporter import (
@@ -1260,6 +1260,7 @@ def render_report(paths: RunPaths, outcome: RunOutcome, state: RunState, events:
             warnings.append(f"{f.id}: Unfinished tests removed from the delivered branch (they still failed; "
                             f"new tests {f.new_passed}/{f.new_total} passed before the removal): "
                             f"files {', '.join(f.dropped_tests)}; failing tests {', '.join(f.dropped_test_names[:50])}")
+        warnings += event_warnings(f.id, events)
         plan = _plan_summary(paths, f.id)
         if plan:
             warnings.append(f"Plan {f.id}: {plan}")

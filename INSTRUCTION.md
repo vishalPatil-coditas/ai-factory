@@ -9,7 +9,7 @@ You give the factory two things: a **problem statement** (a markdown file or pas
 - [uv](https://docs.astral.sh/uv/) and git. Python 3.12 is installed by uv in the next step.
 - The toolchain of the language you will build in (for example Node for TypeScript, a JDK and Maven for Java). The factory installs the project's dependencies, not the language.
 - API keys for the models. The factory never calls a provider directly. Every agent asks the LiteLLM proxy for one of four aliases: `planner`, `reviewer`, `cheap`, `coder`. `litellm.yaml` maps each alias to a real model. Edit that file to use other models, but keep the four alias names.
-- `.env` holds the keys. Copy `.env.example` to `.env` and fill it in. The shipped `litellm.yaml` reads `AIFWD_API_BASE` and `AIFWD_API_KEY` (the model endpoint) and `OPENROUTER_API_KEY` (the fallback). `uv run factory proxy` refuses to start if `AIFWD_API_BASE` or `AIFWD_API_KEY` is empty, and warns if `OPENROUTER_API_KEY` is. If you use other providers, edit `litellm.yaml` and start LiteLLM by hand with your keys exported (see section 8).
+- `.env` holds the keys. Copy `.env.example` to `.env` and fill it in. The shipped `litellm.yaml` reads `OPENROUTER_API_KEY` (every model) and `AIFWD_API_BASE` and `AIFWD_API_KEY` (the last fallback). `uv run factory proxy` refuses to start if `OPENROUTER_API_KEY` is empty, and warns if one of the other two is. If you use other providers, edit `litellm.yaml` and start LiteLLM by hand with your keys exported (see section 8).
 - Optional: the [GitHub CLI](https://cli.github.com), signed in with `gh auth login` (scopes `repo` and `workflow`). It is needed only to open a pull request, merge or deploy.
 - Optional: `semgrep`, `pip-audit` and `gitleaks`. If a scan tool is missing, the factory skips it and logs that.
 
@@ -41,7 +41,7 @@ Start the proxy in its own terminal and leave it running:
 uv run factory proxy
 ```
 
-It listens on `127.0.0.1:4000`. A run checks the proxy first and fails fast if it is not up.
+It listens on `127.0.0.1:4100`. A run checks the proxy first and fails fast if it is not up.
 
 ## 3. Start a job
 
@@ -215,8 +215,8 @@ Settings live in `factory.toml`. An unknown key is an error. The rest are in [RE
 
 | What you see | Do this |
 |---|---|
-| The proxy is not reachable | Start `uv run factory proxy` and leave it running. Check it with `curl http://127.0.0.1:4000/health/liveliness`. |
-| `factory proxy` says `AIFWD_API_KEY` or `AIFWD_API_BASE` `is missing` | Fill it in `.env`, or start LiteLLM by hand with your keys exported: `set -a; source .env; set +a; litellm --config litellm.yaml --host 127.0.0.1 --port 4000`. |
+| The proxy is not reachable | Start `uv run factory proxy` and leave it running. Check it with `curl http://127.0.0.1:4100/health/liveliness`. |
+| `factory proxy` says `OPENROUTER_API_KEY is missing` | Fill it in `.env`, or start LiteLLM by hand with your keys exported: `set -a; source .env; set +a; litellm --config litellm.yaml --host 127.0.0.1 --port 4100`. |
 | `stuck on: waiting for answers` | Answer on the run page and press **Send answers**, or wait for the timeout. |
 | The screen asks for a test command, or the run ends `stack_unknown` | Give a command that runs the tests and writes JUnit XML, with `{junit}` where the path goes. With questions off, start a new run with `--stack` and/or `--test-cmd`. |
 | Wrong stack detected | Start a new run with `--stack <profile>`. |

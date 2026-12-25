@@ -28,7 +28,7 @@ The Verifier, the secrets scan and the Reviewer are gates. The other steps (repo
 ## Prerequisites
 
 - [uv](https://docs.astral.sh/uv/), git, Python 3.12 (`uv python install 3.12`).
-- The Team AIFWD model token (`AIFWD_API_KEY`) and an OpenRouter key for the fallback (`OPENROUTER_API_KEY`), both in `.env`; see `.env.example`.
+- An OpenRouter key (`OPENROUTER_API_KEY`) in `.env`: every model runs on it. The Team AIFWD endpoint (`AIFWD_API_BASE`, `AIFWD_API_KEY`) is optional, the last fallback; see `.env.example`.
 - The toolchain of the language you will build in (for example Node for TypeScript, a JDK and Maven for Java). The factory installs the project's dependencies but not the language itself.
 
 ## Setup (once per machine)
@@ -91,7 +91,7 @@ uv run factory floor-mock [--port 8787] [--host 127.0.0.1] [--token [TEAM=]TOKEN
 
 | Command or flag | What it does |
 |---|---|
-| `proxy` | Runs the LiteLLM proxy in the foreground on `127.0.0.1:4000`. Keep it running while you use `run` or `eval`. |
+| `proxy` | Runs the LiteLLM proxy in the foreground on `127.0.0.1:4100`. Keep it running while you use `run` or `eval`. |
 | `ui` | Serves the control screen. `--host 0.0.0.0` shows it to other laptops; it has no login, so use it only on a trusted network (the command warns you). |
 | `run` | Runs the whole flow on a problem statement. `--request` is an alias of `--problem`. Without `--repo` it uses `target_repo` from `factory.toml` (TinyDB). |
 | `--test-cmd` | Overrides the stack's test command. Put `{junit}` where the JUnit report path goes, for example `--test-cmd "npx vitest run --reporter=junit --outputFile={junit}"`. |
@@ -147,7 +147,7 @@ FACTORY_FLOOR_TOKEN=<your factory floor token>
 FACTORY_FLOOR_TEAM=promptstorm
 ```
 
-That is the competition endpoint; every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>` and carries `"team": "promptstorm"` in its body. The team id is always sent in lower case; without `FACTORY_FLOOR_TEAM` it is `team_name` from `factory.toml`, lowered. The token is the team's secret: keep it in `.env` only, never in a commit.
+`.env.example` leaves the URL empty, so nothing is sent until you fill it in. Every message is sent with `Authorization: Bearer <FACTORY_FLOOR_TOKEN>` and carries `"team": "promptstorm"` in its body. The team id is always sent in lower case; without `FACTORY_FLOOR_TEAM` it is `team_name` from `factory.toml`, lowered. The token is the team's secret: keep it in `.env` only, never in a commit.
 
 An empty URL turns reporting off. The environment wins over `.env`. Reporting runs on a background thread in the run process, so it keeps going while an agent works. It never stops a run: each send times out after 5 s, it stays under 20 messages a minute (the server allows 30), and every attempt is a `floor_push` event in `events.jsonl` with the HTTP status. The token is never logged.
 
@@ -201,14 +201,14 @@ The runs folder is `../factory-runs` next to this repo (override with the enviro
 
 ## Models (`litellm.yaml`, proxy key `sk-factory-local`)
 
-Agents never call a provider directly; they use four aliases through the proxy. All four point at the organisers' (Team AIFWD) OpenAI-compatible endpoint. When it fails or rate-limits, LiteLLM falls back to OpenRouter's free Muse Ember 1.1 (`openrouter-fallback`, key `OPENROUTER_API_KEY`). Free endpoints log inputs: never run a proprietary repository through them. Do not add aliases.
+Agents never call a provider directly; they use four aliases through the proxy. All four run on OpenRouter (key `OPENROUTER_API_KEY`). When a model fails or rate-limits, LiteLLM falls back to OpenRouter's free Muse Ember 1.1 (`openrouter-fallback`), then to the organisers' (Team AIFWD) `qwen3-coder-next` (`aifwd-fallback`, off unless `AIFWD_API_BASE` and `AIFWD_API_KEY` are set). Free endpoints log inputs: never run a proprietary repository through them; take `openrouter-fallback` out of `router_settings.fallbacks` first. Do not add aliases.
 
 | Alias | Used by | Model |
 |---|---|---|
-| `coder` | Coder | Team AIFWD `qwen3-coder-next` (endpoint `AIFWD_API_BASE` in `.env`), fallback OpenRouter `meta/muse-ember-1.1:free` |
-| `planner` | Manager, planner, test writer, stack setup, change impact | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |
-| `reviewer` | Reviewer | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |
-| `cheap` | Analyst summary, PR "What changed and why" | Team AIFWD `qwen3-coder-next`, fallback OpenRouter Muse Ember 1.1 |
+| `coder` | Coder | DeepSeek V4.1 Flash 1017 |
+| `planner` | Manager, planner, test writer, stack setup, change impact | DeepSeek V4.1 Flash 1017 |
+| `reviewer` | Reviewer | Kimi K3.1 Pro |
+| `cheap` | Analyst summary, PR "What changed and why" | DeepSeek V4.1 Flash 1017 |
 
 ## Settings
 

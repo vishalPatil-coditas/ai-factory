@@ -132,29 +132,24 @@ def cmd_proxy(args: argparse.Namespace) -> int:
     env_file = ROOT / ".env"
     if not env_file.exists():
         print(
-            f"{env_file} not found. Copy .env.example to .env and set AIFWD_API_BASE, AIFWD_API_KEY and OPENROUTER_API_KEY.",
+            f"{env_file} not found. Copy .env.example to .env and set OPENROUTER_API_KEY (and AIFWD_API_BASE and AIFWD_API_KEY for the last fallback).",
             file=sys.stderr,
         )
         return 1
     values = parse_env_file(env_file)
-    aifwd_key = values.get("AIFWD_API_KEY")
-    if not aifwd_key:
-        print("AIFWD_API_KEY is missing or empty in .env", file=sys.stderr)
+    openrouter_key = values.get("OPENROUTER_API_KEY")  # every alias in litellm.yaml runs on it
+    if not openrouter_key:
+        print("OPENROUTER_API_KEY is missing or empty in .env; every model in litellm.yaml needs it", file=sys.stderr)
         return 1
-    aifwd_base = values.get("AIFWD_API_BASE")  # the model endpoint's URL; .env.example has the value
-    if not aifwd_base:
-        print("AIFWD_API_BASE is missing or empty in .env (copy it from .env.example)", file=sys.stderr)
-        return 1
+    aifwd_key, aifwd_base = values.get("AIFWD_API_KEY"), values.get("AIFWD_API_BASE")
+    if not (aifwd_key and aifwd_base):
+        print("warning: AIFWD_API_KEY or AIFWD_API_BASE is missing or empty in .env; the last fallback model is off",
+              file=sys.stderr)
+        # with no base URL LiteLLM would send that fallback's requests to OpenAI: a closed local port refuses them
+        aifwd_key, aifwd_base = "not-set", "http://127.0.0.1:9/v1"
     # UTF-8 mode: the litellm startup banner has non-cp1252 characters (crashes on Windows when output is redirected).
-    env = {**os.environ, "AIFWD_API_KEY": aifwd_key, "AIFWD_API_BASE": aifwd_base, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
-    openrouter_key = values.get("OPENROUTER_API_KEY")
-    if openrouter_key:
-        env["OPENROUTER_API_KEY"] = openrouter_key
-    else:
-        print(
-            "warning: OPENROUTER_API_KEY is missing or empty in .env; the OpenRouter Muse fallback will fail",
-            file=sys.stderr,
-        )
+    env = {**os.environ, "OPENROUTER_API_KEY": openrouter_key, "AIFWD_API_KEY": aifwd_key,
+           "AIFWD_API_BASE": aifwd_base, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"}
     try:
         return subprocess.run(
             [litellm, "--config", str(ROOT / "litellm.yaml"), "--host", "127.0.0.1", "--port", str(port)],
